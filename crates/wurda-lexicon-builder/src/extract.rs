@@ -181,7 +181,7 @@ pub struct CompressedExtractSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum EtymSortKey {
+pub(crate) enum EtymSortKey {
     Absent,
     Num(u64),
     Text(String),
