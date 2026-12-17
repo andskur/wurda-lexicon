@@ -13,8 +13,9 @@ pub mod search;
 
 pub use error::PackError;
 pub use etymology::{
-    EtymologyStep, EtymologyWalk, MAX_ETYMOLOGY_WALK_DEPTH, MAX_ETYMOLOGY_WALK_NODES,
-    ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
+    EtymologyStep, EtymologyWalk, MAX_DESCENDANT_TREE_DEPTH, MAX_ETYMOLOGY_WALK_DEPTH,
+    MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_ETYMOLOGY_WALK_NODES, ResolvedDescendant,
+    ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
 };
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,

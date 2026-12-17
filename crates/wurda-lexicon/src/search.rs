@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fst::automaton::Levenshtein;
 use fst::{IntoStreamer, Streamer};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::error::PackError;
 use crate::format::{MAX_QUERY_CHARS, Posting, fold_term};
@@ -16,7 +17,7 @@ pub const DEFAULT_SEARCH_LIMIT: u16 = 20;
 /// Hard upper bound on results returned by [`Pack::search`].
 pub const MAX_SEARCH_LIMIT: u16 = 100;
 
-const MAX_AUTOMATON_SCAN: usize = 2048;
+const MAX_PREFIX_SCAN: usize = 2048;
 const MAX_GLOSS_CANDIDATES: usize = 2048;
 
 const STOP_WORDS: &[&str] = &[
@@ -37,7 +38,7 @@ const STOP_WORDS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMode {
     /// Searches headwords, forms, and English glosses (or headwords and forms
-    /// only when the query contains non-ASCII Proto-Germanic characters or a leading `*`).
+    /// only when the query contains Proto-Germanic characters or a leading `*`).
     #[default]
     Auto,
     /// Searches headwords (exact, prefix, and optionally typos) only.
@@ -55,10 +56,11 @@ pub struct SearchQuery<'a> {
     pub language: Option<&'a str>,
     /// Routing mode controlling which indexes are queried.
     pub mode: SearchMode,
-    /// Maximum hits to return (clamped to [`MAX_SEARCH_LIMIT`] = 100; `0` returns no hits
-    /// while setting `truncated` when matches exist).
+    /// Maximum hits to return (`0` uses [`DEFAULT_SEARCH_LIMIT`] = 20; values above
+    /// [`MAX_SEARCH_LIMIT`] = 100 are clamped to 100).
     pub limit: u16,
-    /// Enables bounded FST Levenshtein typo tolerance on headwords (`4..=7` chars: 1 edit; `>= 8` chars: 2 edits).
+    /// Enables bounded typo tolerance on headwords (`4..=7` pre-expansion chars:
+    /// 1 edit; `>= 8` pre-expansion chars: 2 edits).
     pub typos: bool,
 }
 
@@ -115,7 +117,7 @@ pub struct SearchHit {
 pub struct SearchResults {
     /// Ranked hits ordered by descending score, shorter lemma, and stable entry ID.
     pub hits: Vec<SearchHit>,
-    /// `true` when more matching entries existed than `limit` allowed.
+    /// `true` when more matching entries existed than `limit` allowed or a scan bound truncated candidates.
     pub truncated: bool,
 }
 
@@ -144,25 +146,30 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
         });
     }
 
-    let limit = usize::from(q.limit.min(MAX_SEARCH_LIMIT));
-    let has_pgmc_signal = trimmed.starts_with('*') || !trimmed.is_ascii();
+    let effective_limit = if q.limit == 0 {
+        DEFAULT_SEARCH_LIMIT
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    } as usize;
+    let pgmc_only = has_pgmc_signal(trimmed);
 
     let (run_headword, run_forms, run_gloss) = match q.mode {
-        SearchMode::Auto => (true, true, !has_pgmc_signal),
+        SearchMode::Auto => (true, true, !pgmc_only),
         SearchMode::Headword => (true, false, false),
         SearchMode::Gloss => (false, false, true),
     };
 
     let mut best_by_entry: BTreeMap<u32, CandidateMatch> = BTreeMap::new();
+    let mut scan_truncated = false;
 
-    if run_headword {
-        search_headwords(pack, trimmed, q.typos, &mut best_by_entry)?;
+    if run_headword && search_headwords(pack, trimmed, q.typos, &mut best_by_entry) {
+        scan_truncated = true;
     }
     if run_forms {
         search_forms(pack, trimmed, &mut best_by_entry);
     }
-    if run_gloss {
-        search_glosses(pack, trimmed, &mut best_by_entry);
+    if run_gloss && search_glosses(pack, trimmed, &mut best_by_entry) {
+        scan_truncated = true;
     }
 
     let mut hits = Vec::with_capacity(best_by_entry.len());
@@ -200,9 +207,77 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
             .then_with(|| a.entry.id.cmp(&b.entry.id))
     });
 
-    let truncated = hits.len() > limit;
-    hits.truncate(limit);
+    let truncated = hits.len() > effective_limit || scan_truncated;
+    hits.truncate(effective_limit);
     Ok(SearchResults { hits, truncated })
+}
+
+fn has_pgmc_signal(query: &str) -> bool {
+    if query.starts_with('*') {
+        return true;
+    }
+    for ch in query.chars() {
+        if matches!(
+            ch,
+            'þ' | 'Þ'
+                | 'ð'
+                | 'Ð'
+                | 'ƕ'
+                | 'Ƕ'
+                | 'æ'
+                | 'Æ'
+                | 'ǫ'
+                | 'Ǫ'
+                | 'ŋ'
+                | 'Ŋ'
+                | 'ʀ'
+                | 'Ʀ'
+                | 'ƀ'
+                | 'Ƀ'
+                | 'ǥ'
+                | 'Ǥ'
+                | 'đ'
+                | 'Đ'
+                | 'ø'
+                | 'Ø'
+                | 'ǣ'
+                | 'Ǣ'
+                | 'ǭ'
+                | 'Ǭ'
+                | 'ā'
+                | 'Ā'
+                | 'ē'
+                | 'Ē'
+                | 'ī'
+                | 'Ī'
+                | 'ō'
+                | 'Ō'
+                | 'ū'
+                | 'Ū'
+                | 'ą'
+                | 'Ą'
+                | 'ę'
+                | 'Ę'
+                | 'į'
+                | 'Į'
+                | 'ų'
+                | 'Ų'
+                | '₀'..='₉'
+        ) {
+            return true;
+        }
+    }
+    // Also catch decomposed macrons (U+0304), ogoneks (U+0328), or combining underdots (U+0323)
+    // without flagging standard English diacritics (`café`, `naïve`) or punctuation (`king’s`).
+    query
+        .nfd()
+        .any(|c| matches!(c, '\u{0304}' | '\u{0328}' | '\u{0323}'))
+}
+
+fn pre_expansion_char_count(raw: &str) -> usize {
+    raw.nfd()
+        .filter(|&c| !is_combining_mark(c) && !matches!(c, '₀'..='₉' | '*' | '-'))
+        .count()
 }
 
 fn record_candidate(
@@ -229,12 +304,14 @@ fn search_headwords(
     raw_query: &str,
     typos: bool,
     best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
-) -> Result<(), PackError> {
+) -> bool {
     let folded = fold_term(raw_query);
     if folded.is_empty() {
-        return Ok(());
+        return false;
     }
-    let query_chars = folded.chars().count();
+    let pre_chars = pre_expansion_char_count(raw_query);
+    let folded_chars: Vec<char> = folded.chars().collect();
+    let query_folded_len = folded_chars.len();
 
     if let Some(offset) = pack.fst_lemma().get(&folded) {
         for p in pack.read_postings_slice(offset) {
@@ -252,6 +329,7 @@ fn search_headwords(
     }
 
     // Folded prefix scan using bounded FST range streaming.
+    let mut prefix_truncated = false;
     let mut prefix_stream = pack.fst_lemma().range().ge(&folded).into_stream();
     let mut prefix_scanned = 0usize;
     while let Some((key_bytes, offset)) = prefix_stream.next() {
@@ -261,14 +339,15 @@ fn search_headwords(
         if !key_str.starts_with(&folded) {
             break;
         }
-        prefix_scanned += 1;
-        if prefix_scanned > MAX_AUTOMATON_SCAN {
-            break;
-        }
         if key_str == folded {
             continue;
         }
-        let extra_chars = key_str.chars().count().saturating_sub(query_chars) as u32;
+        prefix_scanned += 1;
+        if prefix_scanned > MAX_PREFIX_SCAN {
+            prefix_truncated = true;
+            break;
+        }
+        let extra_chars = key_str.chars().count().saturating_sub(query_folded_len) as u32;
         let score = 700u32.saturating_sub(extra_chars).max(600);
         for p in pack.read_postings_slice(offset) {
             record_candidate(
@@ -284,46 +363,56 @@ fn search_headwords(
         }
     }
 
-    if typos && query_chars >= 4 {
-        let max_edits: u32 = if query_chars >= 8 { 2 } else { 1 };
-        let aut = Levenshtein::new(&folded, max_edits).or_else(|_| Levenshtein::new(&folded, 1));
-        if let Ok(automaton) = aut {
-            let mut stream = pack.fst_lemma().search(&automaton).into_stream();
-            let mut typo_scanned = 0usize;
-            while let Some((key_bytes, offset)) = stream.next() {
-                typo_scanned += 1;
-                if typo_scanned > MAX_AUTOMATON_SCAN {
-                    break;
-                }
-                let Ok(key_str) = std::str::from_utf8(key_bytes) else {
-                    continue;
-                };
-                if key_str == folded {
-                    continue;
-                }
-                let dist = levenshtein_distance(&folded, key_str);
-                if dist == 0 || dist > max_edits as usize {
-                    continue;
-                }
-                let score = if dist == 1 { 500 } else { 400 };
-                let rank = if dist == 1 { 6 } else { 7 };
-                for p in pack.read_postings_slice(offset) {
-                    record_candidate(
-                        best_by_entry,
-                        p.entry_idx,
-                        CandidateMatch {
-                            score,
-                            kind_rank: rank,
-                            matched: MatchKind::HeadwordTypo(dist as u8),
-                            gloss_preview: None,
-                        },
-                    );
-                }
+    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys (reusing two DP rows).
+    if typos && pre_chars >= 4 {
+        let max_edits: usize = if pre_chars >= 8 { 2 } else { 1 };
+        let mut prev = vec![0usize; query_folded_len + 1];
+        let mut curr = vec![0usize; query_folded_len + 1];
+        let mut key_chars = Vec::with_capacity(64);
+        let mut stream = pack.fst_lemma().stream();
+        while let Some((key_bytes, offset)) = stream.next() {
+            let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+                continue;
+            };
+            // Cheap byte-length lower bound: each char is at most 4 UTF-8 bytes, and for ASCII
+            // folded keys byte length equals char count.
+            if key_bytes.len().saturating_mul(1) + max_edits < query_folded_len {
+                continue;
+            }
+            if key_str == folded {
+                continue;
+            }
+            key_chars.clear();
+            key_chars.extend(key_str.chars());
+            if key_chars.len().abs_diff(query_folded_len) > max_edits {
+                continue;
+            }
+            let Some(dist) =
+                bounded_levenshtein(&key_chars, &folded_chars, max_edits, &mut prev, &mut curr)
+            else {
+                continue;
+            };
+            if dist == 0 || dist > max_edits {
+                continue;
+            }
+            let score = if dist == 1 { 500 } else { 400 };
+            let rank = if dist == 1 { 6 } else { 7 };
+            for p in pack.read_postings_slice(offset) {
+                record_candidate(
+                    best_by_entry,
+                    p.entry_idx,
+                    CandidateMatch {
+                        score,
+                        kind_rank: rank,
+                        matched: MatchKind::HeadwordTypo(dist as u8),
+                        gloss_preview: None,
+                    },
+                );
             }
         }
     }
 
-    Ok(())
+    prefix_truncated
 }
 
 fn search_forms(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, CandidateMatch>) {
@@ -359,10 +448,14 @@ fn search_forms(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, 
     }
 }
 
-fn search_glosses(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, CandidateMatch>) {
+fn search_glosses(
+    pack: &Pack,
+    raw_query: &str,
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+) -> bool {
     let raw_tokens = tokenize_gloss_words(raw_query);
     if raw_tokens.is_empty() {
-        return;
+        return false;
     }
     let mut query_terms: Vec<String> = raw_tokens
         .iter()
@@ -370,7 +463,7 @@ fn search_glosses(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32
         .cloned()
         .collect();
     if query_terms.is_empty() {
-        query_terms = raw_tokens;
+        query_terms = raw_tokens.clone();
     }
     query_terms.sort();
     query_terms.dedup();
@@ -394,19 +487,28 @@ fn search_glosses(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32
             }
         }
         if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
-            return;
+            return false;
         }
     }
 
     let Some(candidates) = intersection else {
-        return;
+        return false;
     };
 
     let lowered_query = raw_query.to_lowercase();
-    let req_stems: BTreeSet<String> = query_terms.iter().map(|t| stem_english_plural(t)).collect();
+    let query_word_stem_sets: Vec<BTreeSet<String>> = query_terms
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+    let raw_query_stem_sets: Vec<BTreeSet<String>> = raw_tokens
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
 
+    let mut gloss_truncated = false;
     for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
         if checked >= MAX_GLOSS_CANDIDATES {
+            gloss_truncated = true;
             break;
         }
         let Some(view) = pack.entry_by_index(entry_idx) else {
@@ -418,18 +520,22 @@ fn search_glosses(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32
 
         let mut best_for_sense: Option<(u32, u8, String)> = None;
         for gloss in sense.glosses.iter() {
-            let text = gloss.text.as_str();
-            let trimmed_gloss = text.trim();
-            if trimmed_gloss.to_lowercase() == lowered_query {
+            let trimmed_gloss = gloss.text.as_str().trim();
+            if trimmed_gloss.to_lowercase() == lowered_query
+                || is_stemmed_exact_gloss(trimmed_gloss, &raw_query_stem_sets)
+            {
                 let (score, rank) = if sense_idx == 0 { (900, 1) } else { (850, 2) };
                 best_for_sense = Some((score, rank, trimmed_gloss.to_owned()));
                 break;
             }
-            let gloss_stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
+            let gloss_word_stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
                 .into_iter()
-                .map(|w| stem_english_plural(&w))
+                .flat_map(|w| english_singular_candidates(&w))
                 .collect();
-            if req_stems.is_subset(&gloss_stems) && best_for_sense.is_none() {
+            let all_match = query_word_stem_sets
+                .iter()
+                .all(|req| !req.is_disjoint(&gloss_word_stems));
+            if all_match && best_for_sense.is_none() {
                 best_for_sense = Some((600, 4, trimmed_gloss.to_owned()));
             }
         }
@@ -449,6 +555,23 @@ fn search_glosses(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32
             );
         }
     }
+
+    gloss_truncated
+}
+
+fn is_stemmed_exact_gloss(gloss_text: &str, raw_query_stem_sets: &[BTreeSet<String>]) -> bool {
+    let gloss_tokens = tokenize_gloss_words(gloss_text);
+    if gloss_tokens.len() != raw_query_stem_sets.len() || gloss_tokens.is_empty() {
+        return false;
+    }
+    gloss_tokens
+        .iter()
+        .zip(raw_query_stem_sets.iter())
+        .all(|(gt, q_stems)| {
+            english_singular_candidates(gt)
+                .iter()
+                .any(|cand| q_stems.contains(cand))
+        })
 }
 
 fn tokenize_gloss_words(text: &str) -> Vec<String> {
@@ -458,37 +581,39 @@ fn tokenize_gloss_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn stem_english_plural(word: &str) -> String {
+fn english_singular_candidates(word: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    out.push(word.to_owned());
+    if word.len() > 4
+        && let Some(stem) = word.strip_suffix("ies")
+    {
+        out.push(format!("{stem}y"));
+    }
     if word.len() > 3
         && let Some(stem) = word.strip_suffix("es")
-        && (stem.ends_with('s')
-            || stem.ends_with('x')
-            || stem.ends_with('z')
-            || stem.ends_with("ch")
-            || stem.ends_with("sh"))
     {
-        return stem.to_owned();
+        out.push(stem.to_owned());
     }
     if word.len() > 2
         && let Some(stem) = word.strip_suffix('s')
         && !stem.ends_with('s')
     {
-        return stem.to_owned();
+        out.push(stem.to_owned());
     }
-    word.to_owned()
+    out
 }
 
 fn gloss_query_variants(word: &str) -> Vec<String> {
-    let mut variants = Vec::with_capacity(4);
-    variants.push(word.to_owned());
-    let stemmed = stem_english_plural(word);
-    if stemmed != word {
-        variants.push(stemmed.clone());
+    let mut variants = english_singular_candidates(word);
+    for base in english_singular_candidates(word) {
+        variants.push(format!("{base}s"));
+        variants.push(format!("{base}es"));
+        if base.len() > 2
+            && let Some(stem_y) = base.strip_suffix('y')
+        {
+            variants.push(format!("{stem_y}ies"));
+        }
     }
-    if !stemmed.ends_with('s') {
-        variants.push(format!("{stemmed}s"));
-    }
-    variants.push(format!("{stemmed}es"));
     variants.sort();
     variants.dedup();
     variants
@@ -503,21 +628,34 @@ fn default_gloss_preview(view: &crate::pack::EntryView<'_>) -> String {
         .unwrap_or_default()
 }
 
-fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0usize; b_chars.len() + 1];
-
-    for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        core::mem::swap(&mut prev, &mut curr);
+fn bounded_levenshtein(
+    a: &[char],
+    b: &[char],
+    max_edits: usize,
+    prev: &mut [usize],
+    curr: &mut [usize],
+) -> Option<usize> {
+    let m = b.len();
+    for (j, slot) in prev[..=m].iter_mut().enumerate() {
+        *slot = j;
     }
-    prev[b_chars.len()]
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_edits {
+            return None;
+        }
+        prev[..=m].copy_from_slice(&curr[..=m]);
+    }
+    (prev[m] <= max_edits).then_some(prev[m])
 }
 
 impl Pack {

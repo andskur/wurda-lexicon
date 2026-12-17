@@ -1,19 +1,26 @@
 //! Attribution-preserving etymology, cognate, and descendant tree walks over [`Pack`].
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use crate::error::PackError;
 use crate::model::{
-    DescendantNode, EntryRef, EtymologyLink, EtymologyRelation, ReviewRecord, ReviewStatus,
-    SourceRef,
+    ArchivedDescendantNode, ArchivedEtymologyLink, EntryRef, EtymologyLink, EtymologyRelation,
+    ReviewRecord, ReviewStatus, SourceRef, StringId,
 };
-use crate::pack::{EtymologyView, Pack};
+use crate::pack::{EtymologyView, Pack, deserialize_archived};
 
 /// Hard maximum traversal depth for [`Pack::walk_etymology`].
 pub const MAX_ETYMOLOGY_WALK_DEPTH: u8 = 16;
 
 /// Hard maximum number of visited entry nodes returned by [`Pack::walk_etymology`].
 pub const MAX_ETYMOLOGY_WALK_NODES: usize = 256;
+
+/// Hard maximum total descendant reflex nodes expanded across one [`Pack::walk_etymology`].
+pub const MAX_ETYMOLOGY_WALK_DESCENDANTS: usize = 256;
+
+/// Hard maximum nesting depth permitted when reconstructing a descendant reflex tree.
+pub const MAX_DESCENDANT_TREE_DEPTH: usize = 64;
 
 /// Resolved source attribution attached to an etymology link or descendant reflex.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,8 +110,8 @@ pub struct EtymologyStep {
     pub text: Option<String>,
     /// Outgoing etymology links with resolved attribution.
     pub links: Vec<ResolvedEtymologyLink>,
-    /// Nested descendant tree of this entry with resolved attribution.
-    pub descendants: Vec<ResolvedDescendant>,
+    /// Shared nested descendant tree of this entry with resolved attribution.
+    pub descendants: Arc<[ResolvedDescendant]>,
 }
 
 /// Bounded, cycle-safe etymology, cognate, and descendant walk rooted at one entry.
@@ -116,11 +123,13 @@ pub struct EtymologyWalk {
     pub steps: Vec<EtymologyStep>,
     /// All cognate links encountered across the walked steps with full attribution.
     pub cognates: Vec<ResolvedEtymologyLink>,
-    /// Nested descendant reflex tree of `root` with full attribution.
-    pub descendants: Vec<ResolvedDescendant>,
-    /// `true` if `max_depth` or `MAX_ETYMOLOGY_WALK_NODES` stopped traversal early.
+    /// Shared nested descendant reflex tree of `root` with full attribution.
+    pub descendants: Arc<[ResolvedDescendant]>,
+    /// `true` if `max_depth`, `MAX_ETYMOLOGY_WALK_NODES`, or `MAX_ETYMOLOGY_WALK_DESCENDANTS`
+    /// stopped traversal or descendant expansion early.
     pub truncated: bool,
-    /// `true` if a cycle across linked entries was encountered and skipped.
+    /// `true` if an actual cycle on the active traversal path (or a cyclic ID redirect)
+    /// was encountered and skipped.
     pub cycle_detected: bool,
 }
 
@@ -176,27 +185,28 @@ impl Pack {
 
     /// Walks etymology links, cognates, and descendant trees starting at `id`.
     ///
-    /// Follows ID redirects cleanly, guards against cycles across `target_id` links,
-    /// bounds depth to `max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH)` and visited steps to
-    /// [`MAX_ETYMOLOGY_WALK_NODES`], and preserves source/review attribution on every link
-    /// and descendant node.
+    /// Follows ID redirects cleanly, detects cycles on the active traversal path without
+    /// misclassifying DAG diamonds, bounds depth to `max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH)`,
+    /// visited entries to [`MAX_ETYMOLOGY_WALK_NODES`], and expanded descendant reflex nodes to
+    /// [`MAX_ETYMOLOGY_WALK_DESCENDANTS`], and preserves full source/review attribution.
     pub fn walk_etymology(&self, id: &str, max_depth: u8) -> Result<EtymologyWalk, PackError> {
         let root_idx = self.resolve_lookup_index(id)?;
         let effective_max_depth = max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH);
 
-        let mut visited: BTreeSet<u32> = BTreeSet::new();
-        visited.insert(root_idx);
-        let mut queue: VecDeque<(u32, u8, Option<EtymologyRelation>)> = VecDeque::new();
-        queue.push_back((root_idx, 0, None));
+        let mut enqueued: BTreeSet<u32> = BTreeSet::new();
+        enqueued.insert(root_idx);
+        let mut queue: VecDeque<(u32, u8, Option<EtymologyRelation>, Vec<u32>)> = VecDeque::new();
+        queue.push_back((root_idx, 0, None, vec![root_idx]));
 
         let mut steps = Vec::new();
         let mut cognates = Vec::new();
         type CognateKey = (String, Option<String>, Option<String>, Option<String>);
         let mut seen_cognates: BTreeSet<CognateKey> = BTreeSet::new();
+        let mut remaining_descendants = MAX_ETYMOLOGY_WALK_DESCENDANTS;
         let mut truncated = false;
         let mut cycle_detected = false;
 
-        while let Some((entry_idx, depth, via_relation)) = queue.pop_front() {
+        while let Some((entry_idx, depth, via_relation, path)) = queue.pop_front() {
             if steps.len() >= MAX_ETYMOLOGY_WALK_NODES {
                 truncated = true;
                 break;
@@ -208,9 +218,17 @@ impl Pack {
             let etym_view = self.etymology_by_index(entry_idx).ok_or_else(|| {
                 PackError::Archive("missing etymology section during walk".to_owned())
             })?;
-            let owned_etym = etym_view.to_owned()?;
-            let links = self.resolve_links(&owned_etym.links)?;
-            let descendants = self.build_descendants_tree(&owned_etym.descendants)?;
+            let archived_etym = etym_view.archived();
+            let text = archived_etym.text.as_ref().map(|s| s.as_str().to_owned());
+            let links = self.resolve_archived_links(archived_etym.links.as_slice())?;
+            let (descendants_vec, desc_truncated) = self.build_archived_descendants_tree_bounded(
+                archived_etym.descendants.as_slice(),
+                &mut remaining_descendants,
+            )?;
+            if desc_truncated {
+                truncated = true;
+            }
+            let descendants: Arc<[ResolvedDescendant]> = Arc::from(descendants_vec);
 
             for link in &links {
                 if link.relation == EtymologyRelation::Cognate {
@@ -227,21 +245,30 @@ impl Pack {
                 if let Some(target_id) = &link.target_id {
                     match self.resolve_lookup_index(target_id) {
                         Ok(target_idx) => {
-                            if visited.contains(&target_idx) {
+                            if path.contains(&target_idx) {
                                 cycle_detected = true;
-                            } else if depth < effective_max_depth {
-                                if visited.len() >= MAX_ETYMOLOGY_WALK_NODES {
-                                    truncated = true;
+                            } else if !enqueued.contains(&target_idx) {
+                                if depth < effective_max_depth {
+                                    if enqueued.len() >= MAX_ETYMOLOGY_WALK_NODES {
+                                        truncated = true;
+                                    } else {
+                                        enqueued.insert(target_idx);
+                                        let mut next_path = path.clone();
+                                        next_path.push(target_idx);
+                                        queue.push_back((
+                                            target_idx,
+                                            depth + 1,
+                                            Some(link.relation),
+                                            next_path,
+                                        ));
+                                    }
                                 } else {
-                                    visited.insert(target_idx);
-                                    queue.push_back((target_idx, depth + 1, Some(link.relation)));
+                                    truncated = true;
                                 }
-                            } else {
-                                truncated = true;
                             }
                         }
                         Err(PackError::NotFound | PackError::Retired) => {}
-                        Err(PackError::Archive(_)) => {
+                        Err(PackError::Archive(msg)) if msg.contains("redirect") => {
                             cycle_detected = true;
                         }
                         Err(other) => return Err(other),
@@ -253,7 +280,7 @@ impl Pack {
                 entry: entry_ref,
                 depth,
                 via_relation,
-                text: owned_etym.text,
+                text,
                 links,
                 descendants,
             });
@@ -265,8 +292,8 @@ impl Pack {
             .ok_or_else(|| PackError::Archive("etymology walk produced no root step".to_owned()))?;
         let descendants = steps
             .first()
-            .map(|s| s.descendants.clone())
-            .unwrap_or_default();
+            .map(|s| Arc::clone(&s.descendants))
+            .unwrap_or_else(|| Arc::from([]));
 
         Ok(EtymologyWalk {
             root,
@@ -278,12 +305,13 @@ impl Pack {
         })
     }
 
-    pub(crate) fn resolve_links(
+    pub(crate) fn resolve_archived_links(
         &self,
-        raw_links: &[EtymologyLink],
+        raw_links: &[ArchivedEtymologyLink],
     ) -> Result<Vec<ResolvedEtymologyLink>, PackError> {
         let mut out = Vec::with_capacity(raw_links.len());
-        for link in raw_links {
+        for raw in raw_links {
+            let link = deserialize_archived::<EtymologyLink>(raw)?;
             let lang = self
                 .string(link.lang)
                 .ok_or_else(|| {
@@ -293,9 +321,9 @@ impl Pack {
             out.push(ResolvedEtymologyLink {
                 relation: link.relation,
                 lang,
-                term: link.term.clone(),
-                gloss: link.gloss.clone(),
-                target_id: link.target_id.clone(),
+                term: link.term,
+                gloss: link.gloss,
+                target_id: link.target_id,
                 source: self.resolve_source(&link.source)?,
                 review: self.resolve_review(&link.review)?,
             });
@@ -303,46 +331,74 @@ impl Pack {
         Ok(out)
     }
 
-    pub(crate) fn build_descendants_tree(
+    pub(crate) fn build_archived_descendants_tree_bounded(
         &self,
-        flat: &[DescendantNode],
-    ) -> Result<Vec<ResolvedDescendant>, PackError> {
+        flat: &[ArchivedDescendantNode],
+        remaining_budget: &mut usize,
+    ) -> Result<(Vec<ResolvedDescendant>, bool), PackError> {
         if flat.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
-        let mut nodes: Vec<Option<ResolvedDescendant>> = Vec::with_capacity(flat.len());
-        for (idx, item) in flat.iter().enumerate() {
-            if let Some(p_idx) = item.parent_index
-                && (p_idx as usize) >= idx
-            {
-                return Err(PackError::Archive(
-                    "descendant node parent_index must precede child index".to_owned(),
-                ));
-            }
+        if *remaining_budget == 0 {
+            return Ok((Vec::new(), true));
+        }
+
+        let take = flat.len().min(*remaining_budget);
+        let was_truncated = take < flat.len();
+        *remaining_budget -= take;
+
+        let slice = &flat[..take];
+        let mut nodes: Vec<Option<ResolvedDescendant>> = Vec::with_capacity(take);
+        let mut depths: Vec<usize> = Vec::with_capacity(take);
+
+        for (idx, item) in slice.iter().enumerate() {
+            let parent_idx = item.parent_index.as_ref().map(|p| p.to_native());
+            let depth = if let Some(p_idx) = parent_idx {
+                if (p_idx as usize) >= idx {
+                    return Err(PackError::Archive(
+                        "descendant node parent_index must precede child index".to_owned(),
+                    ));
+                }
+                let d = depths[p_idx as usize] + 1;
+                if d >= MAX_DESCENDANT_TREE_DEPTH {
+                    return Err(PackError::Archive(format!(
+                        "descendant tree depth {d} exceeds maximum of {MAX_DESCENDANT_TREE_DEPTH}"
+                    )));
+                }
+                d
+            } else {
+                0
+            };
+            depths.push(depth);
+
+            let lang_id = StringId(item.lang.0.to_native());
             let lang = self
-                .string(item.lang)
+                .string(lang_id)
                 .ok_or_else(|| PackError::Archive("descendant lang string ID invalid".to_owned()))?
                 .to_owned();
+            let src = deserialize_archived::<SourceRef>(&item.source)?;
+            let rev = deserialize_archived::<ReviewRecord>(&item.review)?;
+
             nodes.push(Some(ResolvedDescendant {
                 lang,
-                term: item.term.clone(),
-                target_id: item.target_id.clone(),
+                term: item.term.as_str().to_owned(),
+                target_id: item.target_id.as_ref().map(|s| s.as_str().to_owned()),
                 uncertain: item.uncertain,
-                source: self.resolve_source(&item.source)?,
-                review: self.resolve_review(&item.review)?,
+                source: self.resolve_source(&src)?,
+                review: self.resolve_review(&rev)?,
                 children: Vec::new(),
             }));
         }
 
         // Attach children bottom-up so every child attaches after its own descendants.
         let mut roots = Vec::new();
-        for idx in (0..flat.len()).rev() {
+        for idx in (0..take).rev() {
             let node = nodes[idx]
                 .take()
                 .ok_or_else(|| PackError::Archive("duplicate descendant take".to_owned()))?;
-            if let Some(parent_idx) = flat[idx].parent_index {
+            if let Some(p_idx) = slice[idx].parent_index.as_ref().map(|p| p.to_native()) {
                 let parent = nodes
-                    .get_mut(parent_idx as usize)
+                    .get_mut(p_idx as usize)
                     .and_then(Option::as_mut)
                     .ok_or_else(|| {
                         PackError::Archive("missing descendant parent node".to_owned())
@@ -353,31 +409,34 @@ impl Pack {
             }
         }
 
-        // Reverse root and child lists because bottom-up attachment pushed them in reverse order.
+        // Reverse root and child lists iteratively (bottom-up attachment pushed in reverse).
         roots.reverse();
-        fn reverse_children(node: &mut ResolvedDescendant) {
+        let mut stack: Vec<&mut ResolvedDescendant> = roots.iter_mut().collect();
+        while let Some(node) = stack.pop() {
             node.children.reverse();
             for child in &mut node.children {
-                reverse_children(child);
+                stack.push(child);
             }
         }
-        for root in &mut roots {
-            reverse_children(root);
-        }
-        Ok(roots)
+
+        Ok((roots, was_truncated))
     }
 }
 
 impl<'a> EtymologyView<'a> {
     /// Returns outgoing etymology links with resolved language, source, and review strings.
     pub fn resolved_links(&self) -> Result<Vec<ResolvedEtymologyLink>, PackError> {
-        let owned = self.to_owned()?;
-        self.pack().resolve_links(&owned.links)
+        self.pack()
+            .resolve_archived_links(self.archived().links.as_slice())
     }
 
     /// Reconstructs the nested descendant reflex tree with resolved source and review strings.
     pub fn descendants_tree(&self) -> Result<Vec<ResolvedDescendant>, PackError> {
-        let owned = self.to_owned()?;
-        self.pack().build_descendants_tree(&owned.descendants)
+        let mut unlimited = usize::MAX;
+        let (roots, _) = self.pack().build_archived_descendants_tree_bounded(
+            self.archived().descendants.as_slice(),
+            &mut unlimited,
+        )?;
+        Ok(roots)
     }
 }

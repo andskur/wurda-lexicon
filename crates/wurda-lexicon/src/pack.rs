@@ -802,7 +802,7 @@ where
         .map_err(|_| PackError::Archive("rkyv archive failed validation".to_owned()))
 }
 
-fn deserialize_archived<T>(archived: &T::Archived) -> Result<T, PackError>
+pub(crate) fn deserialize_archived<T>(archived: &T::Archived) -> Result<T, PackError>
 where
     T: rkyv::Archive,
     T::Archived: rkyv::Deserialize<T, HighDeserializer<RkyvError>>,
