@@ -1,0 +1,690 @@
+//! Pure, deterministic headword, inflected-form, and English gloss search over [`Pack`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fst::{IntoStreamer, Streamer};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::error::PackError;
+use crate::format::{MAX_QUERY_CHARS, Posting, fold_term};
+use crate::model::EntryRef;
+use crate::pack::Pack;
+
+/// Default maximum number of results returned by [`Pack::search`].
+pub const DEFAULT_SEARCH_LIMIT: u16 = 20;
+
+/// Hard upper bound on results returned by [`Pack::search`].
+pub const MAX_SEARCH_LIMIT: u16 = 100;
+
+const MAX_PREFIX_SCAN: usize = 2048;
+const MAX_TYPO_KEY_SCAN: usize = 16_384;
+const MAX_GLOSS_CANDIDATES: usize = 2048;
+
+const STOP_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "be",
+    "of",
+    "one",
+    "or",
+    "someone",
+    "something",
+    "the",
+    "to",
+];
+
+/// Search strategy requested by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    /// Searches headwords, forms, and English glosses (or headwords and forms
+    /// only when the query contains Proto-Germanic characters or a leading `*`).
+    #[default]
+    Auto,
+    /// Searches headwords (exact, prefix, and optionally typos) only.
+    Headword,
+    /// Searches English glosses only.
+    Gloss,
+}
+
+/// Input parameters for [`Pack::search`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchQuery<'a> {
+    /// User query string (at most [`MAX_QUERY_CHARS`] Unicode scalar values).
+    pub text: &'a str,
+    /// Optional language tag filter (for example `Some("gem-pro")`).
+    pub language: Option<&'a str>,
+    /// Routing mode controlling which indexes are queried.
+    pub mode: SearchMode,
+    /// Maximum hits to return (`0` uses [`DEFAULT_SEARCH_LIMIT`] = 20; values above
+    /// [`MAX_SEARCH_LIMIT`] = 100 are clamped to 100).
+    pub limit: u16,
+    /// Enables bounded typo tolerance on headwords (`4..=7` folded chars: 1 edit;
+    /// `>= 8` folded chars: 2 edits, with single-edit digraph substitution for `th`, `hw`, `ae`).
+    pub typos: bool,
+}
+
+impl<'a> SearchQuery<'a> {
+    /// Creates a [`SearchQuery`] with [`SearchMode::Auto`], [`DEFAULT_SEARCH_LIMIT`],
+    /// no language filter, and typo tolerance enabled.
+    pub const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            language: None,
+            mode: SearchMode::Auto,
+            limit: DEFAULT_SEARCH_LIMIT,
+            typos: true,
+        }
+    }
+}
+
+/// Classification of how a [`SearchHit`] matched the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchKind {
+    /// Exact match against the folded headword lemma (`score = 1000`).
+    Headword,
+    /// Prefix match against a folded headword lemma (`score = 600..=699`).
+    HeadwordPrefix,
+    /// Fuzzy Levenshtein match against a folded headword lemma (`1` or `2` edits).
+    HeadwordTypo(u8),
+    /// Match against an English gloss in the given sense identifier (`"s1"`, `"s2"`, ...).
+    Gloss {
+        /// Matched sense identifier.
+        sense: String,
+    },
+    /// Exact match against a folded inflected form (`score = 550`).
+    Form {
+        /// Universal Dependencies morphological slot of the matched form.
+        slot: String,
+    },
+}
+
+/// Single ranked search hit returned by [`Pack::search`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// Lightweight summary of the matching entry.
+    pub entry: EntryRef,
+    /// How this entry matched the query.
+    pub matched: MatchKind,
+    /// Deterministic integer ranking score.
+    pub score: u32,
+    /// Short English gloss preview for display.
+    pub gloss_preview: String,
+}
+
+/// Ranked result set returned by [`Pack::search`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchResults {
+    /// Ranked hits ordered by descending score, shorter lemma, and stable entry ID.
+    pub hits: Vec<SearchHit>,
+    /// `true` when more matching entries existed than `limit` allowed or a scan bound truncated candidates.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateMatch {
+    score: u32,
+    kind_rank: u8,
+    matched: MatchKind,
+    gloss_preview: Option<String>,
+}
+
+pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchResults, PackError> {
+    let char_len = q.text.chars().count();
+    if char_len > MAX_QUERY_CHARS {
+        return Err(PackError::QueryTooLong {
+            len: char_len,
+            max: MAX_QUERY_CHARS,
+        });
+    }
+
+    let trimmed = q.text.trim();
+    if trimmed.is_empty() {
+        return Ok(SearchResults {
+            hits: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let effective_limit = if q.limit == 0 {
+        DEFAULT_SEARCH_LIMIT
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    } as usize;
+    let pgmc_only = has_pgmc_signal(trimmed);
+
+    let (run_headword, run_forms, run_gloss) = match q.mode {
+        SearchMode::Auto => (true, true, !pgmc_only),
+        SearchMode::Headword => (true, false, false),
+        SearchMode::Gloss => (false, false, true),
+    };
+
+    let mut best_by_entry: BTreeMap<u32, CandidateMatch> = BTreeMap::new();
+    let mut scan_truncated = false;
+
+    if run_headword && search_headwords(pack, trimmed, q.typos, &mut best_by_entry) {
+        scan_truncated = true;
+    }
+    if run_forms {
+        search_forms(pack, trimmed, &mut best_by_entry);
+    }
+    if run_gloss && search_glosses(pack, trimmed, &mut best_by_entry) {
+        scan_truncated = true;
+    }
+
+    let mut hits = Vec::with_capacity(best_by_entry.len());
+    for (entry_idx, cand) in best_by_entry {
+        let Some(view) = pack.entry_by_index(entry_idx) else {
+            continue;
+        };
+        let entry_ref = view.to_ref();
+        if let Some(lang_filter) = q.language
+            && entry_ref.lang != lang_filter
+        {
+            continue;
+        }
+        let gloss_preview = cand
+            .gloss_preview
+            .unwrap_or_else(|| default_gloss_preview(&view));
+        hits.push(SearchHit {
+            entry: entry_ref,
+            matched: cand.matched,
+            score: cand.score,
+            gloss_preview,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| {
+                a.entry
+                    .lemma
+                    .chars()
+                    .count()
+                    .cmp(&b.entry.lemma.chars().count())
+            })
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+
+    let truncated = hits.len() > effective_limit || scan_truncated;
+    hits.truncate(effective_limit);
+    Ok(SearchResults { hits, truncated })
+}
+
+fn has_pgmc_signal(query: &str) -> bool {
+    if query.starts_with('*') {
+        return true;
+    }
+    for ch in query.chars() {
+        if matches!(
+            ch,
+            'þ' | 'Þ'
+                | 'ð'
+                | 'Ð'
+                | 'ƕ'
+                | 'Ƕ'
+                | 'æ'
+                | 'Æ'
+                | 'ǫ'
+                | 'Ǫ'
+                | 'ŋ'
+                | 'Ŋ'
+                | 'ʀ'
+                | 'Ʀ'
+                | 'ƀ'
+                | 'Ƀ'
+                | 'ǥ'
+                | 'Ǥ'
+                | 'đ'
+                | 'Đ'
+                | 'ø'
+                | 'Ø'
+                | 'ǣ'
+                | 'Ǣ'
+                | 'ǭ'
+                | 'Ǭ'
+                | 'ā'
+                | 'Ā'
+                | 'ē'
+                | 'Ē'
+                | 'ī'
+                | 'Ī'
+                | 'ō'
+                | 'Ō'
+                | 'ū'
+                | 'Ū'
+                | 'ą'
+                | 'Ą'
+                | 'ę'
+                | 'Ę'
+                | 'į'
+                | 'Į'
+                | 'ų'
+                | 'Ų'
+                | '₀'..='₉'
+        ) {
+            return true;
+        }
+    }
+    // Also catch decomposed macrons (U+0304), ogoneks (U+0328), or combining underdots (U+0323)
+    // without flagging standard English diacritics (`café`, `naïve`) or punctuation (`king’s`).
+    query
+        .nfd()
+        .any(|c| matches!(c, '\u{0304}' | '\u{0328}' | '\u{0323}'))
+}
+
+fn record_candidate(
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+    entry_idx: u32,
+    cand: CandidateMatch,
+) {
+    match best_by_entry.get_mut(&entry_idx) {
+        None => {
+            best_by_entry.insert(entry_idx, cand);
+        }
+        Some(existing) => {
+            let better = cand.score > existing.score
+                || (cand.score == existing.score && cand.kind_rank < existing.kind_rank);
+            if better {
+                *existing = cand;
+            }
+        }
+    }
+}
+
+fn search_headwords(
+    pack: &Pack,
+    raw_query: &str,
+    typos: bool,
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+) -> bool {
+    let folded = fold_term(raw_query);
+    if folded.is_empty() {
+        return false;
+    }
+    let folded_chars: Vec<char> = folded.chars().collect();
+    let query_folded_len = folded_chars.len();
+
+    if let Some(offset) = pack.fst_lemma().get(&folded) {
+        for p in pack.read_postings_slice(offset) {
+            record_candidate(
+                best_by_entry,
+                p.entry_idx,
+                CandidateMatch {
+                    score: 1000,
+                    kind_rank: 0,
+                    matched: MatchKind::Headword,
+                    gloss_preview: None,
+                },
+            );
+        }
+    }
+
+    // Folded prefix scan using bounded FST range streaming.
+    let mut prefix_truncated = false;
+    let mut prefix_stream = pack.fst_lemma().range().ge(&folded).into_stream();
+    let mut prefix_scanned = 0usize;
+    while let Some((key_bytes, offset)) = prefix_stream.next() {
+        let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+            break;
+        };
+        if !key_str.starts_with(&folded) {
+            break;
+        }
+        if key_str == folded {
+            continue;
+        }
+        prefix_scanned += 1;
+        if prefix_scanned > MAX_PREFIX_SCAN {
+            prefix_truncated = true;
+            break;
+        }
+        let extra_chars = key_str.chars().count().saturating_sub(query_folded_len) as u32;
+        let score = 700u32.saturating_sub(extra_chars).max(600);
+        for p in pack.read_postings_slice(offset) {
+            record_candidate(
+                best_by_entry,
+                p.entry_idx,
+                CandidateMatch {
+                    score,
+                    kind_rank: 3,
+                    matched: MatchKind::HeadwordPrefix,
+                    gloss_preview: None,
+                },
+            );
+        }
+    }
+
+    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys (reusing three DP rows
+    // so digraph substitutions `th`/`hw`/`ae` <-> 1 char also cost 1 edit).
+    let mut typo_truncated = false;
+    if typos && query_folded_len >= 4 {
+        let max_edits: usize = if query_folded_len >= 8 { 2 } else { 1 };
+        let mut row_m2 = vec![0usize; query_folded_len + 1];
+        let mut row_m1 = vec![0usize; query_folded_len + 1];
+        let mut curr = vec![0usize; query_folded_len + 1];
+        let mut key_chars = Vec::with_capacity(64);
+        let mut stream = pack.fst_lemma().stream();
+        let mut typo_scanned = 0usize;
+        while let Some((key_bytes, offset)) = stream.next() {
+            typo_scanned += 1;
+            if typo_scanned > MAX_TYPO_KEY_SCAN {
+                typo_truncated = true;
+                break;
+            }
+            let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+                continue;
+            };
+            // Cheap byte-length lower bound: each char is at least 1 UTF-8 byte.
+            if key_bytes.len() + max_edits < query_folded_len {
+                continue;
+            }
+            if key_str == folded {
+                continue;
+            }
+            key_chars.clear();
+            key_chars.extend(key_str.chars());
+            if key_chars.len().abs_diff(query_folded_len) > max_edits {
+                continue;
+            }
+            let Some(dist) = bounded_levenshtein(
+                &key_chars,
+                &folded_chars,
+                max_edits,
+                &mut row_m2,
+                &mut row_m1,
+                &mut curr,
+            ) else {
+                continue;
+            };
+            if dist == 0 || dist > max_edits {
+                continue;
+            }
+            let score = if dist == 1 { 500 } else { 400 };
+            let rank = if dist == 1 { 6 } else { 7 };
+            for p in pack.read_postings_slice(offset) {
+                record_candidate(
+                    best_by_entry,
+                    p.entry_idx,
+                    CandidateMatch {
+                        score,
+                        kind_rank: rank,
+                        matched: MatchKind::HeadwordTypo(dist as u8),
+                        gloss_preview: None,
+                    },
+                );
+            }
+        }
+    }
+
+    prefix_truncated || typo_truncated
+}
+
+fn search_forms(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, CandidateMatch>) {
+    let folded = fold_term(raw_query);
+    if folded.is_empty() {
+        return;
+    }
+    let Some(offset) = pack.fst_form().get(&folded) else {
+        return;
+    };
+    for p in pack.read_postings_slice(offset) {
+        let Some(forms_view) = pack.forms_by_index(p.entry_idx) else {
+            continue;
+        };
+        let Some(row) = forms_view.archived().rows.get(p.secondary as usize) else {
+            continue;
+        };
+        let Some(slot) = pack.string(crate::model::StringId(row.slot.0.to_native())) else {
+            continue;
+        };
+        record_candidate(
+            best_by_entry,
+            p.entry_idx,
+            CandidateMatch {
+                score: 550,
+                kind_rank: 5,
+                matched: MatchKind::Form {
+                    slot: slot.to_owned(),
+                },
+                gloss_preview: None,
+            },
+        );
+    }
+}
+
+fn search_glosses(
+    pack: &Pack,
+    raw_query: &str,
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+) -> bool {
+    let raw_tokens = tokenize_gloss_words(raw_query);
+    if raw_tokens.is_empty() {
+        return false;
+    }
+    let mut query_terms: Vec<String> = raw_tokens
+        .iter()
+        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    if query_terms.is_empty() {
+        query_terms = raw_tokens.clone();
+    }
+    query_terms.sort();
+    query_terms.dedup();
+
+    // Intersect candidate `(entry_idx, sense_idx)` sets across all query words.
+    let mut intersection: Option<BTreeSet<(u32, u32)>> = None;
+    for term in &query_terms {
+        let mut per_term: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for variant in gloss_query_variants(term) {
+            if let Some(offset) = pack.fst_gloss().get(&variant) {
+                for p in pack.read_postings_slice(offset) {
+                    per_term.insert((p.entry_idx, p.secondary));
+                }
+            }
+        }
+        match intersection {
+            None => intersection = Some(per_term),
+            Some(prev) => {
+                let next: BTreeSet<(u32, u32)> = prev.intersection(&per_term).copied().collect();
+                intersection = Some(next);
+            }
+        }
+        if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
+            return false;
+        }
+    }
+
+    let Some(candidates) = intersection else {
+        return false;
+    };
+
+    let lowered_query = raw_query.to_lowercase();
+    let query_word_stem_sets: Vec<BTreeSet<String>> = query_terms
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+    let raw_query_stem_sets: Vec<BTreeSet<String>> = raw_tokens
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+
+    let mut gloss_truncated = false;
+    for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
+        if checked >= MAX_GLOSS_CANDIDATES {
+            gloss_truncated = true;
+            break;
+        }
+        let Some(view) = pack.entry_by_index(entry_idx) else {
+            continue;
+        };
+        let Some(sense) = view.archived().senses.get(sense_idx as usize) else {
+            continue;
+        };
+
+        let mut best_for_sense: Option<(u32, u8, String)> = None;
+        for gloss in sense.glosses.iter() {
+            let trimmed_gloss = gloss.text.as_str().trim();
+            if trimmed_gloss.to_lowercase() == lowered_query
+                || is_stemmed_exact_gloss(trimmed_gloss, &raw_query_stem_sets)
+            {
+                let (score, rank) = if sense_idx == 0 { (900, 1) } else { (850, 2) };
+                best_for_sense = Some((score, rank, trimmed_gloss.to_owned()));
+                break;
+            }
+            let gloss_word_stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
+                .into_iter()
+                .flat_map(|w| english_singular_candidates(&w))
+                .collect();
+            let all_match = query_word_stem_sets
+                .iter()
+                .all(|req| !req.is_disjoint(&gloss_word_stems));
+            if all_match && best_for_sense.is_none() {
+                best_for_sense = Some((600, 4, trimmed_gloss.to_owned()));
+            }
+        }
+
+        if let Some((score, rank, preview)) = best_for_sense {
+            record_candidate(
+                best_by_entry,
+                entry_idx,
+                CandidateMatch {
+                    score,
+                    kind_rank: rank,
+                    matched: MatchKind::Gloss {
+                        sense: sense.id.as_str().to_owned(),
+                    },
+                    gloss_preview: Some(preview),
+                },
+            );
+        }
+    }
+
+    gloss_truncated
+}
+
+fn is_stemmed_exact_gloss(gloss_text: &str, raw_query_stem_sets: &[BTreeSet<String>]) -> bool {
+    let gloss_tokens = tokenize_gloss_words(gloss_text);
+    if gloss_tokens.len() != raw_query_stem_sets.len() || gloss_tokens.is_empty() {
+        return false;
+    }
+    gloss_tokens
+        .iter()
+        .zip(raw_query_stem_sets.iter())
+        .all(|(gt, q_stems)| {
+            english_singular_candidates(gt)
+                .iter()
+                .any(|cand| q_stems.contains(cand))
+        })
+}
+
+fn tokenize_gloss_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn english_singular_candidates(word: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    out.push(word.to_owned());
+    if word.len() > 4
+        && let Some(stem) = word.strip_suffix("ies")
+    {
+        out.push(format!("{stem}y"));
+    }
+    if word.len() > 3
+        && let Some(stem) = word.strip_suffix("es")
+    {
+        out.push(stem.to_owned());
+    }
+    if word.len() > 2
+        && let Some(stem) = word.strip_suffix('s')
+        && !stem.ends_with('s')
+    {
+        out.push(stem.to_owned());
+    }
+    out
+}
+
+fn gloss_query_variants(word: &str) -> Vec<String> {
+    let mut variants = english_singular_candidates(word);
+    for base in english_singular_candidates(word) {
+        variants.push(format!("{base}s"));
+        variants.push(format!("{base}es"));
+        if base.len() > 2
+            && let Some(stem_y) = base.strip_suffix('y')
+        {
+            variants.push(format!("{stem_y}ies"));
+        }
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+fn default_gloss_preview(view: &crate::pack::EntryView<'_>) -> String {
+    view.archived()
+        .senses
+        .first()
+        .and_then(|s| s.glosses.first())
+        .map(|g| g.text.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+const fn is_folded_digraph(c0: char, c1: char) -> bool {
+    matches!((c0, c1), ('t', 'h') | ('h', 'w') | ('a', 'e'))
+}
+
+fn bounded_levenshtein(
+    a: &[char],
+    b: &[char],
+    max_edits: usize,
+    row_m2: &mut [usize],
+    row_m1: &mut [usize],
+    curr: &mut [usize],
+) -> Option<usize> {
+    let m = b.len();
+    for (j, slot) in row_m1[..=m].iter_mut().enumerate() {
+        *slot = j;
+    }
+    row_m2[..=m].copy_from_slice(&row_m1[..=m]);
+
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        let a_digraph = i >= 1 && is_folded_digraph(a[i - 1], ac);
+
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let mut val = (row_m1[j + 1] + 1).min(curr[j] + 1).min(row_m1[j] + cost);
+            if a_digraph {
+                val = val.min(row_m2[j] + 1);
+            }
+            if j >= 1 && is_folded_digraph(b[j - 1], bc) {
+                val = val.min(row_m1[j - 1] + 1);
+            }
+            curr[j + 1] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_edits {
+            return None;
+        }
+        row_m2[..=m].copy_from_slice(&row_m1[..=m]);
+        row_m1[..=m].copy_from_slice(&curr[..=m]);
+    }
+    (row_m1[m] <= max_edits).then_some(row_m1[m])
+}
+
+impl Pack {
+    pub(crate) fn read_postings_slice(&self, offset: u64) -> Vec<Posting> {
+        let Ok(off) = usize::try_from(offset) else {
+            return Vec::new();
+        };
+        crate::format::decode_postings(self.bytes_slice_postings(), off).unwrap_or_default()
+    }
+}

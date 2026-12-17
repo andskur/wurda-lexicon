@@ -30,7 +30,15 @@ pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
 const MAX_REDIRECT_HOPS: usize = 8;
 
 #[derive(Debug, Clone)]
-struct ArcSpan {
+pub(crate) enum RedirectLookupError {
+    NotFound,
+    Retired,
+    Cycle(String),
+    DepthExceeded,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ArcSpan {
     bytes: Arc<[u8]>,
     start: usize,
     end: usize,
@@ -304,9 +312,26 @@ impl Pack {
         Resolution::NotFound
     }
 
+    /// Looks up an entry by ID, following redirects and returning explicit
+    /// [`PackError::NotFound`], [`PackError::Retired`], or [`PackError::Archive`]
+    /// (on redirect cycles or depth overflow).
+    pub fn lookup(&self, id: &str) -> Result<EntryView<'_>, PackError> {
+        let index = self.resolve_lookup_index(id)?;
+        self.entry_by_index(index)
+            .ok_or_else(|| PackError::Archive("entry index out of range".to_owned()))
+    }
+
+    /// Searches headwords, inflected forms, and English glosses deterministically.
+    pub fn search(
+        &self,
+        q: &crate::search::SearchQuery<'_>,
+    ) -> Result<crate::search::SearchResults, PackError> {
+        crate::search::execute_search(self, q)
+    }
+
     /// Looks up an entry by ID, following redirects up to a fixed hop limit.
     pub fn entry(&self, id: &str) -> Option<EntryView<'_>> {
-        let index = self.resolve_final_index(id)?;
+        let index = self.resolve_lookup_index(id).ok()?;
         self.entry_by_index(index)
     }
 
@@ -319,7 +344,7 @@ impl Pack {
 
     /// Looks up the packed forms for an entry ID (following redirects).
     pub fn forms(&self, id: &str) -> Option<FormsView<'_>> {
-        let index = self.resolve_final_index(id)?;
+        let index = self.resolve_lookup_index(id).ok()?;
         self.forms_by_index(index)
     }
 
@@ -332,7 +357,7 @@ impl Pack {
 
     /// Looks up etymology and descendant edges for an entry ID (following redirects).
     pub fn etymology(&self, id: &str) -> Option<EtymologyView<'_>> {
-        let index = self.resolve_final_index(id)?;
+        let index = self.resolve_lookup_index(id).ok()?;
         self.etymology_by_index(index)
     }
 
@@ -344,8 +369,6 @@ impl Pack {
     }
 
     /// Lists all name element entries attested for the given compounding position.
-    ///
-    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn name_elements(&self, position: Position) -> Vec<EntryRef> {
         let indices = match position {
             Position::First => &self.names_first,
@@ -361,8 +384,6 @@ impl Pack {
     }
 
     /// Finds entries whose folded lemma matches `lemma` deterministically.
-    ///
-    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
         let Some(offset) = self.fst_lemma.get(&folded) else {
@@ -389,8 +410,6 @@ impl Pack {
     }
 
     /// Finds entries that inflect to `form` (matched after folding).
-    ///
-    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_form(&self, form: &str) -> Vec<FormHit> {
         let folded = fold_term(form);
         let Some(offset) = self.fst_form.get(&folded) else {
@@ -400,8 +419,6 @@ impl Pack {
     }
 
     /// Finds entries or inflected forms matching the exact `key` in `FST_RUNEKEY`.
-    ///
-    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_rune_key(&self, key: &str) -> Vec<FormHit> {
         let Some(offset) = self.fst_runekey.get(key) else {
             return Vec::new();
@@ -410,8 +427,6 @@ impl Pack {
     }
 
     /// Returns raw postings for a lowercased English gloss word from `FST_GLOSS`.
-    ///
-    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn gloss_postings(&self, word: &str) -> Vec<Posting> {
         let lowered = word.to_lowercase();
         let Some(offset) = self.fst_gloss.get(&lowered) else {
@@ -470,16 +485,55 @@ impl Pack {
         Ok(out)
     }
 
-    fn resolve_final_index(&self, id: &str) -> Option<u32> {
+    pub(crate) fn resolve_lookup_outcome(&self, id: &str) -> Result<u32, RedirectLookupError> {
         let mut current = id.to_owned();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
         for _ in 0..MAX_REDIRECT_HOPS {
+            if !visited.insert(current.clone()) {
+                return Err(RedirectLookupError::Cycle(current));
+            }
             match self.resolve(&current) {
-                Resolution::Found { entry_index } => return Some(entry_index),
-                Resolution::Redirected { to } => current = to,
-                Resolution::Retired | Resolution::NotFound => return None,
+                Resolution::Found { entry_index } => return Ok(entry_index),
+                Resolution::Redirected { to } => {
+                    if visited.contains(&to) {
+                        return Err(RedirectLookupError::Cycle(to));
+                    }
+                    current = to;
+                }
+                Resolution::Retired => return Err(RedirectLookupError::Retired),
+                Resolution::NotFound => return Err(RedirectLookupError::NotFound),
             }
         }
-        None
+        Err(RedirectLookupError::DepthExceeded)
+    }
+
+    pub(crate) fn resolve_lookup_index(&self, id: &str) -> Result<u32, PackError> {
+        self.resolve_lookup_outcome(id).map_err(|err| match err {
+            RedirectLookupError::NotFound => PackError::NotFound,
+            RedirectLookupError::Retired => PackError::Retired,
+            RedirectLookupError::Cycle(at) => {
+                PackError::Archive(format!("redirect cycle detected at '{at}'"))
+            }
+            RedirectLookupError::DepthExceeded => {
+                PackError::Archive("redirect chain exceeded maximum hop depth".to_owned())
+            }
+        })
+    }
+
+    pub(crate) const fn fst_lemma(&self) -> &fst::Map<ArcSpan> {
+        &self.fst_lemma
+    }
+
+    pub(crate) const fn fst_form(&self) -> &fst::Map<ArcSpan> {
+        &self.fst_form
+    }
+
+    pub(crate) const fn fst_gloss(&self) -> &fst::Map<ArcSpan> {
+        &self.fst_gloss
+    }
+
+    pub(crate) fn bytes_slice_postings(&self) -> &[u8] {
+        &self.bytes[self.postings_range.clone()]
     }
 
     fn read_postings(&self, offset: u64) -> Vec<Posting> {
@@ -763,7 +817,7 @@ where
         .map_err(|_| PackError::Archive("rkyv archive failed validation".to_owned()))
 }
 
-fn deserialize_archived<T>(archived: &T::Archived) -> Result<T, PackError>
+pub(crate) fn deserialize_archived<T>(archived: &T::Archived) -> Result<T, PackError>
 where
     T: rkyv::Archive,
     T::Archived: rkyv::Deserialize<T, HighDeserializer<RkyvError>>,
