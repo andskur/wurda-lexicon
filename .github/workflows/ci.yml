@@ -5,40 +5,11 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  check:
-    name: Rust checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: rustfmt,clippy
-          targets: wasm32-unknown-unknown
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --workspace --all-features
-
-      - name: Check wasm32 build
-        run: cargo check -p wurda-lexicon --target wasm32-unknown-unknown
-
-      - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny,cargo-audit
-
-      - name: Run cargo-deny
-        run: cargo deny check licenses bans sources
-
-      - name: Run cargo-audit
-        run: cargo audit
+  ci:
+    uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@main
+    with:
+      wasm-args: "-p wurda-lexicon"
