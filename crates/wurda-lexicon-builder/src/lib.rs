@@ -15,8 +15,8 @@ pub use extract::{
     sha256_file, verify_file_sha256,
 };
 pub use ids::{
-    ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId, lemma_slug,
-    parse_entry_id,
+    AssignMode, ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId,
+    UnassignedRecord, lemma_slug, parse_entry_id,
 };
 pub use import::{
     ImportConfig, ImportError, ImportKey, ImportReport, ImportedEntry, UnmappedRecord, import_jsonl,

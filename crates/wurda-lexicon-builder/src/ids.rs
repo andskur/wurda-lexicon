@@ -13,7 +13,6 @@ use wurda_lexicon::{RedirectRecord, RedirectTarget};
 
 use crate::extract::EtymSortKey;
 use crate::import::{ImportKey, ImportedEntry};
-use crate::pack_writer::EntryInput;
 
 /// Exact TSV header line required at line 1 of an ID map file.
 pub const ID_MAP_HEADER: &str = "id\tlemma\tpos\tpage\tetymology_number\tstate\tdate";
@@ -70,6 +69,20 @@ pub enum IdError {
         state: String,
     },
 
+    /// Target `(page, pos, etymology_number)` key already belongs to another active row.
+    #[error(
+        "target key ({}/{}/{}) already belongs to active ID '{existing_id}'",
+        key.page,
+        key.pos,
+        key.etymology_number
+    )]
+    ConflictingActiveKey {
+        /// Colliding composite key.
+        key: ImportKey,
+        /// Existing active identifier holding that key.
+        existing_id: String,
+    },
+
     /// Entry redirects directly to itself.
     #[error("entry ID '{0}' cannot redirect to itself")]
     SelfRedirect(String),
@@ -114,8 +127,8 @@ pub enum IdError {
         value: String,
     },
 
-    /// Date string does not match `YYYY-MM-DD`.
-    #[error("invalid ISO-8601 date '{0}', expected YYYY-MM-DD")]
+    /// Date string does not represent a valid `YYYY-MM-DD` calendar date.
+    #[error("invalid ISO-8601 calendar date '{0}', expected valid YYYY-MM-DD")]
     InvalidDate(String),
 }
 
@@ -157,7 +170,7 @@ pub struct IdMapEntry {
     pub etymology_number: String,
     /// Current lifecycle state (`active`, `redirect:<id>`, or `retired`).
     pub state: IdState,
-    /// ISO-8601 date (`YYYY-MM-DD`) of initial assignment or last state change.
+    /// ISO-8601 calendar date (`YYYY-MM-DD`) of initial assignment or last state change.
     pub date: String,
 }
 
@@ -172,7 +185,32 @@ impl IdMapEntry {
     }
 }
 
-/// Outcome report returned by [`IdMap::assign_ids`].
+/// Policy controlling whether new incoming keys may mint IDs during a run
+/// that leaves existing active entries unmatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssignMode {
+    /// Hold unmatched new incoming records in `pending_new` whenever any
+    /// existing active row goes unmatched, preventing split-minting on renames.
+    #[default]
+    HoldNewWhenUnmatched,
+    /// Mint new IDs for unambiguous new incoming keys even when existing active
+    /// rows remain unmatched.
+    AllowNewWithUnmatched,
+}
+
+/// Descriptor for an imported entry held without a minted ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnassignedRecord {
+    /// Composite matching key `(page, pos, etymology_number)`.
+    pub key: ImportKey,
+    /// Headword lemma from the imported entry.
+    pub lemma: String,
+    /// Human-readable reason explaining why no ID was minted or matched.
+    pub reason: String,
+}
+
+/// Outcome report returned by [`IdMap::assign_ids`] and [`IdMap::assign_ids_with_mode`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IdAssignmentReport {
     /// Total imported entries that received an ID in `entry.id`.
@@ -181,12 +219,12 @@ pub struct IdAssignmentReport {
     pub matched: usize,
     /// Sorted list of new entry IDs created during this run.
     pub newly_created: Vec<String>,
-    /// Existing active rows in the target language that matched no imported record.
+    /// Existing active rows in the target language that were not unambiguously matched.
     pub unmatched: Vec<IdMapEntry>,
-    /// Keys appearing more than once in the imported batch `(key, count)`.
-    pub duplicate_keys: Vec<(ImportKey, usize)>,
-    /// Keys whose existing active row count differed from the imported batch count.
-    pub ambiguous_keys: Vec<ImportKey>,
+    /// New incoming records held pending curation because existing active rows were unmatched.
+    pub pending_new: Vec<UnassignedRecord>,
+    /// Records whose `(page, pos, etymology_number)` key occurred multiple times and must be curated.
+    pub ambiguous_records: Vec<UnassignedRecord>,
 }
 
 /// Parsed components of a valid `<lang>/<slug>-<n>` identifier.
@@ -267,9 +305,8 @@ impl IdMap {
             entries.insert(entry.id.clone(), entry);
         }
 
-        let map = Self { entries };
-        map.validate_redirects()?;
-        Ok(map)
+        validate_redirects_map(&entries)?;
+        Ok(Self { entries })
     }
 
     /// Loads and validates an ID map from disk.
@@ -303,7 +340,7 @@ impl IdMap {
 
     /// Atomically writes the TSV ID map to `path` via a sibling temporary file.
     pub fn write_path(&self, path: &Path) -> Result<(), IdError> {
-        self.validate_redirects()?;
+        validate_redirects_map(&self.entries)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -386,26 +423,39 @@ impl IdMap {
             .collect()
     }
 
-    /// Assigns permanent IDs to `imported` entries for `lang`, updating the map in place.
-    ///
-    /// Existing active rows in `lang` are matched by `(page, pos, etymology_number)`.
-    /// New entries are ordered deterministically by `(page, pos, etymology_number)`
-    /// regardless of slice order and assigned `<lang>/<slug>-<n>` using one above the
-    /// highest `n` ever recorded (including retired and redirected rows).
+    /// Assigns permanent IDs to `imported` entries using [`AssignMode::HoldNewWhenUnmatched`].
     pub fn assign_ids(
         &mut self,
         imported: &mut [ImportedEntry],
         lang: &str,
         date: &str,
     ) -> Result<IdAssignmentReport, IdError> {
+        self.assign_ids_with_mode(imported, lang, date, AssignMode::HoldNewWhenUnmatched)
+    }
+
+    /// Assigns permanent IDs to `imported` entries under `mode`, committing atomically on success.
+    ///
+    /// Existing active rows in `lang` match uniquely on `(page, pos, etymology_number)`.
+    /// Keys occurring more than once in either the import batch or active map are never
+    /// auto-matched or auto-minted and instead go to `ambiguous_records` for curation.
+    pub fn assign_ids_with_mode(
+        &mut self,
+        imported: &mut [ImportedEntry],
+        lang: &str,
+        date: &str,
+        mode: AssignMode,
+    ) -> Result<IdAssignmentReport, IdError> {
         validate_lang(lang)?;
         validate_iso_date(date)?;
-        self.validate_redirects()?;
+        validate_redirects_map(&self.entries)?;
+
+        let mut next_entries = self.entries.clone();
+        let mut assigned_ids: Vec<Option<String>> = vec![None; imported.len()];
 
         let mut max_n: BTreeMap<String, u32> = BTreeMap::new();
         let mut active_by_key: BTreeMap<ImportKey, Vec<String>> = BTreeMap::new();
 
-        for row in self.entries.values() {
+        for row in next_entries.values() {
             let parsed = parse_entry_id(&row.id)?;
             if parsed.lang == lang {
                 let prefix = format!("{}/{}", parsed.lang, parsed.slug);
@@ -420,6 +470,9 @@ impl IdMap {
                         .push(row.id.clone());
                 }
             }
+        }
+        for ids in active_by_key.values_mut() {
+            ids.sort_by(|a, b| compare_ids_numeric(a, b));
         }
 
         let mut incoming_by_key: BTreeMap<ImportKey, Vec<usize>> = BTreeMap::new();
@@ -439,80 +492,116 @@ impl IdMap {
         let mut unmatched_ids: BTreeSet<String> =
             active_by_key.values().flatten().cloned().collect();
 
-        for (key, mut idxs) in incoming_by_key {
-            if idxs.len() > 1 {
-                report.duplicate_keys.push((key.clone(), idxs.len()));
-                idxs.sort_by(|&a, &b| compare_tie_entries(&imported[a].entry, &imported[b].entry));
+        for (key, idxs) in incoming_by_key {
+            let existing_ids = active_by_key.get(&key);
+            let existing_len = existing_ids.map_or(0, Vec::len);
+
+            if idxs.len() > 1 || existing_len > 1 {
+                for idx in idxs {
+                    report.ambiguous_records.push(UnassignedRecord {
+                        key: key.clone(),
+                        lemma: imported[idx].entry.lemma.clone(),
+                        reason: format!(
+                            "duplicate key in extract ({}) or active map ({existing_len}) requires manual curation",
+                            existing_len.max(2)
+                        ),
+                    });
+                }
+                continue;
             }
 
-            if let Some(existing_ids) = active_by_key.get(&key) {
-                if existing_ids.len() == idxs.len() {
-                    for (idx, existing_id) in idxs.into_iter().zip(existing_ids.iter()) {
-                        imported[idx].entry.id = existing_id.clone();
-                        unmatched_ids.remove(existing_id);
-                        report.matched += 1;
-                        report.assigned += 1;
-                    }
-                } else {
-                    report.ambiguous_keys.push(key);
-                }
+            if let Some(existing_id) = existing_ids.and_then(|ids| ids.first()) {
+                let idx = idxs[0];
+                assigned_ids[idx] = Some(existing_id.clone());
+                unmatched_ids.remove(existing_id);
+                report.matched += 1;
+                report.assigned += 1;
             } else {
-                new_indices.extend(idxs);
+                new_indices.push(idxs[0]);
             }
         }
 
         for id in unmatched_ids {
-            if let Some(row) = self.entries.get(&id) {
+            if let Some(row) = next_entries.get(&id) {
                 report.unmatched.push(row.clone());
             }
         }
+        report
+            .unmatched
+            .sort_by(|a, b| compare_ids_numeric(&a.id, &b.id));
+        report.ambiguous_records.sort_by(compare_unassigned);
 
         new_indices.sort_by(|&a, &b| compare_new_entries(&imported[a], &imported[b]));
 
-        for idx in new_indices {
-            let slug = lemma_slug(&imported[idx].entry.lemma);
-            let prefix = format!("{lang}/{slug}");
-            let next_n = max_n.get(&prefix).copied().unwrap_or(0) + 1;
-            max_n.insert(prefix.clone(), next_n);
-
-            let new_id = format!("{prefix}-{next_n}");
-            if let Some(existing) = self.entries.get(&new_id) {
-                return Err(match existing.state {
-                    IdState::Retired => IdError::RetiredIdReused(new_id),
-                    _ => IdError::DuplicateId(new_id),
+        if mode == AssignMode::HoldNewWhenUnmatched && !report.unmatched.is_empty() {
+            for idx in new_indices {
+                report.pending_new.push(UnassignedRecord {
+                    key: imported[idx].key.clone(),
+                    lemma: imported[idx].entry.lemma.clone(),
+                    reason: format!(
+                        "held while {} existing active ID(s) are unmatched",
+                        report.unmatched.len()
+                    ),
                 });
             }
+        } else {
+            for idx in new_indices {
+                let slug = lemma_slug(&imported[idx].entry.lemma);
+                let prefix = format!("{lang}/{slug}");
+                let next_n = max_n.get(&prefix).copied().unwrap_or(0) + 1;
+                max_n.insert(prefix.clone(), next_n);
 
-            let row = IdMapEntry {
-                id: new_id.clone(),
-                lemma: imported[idx].entry.lemma.clone(),
-                pos: imported[idx].key.pos.clone(),
-                page: imported[idx].key.page.clone(),
-                etymology_number: imported[idx].key.etymology_number.clone(),
-                state: IdState::Active,
-                date: date.to_owned(),
-            };
-            self.entries.insert(new_id.clone(), row);
-            imported[idx].entry.id = new_id.clone();
-            report.newly_created.push(new_id);
-            report.assigned += 1;
+                let new_id = format!("{prefix}-{next_n}");
+                if let Some(existing) = next_entries.get(&new_id) {
+                    return Err(match existing.state {
+                        IdState::Retired => IdError::RetiredIdReused(new_id),
+                        _ => IdError::DuplicateId(new_id),
+                    });
+                }
+
+                let row = IdMapEntry {
+                    id: new_id.clone(),
+                    lemma: imported[idx].entry.lemma.clone(),
+                    pos: imported[idx].key.pos.clone(),
+                    page: imported[idx].key.page.clone(),
+                    etymology_number: imported[idx].key.etymology_number.clone(),
+                    state: IdState::Active,
+                    date: date.to_owned(),
+                };
+                next_entries.insert(new_id.clone(), row);
+                assigned_ids[idx] = Some(new_id.clone());
+                report.newly_created.push(new_id);
+                report.assigned += 1;
+            }
         }
 
+        // Commit both map mutations and entry IDs together only after all validation passes.
+        self.entries = next_entries;
+        for (item, maybe_id) in imported.iter_mut().zip(assigned_ids) {
+            if let Some(id) = maybe_id {
+                item.entry.id = id;
+            }
+        }
         Ok(report)
     }
 
-    /// Updates an active entry's Wiktionary page, part of speech, or etymology number
-    /// after an upstream rename or split (`entry.move`), preserving its permanent ID.
+    /// Updates an active entry's Wiktionary page and optional lemma, part of speech,
+    /// or etymology number after an upstream rename or split (`entry.move`), preserving
+    /// its permanent ID. Rejects moves onto a key already held by another active entry.
     pub fn move_entry(
         &mut self,
         id: &str,
         new_page: &str,
+        new_lemma: Option<&str>,
         new_pos: Option<&str>,
         new_etymology_number: Option<&str>,
         date: &str,
     ) -> Result<(), IdError> {
         validate_iso_date(date)?;
         check_tsv_field("page", new_page)?;
+        if let Some(lemma) = new_lemma {
+            check_tsv_field("lemma", lemma)?;
+        }
         if let Some(pos) = new_pos {
             check_tsv_field("pos", pos)?;
         }
@@ -520,30 +609,53 @@ impl IdMap {
             check_tsv_field("etymology_number", etym)?;
         }
 
-        let row = self
+        let current = self
             .entries
-            .get_mut(id)
+            .get(id)
             .ok_or_else(|| IdError::UnknownId(id.to_owned()))?;
-        if row.state != IdState::Active {
+        if current.state != IdState::Active {
             return Err(IdError::NotActive {
                 id: id.to_owned(),
-                state: row.state.to_string(),
+                state: current.state.to_string(),
             });
         }
 
-        row.page = new_page.to_owned();
-        if let Some(pos) = new_pos {
-            row.pos = pos.to_owned();
+        let id_lang = parse_entry_id(id)?.lang;
+        let target_key = ImportKey {
+            page: new_page.to_owned(),
+            pos: new_pos.unwrap_or(&current.pos).to_owned(),
+            etymology_number: new_etymology_number
+                .unwrap_or(&current.etymology_number)
+                .to_owned(),
+        };
+
+        for other in self.entries.values() {
+            if other.id != id
+                && other.state == IdState::Active
+                && parse_entry_id(&other.id)?.lang == id_lang
+                && other.import_key() == target_key
+            {
+                return Err(IdError::ConflictingActiveKey {
+                    key: target_key,
+                    existing_id: other.id.clone(),
+                });
+            }
         }
-        if let Some(etym) = new_etymology_number {
-            row.etymology_number = etym.to_owned();
+
+        if let Some(row) = self.entries.get_mut(id) {
+            row.page = target_key.page;
+            if let Some(lemma) = new_lemma {
+                row.lemma = lemma.to_owned();
+            }
+            row.pos = target_key.pos;
+            row.etymology_number = target_key.etymology_number;
+            row.date = date.to_owned();
         }
-        row.date = date.to_owned();
         Ok(())
     }
 
     /// Marks `old_id` as redirected to `target_id` (for Wiktionary page merges),
-    /// validating that no cycle or redirect-to-retired is introduced.
+    /// validating atomically so failed calls do not alter state or date.
     pub fn merge_or_redirect(
         &mut self,
         old_id: &str,
@@ -556,13 +668,11 @@ impl IdMap {
             return Err(IdError::SelfRedirect(old_id.to_owned()));
         }
 
-        let old_state = self
-            .entries
-            .get(old_id)
-            .ok_or_else(|| IdError::UnknownId(old_id.to_owned()))?
-            .state
-            .clone();
-        if old_state == IdState::Retired {
+        let mut next_entries = self.entries.clone();
+        let old_row = next_entries
+            .get_mut(old_id)
+            .ok_or_else(|| IdError::UnknownId(old_id.to_owned()))?;
+        if old_row.state == IdState::Retired {
             return Err(IdError::RetiredIdReused(old_id.to_owned()));
         }
         if !self.entries.contains_key(target_id) {
@@ -572,17 +682,10 @@ impl IdMap {
             });
         }
 
-        if let Some(row) = self.entries.get_mut(old_id) {
-            row.state = IdState::Redirect(target_id.to_owned());
-            row.date = date.to_owned();
-        }
-
-        if let Err(err) = self.validate_redirects() {
-            if let Some(row) = self.entries.get_mut(old_id) {
-                row.state = old_state;
-            }
-            return Err(err);
-        }
+        old_row.state = IdState::Redirect(target_id.to_owned());
+        old_row.date = date.to_owned();
+        validate_redirects_map(&next_entries)?;
+        self.entries = next_entries;
         Ok(())
     }
 
@@ -610,50 +713,50 @@ impl IdMap {
         }
         Ok(())
     }
+}
 
-    fn validate_redirects(&self) -> Result<(), IdError> {
-        for (id, row) in &self.entries {
-            if let IdState::Redirect(target) = &row.state {
-                if target == id {
-                    return Err(IdError::SelfRedirect(id.clone()));
+fn validate_redirects_map(entries: &BTreeMap<String, IdMapEntry>) -> Result<(), IdError> {
+    for (id, row) in entries {
+        if let IdState::Redirect(target) = &row.state {
+            if target == id {
+                return Err(IdError::SelfRedirect(id.clone()));
+            }
+            let mut current = target.as_str();
+            let mut visited = BTreeSet::new();
+            visited.insert(id.as_str());
+            loop {
+                if !visited.insert(current) {
+                    return Err(IdError::RedirectCycle(id.clone()));
                 }
-                let mut current = target.as_str();
-                let mut visited = BTreeSet::new();
-                visited.insert(id.as_str());
-                loop {
-                    if !visited.insert(current) {
-                        return Err(IdError::RedirectCycle(id.clone()));
-                    }
-                    let next = self.entries.get(current).ok_or_else(|| {
-                        IdError::UnknownRedirectTarget {
+                let next = entries
+                    .get(current)
+                    .ok_or_else(|| IdError::UnknownRedirectTarget {
+                        from: id.clone(),
+                        target: current.to_owned(),
+                    })?;
+                match &next.state {
+                    IdState::Active => break,
+                    IdState::Retired => {
+                        return Err(IdError::RedirectToRetired {
                             from: id.clone(),
                             target: current.to_owned(),
-                        }
-                    })?;
-                    match &next.state {
-                        IdState::Active => break,
-                        IdState::Retired => {
-                            return Err(IdError::RedirectToRetired {
-                                from: id.clone(),
-                                target: current.to_owned(),
-                            });
-                        }
-                        IdState::Redirect(hop) => {
-                            current = hop.as_str();
-                        }
+                        });
+                    }
+                    IdState::Redirect(hop) => {
+                        current = hop.as_str();
                     }
                 }
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Normalizes a lemma to its ASCII-safe URL slug according to `docs/spec.md`.
 ///
 /// Decomposes via NFD, removes combining marks, transliterates `þ` to `th`, `ƕ` to `hw`,
 /// and `æ` to `ae`, lowercases, maps non-`[a-z0-9]` characters to `-`, collapses
-/// consecutive hyphens, and trims leading/trailing hyphens.
+/// consecutive hyphens, and trims leading/trailing hyphens (falling back to `"entry"` if empty).
 pub fn lemma_slug(lemma: &str) -> String {
     let mut slug = String::with_capacity(lemma.len());
     let mut pending_hyphen = false;
@@ -751,6 +854,13 @@ pub fn parse_entry_id(id: &str) -> Result<ParsedId<'_>, IdError> {
     Ok(ParsedId { lang, slug, number })
 }
 
+fn compare_ids_numeric(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_entry_id(a), parse_entry_id(b)) {
+        (Ok(pa), Ok(pb)) => (pa.lang, pa.slug, pa.number).cmp(&(pb.lang, pb.slug, pb.number)),
+        _ => a.cmp(b),
+    }
+}
+
 fn is_valid_slug_token(token: &str) -> bool {
     !token.is_empty()
         && !token.starts_with('-')
@@ -802,6 +912,27 @@ fn validate_iso_date(date: &str) -> Result<(), IdError> {
     {
         return Err(IdError::InvalidDate(date.to_owned()));
     }
+    let year: u16 = date[0..4]
+        .parse()
+        .map_err(|_| IdError::InvalidDate(date.to_owned()))?;
+    let month: u8 = date[5..7]
+        .parse()
+        .map_err(|_| IdError::InvalidDate(date.to_owned()))?;
+    let day: u8 = date[8..10]
+        .parse()
+        .map_err(|_| IdError::InvalidDate(date.to_owned()))?;
+
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return Err(IdError::InvalidDate(date.to_owned())),
+    };
+    if day == 0 || day > max_day {
+        return Err(IdError::InvalidDate(date.to_owned()));
+    }
     Ok(())
 }
 
@@ -839,33 +970,33 @@ fn etym_sort_key(raw: &str) -> EtymSortKey {
     }
 }
 
-fn first_gloss(entry: &EntryInput) -> &str {
-    entry
-        .senses
-        .first()
-        .and_then(|s| s.glosses.first())
-        .map(|g| g.text.as_str())
-        .unwrap_or("")
-}
-
-fn compare_tie_entries(a: &EntryInput, b: &EntryInput) -> std::cmp::Ordering {
-    (first_gloss(a), a.lemma.as_str()).cmp(&(first_gloss(b), b.lemma.as_str()))
-}
-
 fn compare_new_entries(a: &ImportedEntry, b: &ImportedEntry) -> std::cmp::Ordering {
     (
         a.key.page.as_str(),
         a.key.pos.as_str(),
         etym_sort_key(&a.key.etymology_number),
-        first_gloss(&a.entry),
         a.entry.lemma.as_str(),
     )
         .cmp(&(
             b.key.page.as_str(),
             b.key.pos.as_str(),
             etym_sort_key(&b.key.etymology_number),
-            first_gloss(&b.entry),
             b.entry.lemma.as_str(),
+        ))
+}
+
+fn compare_unassigned(a: &UnassignedRecord, b: &UnassignedRecord) -> std::cmp::Ordering {
+    (
+        a.key.page.as_str(),
+        a.key.pos.as_str(),
+        etym_sort_key(&a.key.etymology_number),
+        a.lemma.as_str(),
+    )
+        .cmp(&(
+            b.key.page.as_str(),
+            b.key.pos.as_str(),
+            etym_sort_key(&b.key.etymology_number),
+            b.lemma.as_str(),
         ))
 }
 

@@ -397,6 +397,12 @@ impl PackWriter {
                     reason: "id and lemma must be non-empty".to_owned(),
                 });
             }
+            if let Err(err) = crate::ids::parse_entry_id(&entry.id) {
+                return Err(WriterError::InvalidEntry {
+                    id: entry.id.clone(),
+                    reason: format!("invalid stable entry ID: {err}"),
+                });
+            }
             if entry.affix.is_some() && entry.pos != Pos::X {
                 return Err(WriterError::InvalidEntry {
                     id: entry.id.clone(),
