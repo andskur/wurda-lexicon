@@ -216,8 +216,9 @@ impl SectionEntry {
         }
 
         let kind_raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let kind = SectionKind::from_u32(kind_raw);
         let flags = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if flags != 0 {
+        if kind.is_some() && flags != 0 {
             return Err(PackError::Bounds(format!(
                 "non-zero flags on section {kind_raw} in format major 1"
             )));
@@ -252,7 +253,7 @@ impl SectionEntry {
 
         Ok(Self {
             kind_raw,
-            kind: SectionKind::from_u32(kind_raw),
+            kind,
             flags,
             offset,
             length,

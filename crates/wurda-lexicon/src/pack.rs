@@ -78,40 +78,27 @@ pub struct Pack {
 impl Pack {
     /// Opens and validates a lexicon pack from an immutable shared byte buffer.
     ///
-    /// Validates header magic, format major version, header and section flags,
-    /// reserved header bytes, section alignment and bounds, metadata, string
-    /// table, archived records (including acyclic descendant trees), sorted
-    /// redirects, postings, and FST checksums and index bounds. Unknown section
-    /// kinds are preserved for [`Pack::verify`] and otherwise ignored so minor
-    /// format additions stay backwards-compatible.
+    /// # Trust and safety boundary
+    ///
+    /// Callers MUST verify the release signature and whole-pack hash (or call
+    /// [`Pack::verify_bytes`] for section SHA-256 checks) BEFORE passing
+    /// untrusted bytes to `Pack::open`. `fst::Map` checksums use CRC32C, so a
+    /// crafted FST with a recomputed CRC32C could still trigger panics inside
+    /// `fst` traversal if unauthenticated bytes are opened directly.
+    ///
+    /// On open, this validates header magic, format major version, header and
+    /// known section flags, reserved header bytes, section alignment and bounds,
+    /// `META`, `STRINGS`, `ENTRIES`/`FORMS`/`ETYM` via `bytecheck` (plus affix
+    /// and descendant pre-order invariants), `NAMES`, `REDIRECTS`, `POSTINGS`,
+    /// and all five FST headers/CRC32C checksums (`as_fst().verify()`). Deep
+    /// FST key-stream and section SHA-256 checks run in [`Pack::verify`].
+    /// Unknown section kinds from newer minor versions are preserved for
+    /// [`Pack::verify`] and otherwise ignored.
     pub fn open(bytes: Arc<[u8]>) -> Result<Self, PackError> {
-        let header = PackHeader::decode(&bytes)?;
-        let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
-
-        let mut sections = Vec::with_capacity(header.section_count as usize);
-        let mut known_ranges: [Option<Range<usize>>; 13] = Default::default();
-
-        for i in 0..header.section_count as usize {
-            let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
-            let entry = SectionEntry::decode(
-                &bytes[off..off + SECTION_ENTRY_SIZE],
-                table_end,
-                bytes.len(),
-            )?;
-            if let Some(kind) = entry.kind {
-                let slot = (kind.as_u32() as usize) - 1;
-                if known_ranges[slot].is_some() {
-                    return Err(PackError::Bounds(format!(
-                        "duplicate section kind {}",
-                        entry.kind_raw
-                    )));
-                }
-                known_ranges[slot] = Some(entry.byte_range()?);
-            }
-            sections.push(entry);
-        }
-
-        check_non_overlapping(&sections)?;
+        let dir = parse_and_validate_directory(&bytes)?;
+        let header = dir.header;
+        let sections = dir.sections;
+        let known_ranges = dir.known_ranges;
 
         let take_range = |kind: SectionKind| -> Result<Range<usize>, PackError> {
             known_ranges[(kind.as_u32() as usize) - 1]
@@ -141,7 +128,13 @@ impl Pack {
         validate_string_table(&bytes[strings_range.clone()])?;
 
         let entry_count = validate_indexed_blobs(&bytes[entries_range.clone()], |slice| {
-            access_archived::<ArchivedEntryRecord>(slice).map(|_| ())
+            let record = access_archived::<ArchivedEntryRecord>(slice)?;
+            if record.affix.is_some() && !matches!(record.pos, ArchivedPos::X) {
+                return Err(PackError::Archive(
+                    "affix is only valid when pos is Pos::X".to_owned(),
+                ));
+            }
+            Ok(())
         })?;
         let forms_count = validate_indexed_blobs(&bytes[forms_range.clone()], |slice| {
             access_archived::<ArchivedEntryForms>(slice).map(|_| ())
@@ -204,15 +197,10 @@ impl Pack {
         };
 
         let fst_id = open_fst(fst_id_range)?;
-        validate_fst_id(&fst_id, entry_count)?;
-
         let fst_lemma = open_fst(fst_lemma_range)?;
         let fst_form = open_fst(fst_form_range)?;
         let fst_gloss = open_fst(fst_gloss_range)?;
         let fst_runekey = open_fst(fst_runekey_range)?;
-        for fst_map in [&fst_lemma, &fst_form, &fst_gloss, &fst_runekey] {
-            validate_posting_fst(fst_map, postings_slice)?;
-        }
 
         Ok(Self {
             bytes,
@@ -236,16 +224,35 @@ impl Pack {
         })
     }
 
-    /// Verifies the SHA-256 digest of every section in the section directory.
-    pub fn verify(&self) -> Result<(), PackError> {
-        for section in &self.sections {
+    /// Verifies the header, section bounds, and SHA-256 digest of every section
+    /// directly from raw pack bytes without parsing FST or rkyv payloads.
+    pub fn verify_bytes(bytes: &[u8]) -> Result<(), PackError> {
+        let dir = parse_and_validate_directory(bytes)?;
+        for section in &dir.sections {
             let range = section.byte_range()?;
-            let digest = Sha256::digest(&self.bytes[range]);
+            let digest = Sha256::digest(&bytes[range]);
             if digest.as_slice() != section.sha256 {
                 return Err(PackError::HashMismatch {
                     section_kind: section.kind_raw,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Verifies the SHA-256 digest of every section in the directory and validates
+    /// all FST key streams and posting offsets.
+    pub fn verify(&self) -> Result<(), PackError> {
+        Self::verify_bytes(&self.bytes)?;
+        validate_fst_id(&self.fst_id, self.entry_count)?;
+        let postings_slice = &self.bytes[self.postings_range.clone()];
+        for fst_map in [
+            &self.fst_lemma,
+            &self.fst_form,
+            &self.fst_gloss,
+            &self.fst_runekey,
+        ] {
+            validate_posting_fst(fst_map, postings_slice)?;
         }
         Ok(())
     }
@@ -414,6 +421,9 @@ impl Pack {
     }
 
     /// Returns all `(id, entry_index)` pairs stored in `FST_ID` in sorted key order.
+    ///
+    /// Test-support helper pending full public search API finalization in SF-382.
+    #[doc(hidden)]
     pub fn id_index_entries(&self) -> Result<Vec<(String, u32)>, PackError> {
         let mut out = Vec::new();
         let mut stream = self.fst_id.stream();
@@ -428,6 +438,9 @@ impl Pack {
     }
 
     /// Returns all `(key, postings)` entries stored in a posting-backed FST section.
+    ///
+    /// Test-support helper pending full public search API finalization in SF-382.
+    #[doc(hidden)]
     pub fn index_postings(
         &self,
         kind: SectionKind,
@@ -634,6 +647,56 @@ impl<'a> EtymologyView<'a> {
     pub fn to_owned(&self) -> Result<EntryEtymology, PackError> {
         deserialize_archived::<EntryEtymology>(self.etym)
     }
+}
+
+struct ParsedDirectory {
+    header: PackHeader,
+    sections: Vec<SectionEntry>,
+    known_ranges: [Option<Range<usize>>; 13],
+}
+
+fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
+    let header = PackHeader::decode(bytes)?;
+    let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
+
+    let mut sections = Vec::with_capacity(header.section_count as usize);
+    let mut known_ranges: [Option<Range<usize>>; 13] = Default::default();
+
+    for i in 0..header.section_count as usize {
+        let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+        let entry = SectionEntry::decode(
+            &bytes[off..off + SECTION_ENTRY_SIZE],
+            table_end,
+            bytes.len(),
+        )?;
+        if let Some(kind) = entry.kind {
+            let slot = (kind.as_u32() as usize) - 1;
+            if known_ranges[slot].is_some() {
+                return Err(PackError::Bounds(format!(
+                    "duplicate section kind {}",
+                    entry.kind_raw
+                )));
+            }
+            known_ranges[slot] = Some(entry.byte_range()?);
+        }
+        sections.push(entry);
+    }
+
+    check_non_overlapping(&sections)?;
+    for kind in SectionKind::ALL {
+        if known_ranges[(kind.as_u32() as usize) - 1].is_none() {
+            return Err(PackError::Bounds(format!(
+                "missing required section {}",
+                kind.as_u32()
+            )));
+        }
+    }
+
+    Ok(ParsedDirectory {
+        header,
+        sections,
+        known_ranges,
+    })
 }
 
 fn check_non_overlapping(sections: &[SectionEntry]) -> Result<(), PackError> {

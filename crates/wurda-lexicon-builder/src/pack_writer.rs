@@ -195,10 +195,10 @@ pub struct EtymologyLinkInput {
     pub gloss: Option<String>,
     /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
-    /// Optional source citation for this link.
-    pub source: Option<SourceInput>,
-    /// Optional review metadata for this link.
-    pub review: Option<ReviewInput>,
+    /// Source citation for this link.
+    pub source: SourceInput,
+    /// Review metadata for this link.
+    pub review: ReviewInput,
 }
 
 /// High-level tree node for descendant reflexes of an entry.
@@ -212,10 +212,10 @@ pub struct DescendantInput {
     pub target_id: Option<String>,
     /// Whether this descendant link is marked uncertain.
     pub uncertain: bool,
-    /// Optional source citation for this descendant node.
-    pub source: Option<SourceInput>,
-    /// Optional review metadata for this descendant node.
-    pub review: Option<ReviewInput>,
+    /// Source citation for this descendant node.
+    pub source: SourceInput,
+    /// Review metadata for this descendant node.
+    pub review: ReviewInput,
     /// Nested child reflexes derived from this descendant node.
     pub children: Vec<DescendantInput>,
 }
@@ -332,18 +332,42 @@ impl StringInterner {
                 page,
                 url,
                 dump_date,
-            } => SourceRef::Wiktionary(WiktionarySource {
-                page: page.clone(),
-                url: url.clone(),
-                dump_date: dump_date.clone(),
-            }),
-            SourceInput::Work { work, locator } => SourceRef::Work(WorkSource {
-                work: self.intern(work)?,
-                locator: locator.clone(),
-            }),
-            SourceInput::Inscription { inscription } => SourceRef::Inscription(InscriptionSource {
-                inscription: self.intern(inscription)?,
-            }),
+            } => {
+                if page.is_empty() || url.is_empty() || dump_date.is_empty() {
+                    return Err(WriterError::InvalidEntry {
+                        id: String::new(),
+                        reason: "wiktionary source fields must be non-empty".to_owned(),
+                    });
+                }
+                SourceRef::Wiktionary(WiktionarySource {
+                    page: page.clone(),
+                    url: url.clone(),
+                    dump_date: dump_date.clone(),
+                })
+            }
+            SourceInput::Work { work, locator } => {
+                if work.is_empty() || locator.is_empty() {
+                    return Err(WriterError::InvalidEntry {
+                        id: String::new(),
+                        reason: "work source fields must be non-empty".to_owned(),
+                    });
+                }
+                SourceRef::Work(WorkSource {
+                    work: self.intern(work)?,
+                    locator: locator.clone(),
+                })
+            }
+            SourceInput::Inscription { inscription } => {
+                if inscription.is_empty() {
+                    return Err(WriterError::InvalidEntry {
+                        id: String::new(),
+                        reason: "inscription source must be non-empty".to_owned(),
+                    });
+                }
+                SourceRef::Inscription(InscriptionSource {
+                    inscription: self.intern(inscription)?,
+                })
+            }
         })
     }
 
@@ -371,6 +395,18 @@ impl PackWriter {
                 return Err(WriterError::InvalidEntry {
                     id: entry.id.clone(),
                     reason: "id and lemma must be non-empty".to_owned(),
+                });
+            }
+            if entry.affix.is_some() && entry.pos != Pos::X {
+                return Err(WriterError::InvalidEntry {
+                    id: entry.id.clone(),
+                    reason: "affix is only valid when pos is Pos::X".to_owned(),
+                });
+            }
+            if entry.sources.is_empty() {
+                return Err(WriterError::InvalidEntry {
+                    id: entry.id.clone(),
+                    reason: "entry must carry at least one source".to_owned(),
                 });
             }
             if !active_ids.insert(entry.id.as_str()) {
@@ -772,16 +808,8 @@ fn convert_etymology(
             term: l.term.clone(),
             gloss: l.gloss.clone(),
             target_id: l.target_id.clone(),
-            source: l
-                .source
-                .as_ref()
-                .map(|s| interner.intern_source(s))
-                .transpose()?,
-            review: l
-                .review
-                .as_ref()
-                .map(|r| interner.intern_review(r))
-                .transpose()?,
+            source: interner.intern_source(&l.source)?,
+            review: interner.intern_review(&l.review)?,
         });
     }
 
@@ -813,16 +841,8 @@ fn flatten_descendant(
         term: node.term.clone(),
         target_id: node.target_id.clone(),
         uncertain: node.uncertain,
-        source: node
-            .source
-            .as_ref()
-            .map(|s| interner.intern_source(s))
-            .transpose()?,
-        review: node
-            .review
-            .as_ref()
-            .map(|r| interner.intern_review(r))
-            .transpose()?,
+        source: interner.intern_source(&node.source)?,
+        review: interner.intern_review(&node.review)?,
     });
     for child in &node.children {
         flatten_descendant(interner, child, Some(self_index), out)?;

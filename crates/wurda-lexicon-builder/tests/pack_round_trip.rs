@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use wurda_lexicon::format::{Posting, align_up_16, fold_term};
 use wurda_lexicon::{
     AffixKind, EntryEtymology, EntryRecord, EtymologyRelation, FormOrigin, Gender, HEADER_SIZE,
-    HitKind, LEMMA_POSTING_SLOT, NameKind, OverrideKind, Pack, PackError, PackHeader, PackSource,
-    Pos, Position, RedirectRecord, RedirectTarget, Resolution, ReviewRecord, ReviewStatus,
-    SECTION_ENTRY_SIZE, SectionEntry, SectionKind, SourceRef,
+    HitKind, LEMMA_POSTING_SLOT, NameKind, OverrideKind, Pack, PackCounts, PackError, PackHeader,
+    PackMeta, PackSource, Pos, Position, RedirectRecord, RedirectTarget, Resolution, ReviewRecord,
+    ReviewStatus, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, SourceRef,
 };
 use wurda_lexicon_builder::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
@@ -145,23 +145,23 @@ fn sample_pack_input() -> PackInput {
                         term: "*swerdhom".to_owned(),
                         gloss: Some("cutting tool".to_owned()),
                         target_id: None,
-                        source: Some(wiktionary_source("swerdą")),
-                        review: Some(imported_review()),
+                        source: wiktionary_source("swerdą"),
+                        review: imported_review(),
                     }],
                     descendants: vec![DescendantInput {
                         lang: "non".to_owned(),
                         term: "sverð".to_owned(),
                         target_id: None,
                         uncertain: false,
-                        source: Some(wiktionary_source("swerdą")),
-                        review: Some(imported_review()),
+                        source: wiktionary_source("swerdą"),
+                        review: imported_review(),
                         children: vec![DescendantInput {
                             lang: "is".to_owned(),
                             term: "sverð".to_owned(),
                             target_id: None,
                             uncertain: false,
-                            source: None,
-                            review: None,
+                            source: wiktionary_source("swerdą"),
+                            review: imported_review(),
                             children: vec![],
                         }],
                     }],
@@ -433,8 +433,8 @@ struct ResolvedEtymologyLink {
     term: String,
     gloss: Option<String>,
     target_id: Option<String>,
-    source: Option<ResolvedSource>,
-    review: Option<ResolvedReview>,
+    source: ResolvedSource,
+    review: ResolvedReview,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -444,8 +444,8 @@ struct ResolvedDescendant {
     term: String,
     target_id: Option<String>,
     uncertain: bool,
-    source: Option<ResolvedSource>,
-    review: Option<ResolvedReview>,
+    source: ResolvedSource,
+    review: ResolvedReview,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -693,8 +693,8 @@ fn flatten_expected_descendants(
         term: node.term.clone(),
         target_id: node.target_id.clone(),
         uncertain: node.uncertain,
-        source: node.source.as_ref().map(resolve_src_from_input),
-        review: node.review.as_ref().map(resolve_rev_from_input),
+        source: resolve_src_from_input(&node.source),
+        review: resolve_rev_from_input(&node.review),
     });
     for child in &node.children {
         flatten_expected_descendants(child, Some(idx), out);
@@ -717,8 +717,8 @@ fn expected_etymology(input: &EtymologyInput) -> ResolvedEtymology {
                 term: l.term.clone(),
                 gloss: l.gloss.clone(),
                 target_id: l.target_id.clone(),
-                source: l.source.as_ref().map(resolve_src_from_input),
-                review: l.review.as_ref().map(resolve_rev_from_input),
+                source: resolve_src_from_input(&l.source),
+                review: resolve_rev_from_input(&l.review),
             })
             .collect(),
         descendants,
@@ -737,8 +737,8 @@ fn actual_etymology(pack: &Pack, etym: &EntryEtymology) -> ResolvedEtymology {
                 term: l.term.clone(),
                 gloss: l.gloss.clone(),
                 target_id: l.target_id.clone(),
-                source: l.source.as_ref().map(|s| resolve_src_from_pack(pack, s)),
-                review: l.review.as_ref().map(|r| resolve_rev_from_pack(pack, r)),
+                source: resolve_src_from_pack(pack, &l.source),
+                review: resolve_rev_from_pack(pack, &l.review),
             })
             .collect(),
         descendants: etym
@@ -750,8 +750,8 @@ fn actual_etymology(pack: &Pack, etym: &EntryEtymology) -> ResolvedEtymology {
                 term: d.term.clone(),
                 target_id: d.target_id.clone(),
                 uncertain: d.uncertain,
-                source: d.source.as_ref().map(|s| resolve_src_from_pack(pack, s)),
-                review: d.review.as_ref().map(|r| resolve_rev_from_pack(pack, r)),
+                source: resolve_src_from_pack(pack, &d.source),
+                review: resolve_rev_from_pack(pack, &d.review),
             })
             .collect(),
     }
@@ -769,6 +769,7 @@ fn round_trip_pack_is_deterministic_and_complete() {
     let bytes2 = PackWriter::write(&shuffled).expect("shuffled pack write should succeed");
     assert_eq!(bytes1, bytes2, "pack writer must be deterministic");
 
+    Pack::verify_bytes(&bytes1).expect("verify_bytes must accept valid pack");
     let pack = Pack::open(Arc::from(bytes1)).expect("pack open should succeed");
     pack.verify().expect("section hashes should verify");
 
@@ -782,16 +783,27 @@ fn round_trip_pack_is_deterministic_and_complete() {
         assert_eq!(section.flags, 0);
     }
 
-    let meta = pack.meta();
-    assert_eq!(meta.data_version, "2027.01.15-1");
-    assert_eq!(meta.licence, "CC BY-SA 4.0");
-    assert_eq!(meta.counts.entries, 5);
-    assert_eq!(meta.counts.senses, 4);
-    assert_eq!(meta.counts.forms, 4);
-    assert_eq!(meta.counts.names, 2);
-    assert_eq!(meta.counts.redirects, 2);
-    assert_eq!(meta.counts.etymology_links, 1);
-    assert_eq!(meta.counts.descendants, 2);
+    let expected_meta = PackMeta {
+        data_version: input.meta.data_version.clone(),
+        languages: input.meta.languages.clone(),
+        sources: input.meta.sources.clone(),
+        licence: input.meta.licence.clone(),
+        attribution: input.meta.attribution.clone(),
+        builder_version: input.meta.builder_version.clone(),
+        alphabet_rule_pack: input.meta.alphabet_rule_pack.clone(),
+        morphology_table_pack: input.meta.morphology_table_pack.clone(),
+        orthography_majors: input.meta.orthography_majors.clone(),
+        counts: PackCounts {
+            entries: 5,
+            senses: 4,
+            forms: 4,
+            names: 2,
+            redirects: 2,
+            etymology_links: 1,
+            descendants: 2,
+        },
+    };
+    assert_eq!(pack.meta(), &expected_meta);
 
     // Exhaustive round-trip check across EVERY entry, form, and etymology node.
     let mut sorted_inputs = input.entries.clone();
@@ -1029,7 +1041,12 @@ fn rejects_unsupported_major_version() {
     }
 }
 
-fn build_pack_with_extra_section(minor: u16, extra_kind: u32, extra_payload: &[u8]) -> Vec<u8> {
+fn build_pack_with_extra_section(
+    minor: u16,
+    extra_kind: u32,
+    extra_flags: u32,
+    extra_payload: &[u8],
+) -> Vec<u8> {
     let orig = PackWriter::write(&sample_pack_input()).expect("write should succeed");
     let orig_header = PackHeader::decode(&orig).expect("header valid");
     let new_count = orig_header.section_count + 1;
@@ -1070,7 +1087,7 @@ fn build_pack_with_extra_section(minor: u16, extra_kind: u32, extra_payload: &[u
     let extra_entry = SectionEntry {
         kind_raw: extra_kind,
         kind: SectionKind::from_u32(extra_kind),
-        flags: 0,
+        flags: extra_flags,
         offset: extra_offset,
         length: extra_payload.len() as u64,
         sha256: extra_hash,
@@ -1082,8 +1099,9 @@ fn build_pack_with_extra_section(minor: u16, extra_kind: u32, extra_payload: &[u
 }
 
 #[test]
-fn accepts_newer_minor_with_unknown_optional_section() {
-    let rebuilt = build_pack_with_extra_section(1, 99, b"future-optional-section");
+fn accepts_newer_minor_with_unknown_flagged_optional_section() {
+    let rebuilt = build_pack_with_extra_section(1, 99, 1, b"future-optional-section");
+    Pack::verify_bytes(&rebuilt).expect("verify_bytes must accept unknown flagged minor section");
     let pack = Pack::open(Arc::from(rebuilt)).expect("newer minor with unknown section must open");
     assert_eq!(pack.header().minor, 1);
     pack.verify()
@@ -1092,6 +1110,17 @@ fn accepts_newer_minor_with_unknown_optional_section() {
         pack.entry("gem-pro/swerda-1").map(|e| e.lemma().to_owned()),
         Some("swerdą".to_owned())
     );
+}
+
+fn assert_bounds_msg(err: PackError, expected_substr: &str) {
+    assert_eq!(err.code(), "pack_bounds");
+    match err {
+        PackError::Bounds(msg) => assert!(
+            msg.contains(expected_substr),
+            "expected bounds message containing {expected_substr:?}, got {msg:?}"
+        ),
+        other => panic!("expected PackError::Bounds, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1108,51 +1137,47 @@ fn rejects_corrupt_header_bounds_flags_archive_fst_and_tampered_payload() {
     );
 
     // 2. Header shorter than 32 bytes (with valid magic).
-    assert_eq!(
-        Pack::open(Arc::from(bytes[..16].to_vec()))
-            .unwrap_err()
-            .code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(bytes[..16].to_vec())).unwrap_err(),
+        "truncated pack header",
     );
 
     // 3. Non-zero header flags.
     let mut nonzero_hdr_flags = bytes.clone();
     nonzero_hdr_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(nonzero_hdr_flags)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(nonzero_hdr_flags)).unwrap_err(),
+        "non-zero header flags",
     );
 
     // 4. Non-zero reserved header bytes (bytes 20..32).
     let mut nonzero_reserved = bytes.clone();
     nonzero_reserved[25] = 1;
-    assert_eq!(
-        Pack::open(Arc::from(nonzero_reserved)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(nonzero_reserved)).unwrap_err(),
+        "non-zero reserved header bytes",
     );
 
-    // 5. Non-zero section flags.
+    // 5. Non-zero section flags on a known v1 section.
     let mut nonzero_sec_flags = bytes.clone();
     nonzero_sec_flags[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(nonzero_sec_flags)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(nonzero_sec_flags)).unwrap_err(),
+        "non-zero flags on section 1",
     );
 
     // 6. Huge section_count.
     let mut huge_sections = bytes.clone();
     huge_sections[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(huge_sections)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(huge_sections)).unwrap_err(),
+        "section directory extends past end of pack",
     );
 
     // 7. Truncated pack.
-    assert_eq!(
-        Pack::open(Arc::from(bytes[..bytes.len() / 2].to_vec()))
-            .unwrap_err()
-            .code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(bytes[..bytes.len() / 2].to_vec())).unwrap_err(),
+        "extends past end of pack",
     );
 
     // 8. Misaligned section offset.
@@ -1160,9 +1185,9 @@ fn rejects_corrupt_header_bounds_flags_archive_fst_and_tampered_payload() {
     let off_pos = HEADER_SIZE + 8;
     let orig_offset = u64::from_le_bytes(misaligned[off_pos..off_pos + 8].try_into().unwrap());
     misaligned[off_pos..off_pos + 8].copy_from_slice(&(orig_offset + 1).to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(misaligned)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(misaligned)).unwrap_err(),
+        "not 16-byte aligned",
     );
 
     // 9. Overlapping sections (point section 1 at section 0's range).
@@ -1176,23 +1201,26 @@ fn rejects_corrupt_header_bounds_flags_archive_fst_and_tampered_payload() {
     let sec1_off = HEADER_SIZE + SECTION_ENTRY_SIZE;
     overlapping[sec1_off + 8..sec1_off + 16].copy_from_slice(&sec0.offset.to_le_bytes());
     overlapping[sec1_off + 16..sec1_off + 24].copy_from_slice(&sec0.length.to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(overlapping)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(overlapping)).unwrap_err(),
+        "overlapping sections in pack",
     );
 
     // 10. Missing required section (12 sections instead of 13).
     let mut missing_section = bytes.clone();
     missing_section[16..20].copy_from_slice(&12u32.to_le_bytes());
-    assert_eq!(
-        Pack::open(Arc::from(missing_section)).unwrap_err().code(),
-        "pack_bounds"
+    assert_bounds_msg(
+        Pack::open(Arc::from(missing_section)).unwrap_err(),
+        "missing required section 13",
     );
 
-    // 11. Tampered section payload bytes: Pack::open passes, Pack::verify rejects with pack_hash.
-    let mut tampered = build_pack_with_extra_section(1, 99, b"original-payload");
+    // 11. Tampered section payload bytes: verify_bytes fails immediately without FST/rkyv parse,
+    //     and open passes while verify fails with pack_hash.
+    let mut tampered = build_pack_with_extra_section(1, 99, 0, b"original-payload");
     let last_byte = tampered.len() - 1;
     tampered[last_byte] ^= 0x01;
+    let err = Pack::verify_bytes(&tampered).expect_err("verify_bytes must reject tampered bytes");
+    assert_eq!(err.code(), "pack_hash");
     let opened = Pack::open(Arc::from(tampered)).expect("open succeeds without verifying sha256");
     let err = opened
         .verify()
@@ -1246,7 +1274,7 @@ fn rejects_corrupt_header_bounds_flags_archive_fst_and_tampered_payload() {
 }
 
 #[test]
-fn writer_rejects_duplicate_ids_and_conflicting_redirects() {
+fn writer_rejects_duplicate_ids_conflicting_redirects_and_invalid_affix() {
     let mut dup_input = sample_pack_input();
     let cloned = dup_input.entries[0].clone();
     dup_input.entries.push(cloned);
@@ -1261,4 +1289,55 @@ fn writer_rejects_duplicate_ids_and_conflicting_redirects() {
     let err = PackWriter::write(&conflict_input)
         .expect_err("redirect conflicting with active ID must fail");
     assert!(matches!(err, WriterError::ConflictingRedirect(_)));
+
+    let mut bad_affix = sample_pack_input();
+    bad_affix.entries[3].affix = Some(AffixKind::Prefix);
+    let err = PackWriter::write(&bad_affix).expect_err("affix on non-X POS must fail");
+    assert!(matches!(
+        err,
+        WriterError::InvalidEntry { reason, .. } if reason.contains("Pos::X")
+    ));
+}
+
+#[test]
+#[ignore = "timing benchmark run explicitly in --release mode"]
+fn bench_5mb_pack_open_and_verify() {
+    let base = sample_pack_input();
+    let mut entries = Vec::new();
+    for i in 0..3600usize {
+        let mut entry = base.entries[0].clone();
+        entry.id = format!("gem-pro/word-{i:05}-1");
+        entry.lemma = format!("worda{i:05}ą");
+        entry.rune_keys = vec![format!("elder.w.o.r.d.a.{i:05}")];
+        for f in &mut entry.forms {
+            f.form = format!("worda{i:05}maz");
+            f.rune_keys = vec![format!("elder.w.o.r.d.a.{i:05}.m.a.z")];
+        }
+        entries.push(entry);
+    }
+    let big_input = PackInput {
+        meta: base.meta,
+        entries,
+        redirects: base.redirects,
+    };
+    let bytes = PackWriter::write(&big_input).expect("5MB pack write");
+    let size_mb = bytes.len() as f64 / (1024.0 * 1024.0);
+    let shared: Arc<[u8]> = Arc::from(bytes);
+
+    let t0 = std::time::Instant::now();
+    let pack = Pack::open(Arc::clone(&shared)).expect("5MB pack open");
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = std::time::Instant::now();
+    Pack::verify_bytes(&shared).expect("5MB pack verify_bytes");
+    let verify_bytes_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = std::time::Instant::now();
+    pack.verify().expect("5MB pack verify");
+    let verify_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "5MB benchmark: size={size_mb:.2} MiB ({} bytes), open={open_ms:.2} ms, verify_bytes={verify_bytes_ms:.2} ms, verify={verify_ms:.2} ms",
+        shared.len()
+    );
 }

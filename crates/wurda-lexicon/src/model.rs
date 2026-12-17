@@ -401,10 +401,10 @@ pub struct EtymologyLink {
     pub gloss: Option<String>,
     /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
-    /// Optional source citation for this link.
-    pub source: Option<SourceRef>,
-    /// Optional review metadata for this link.
-    pub review: Option<ReviewRecord>,
+    /// Source citation for this link.
+    pub source: SourceRef,
+    /// Review metadata for this link.
+    pub review: ReviewRecord,
 }
 
 /// Node in a pre-order encoded descendant tree from an entry to daughter-language reflexes.
@@ -425,10 +425,10 @@ pub struct DescendantNode {
     pub target_id: Option<String>,
     /// Whether this descendant link is marked uncertain.
     pub uncertain: bool,
-    /// Optional source citation for this descendant node.
-    pub source: Option<SourceRef>,
-    /// Optional review metadata for this descendant node.
-    pub review: Option<ReviewRecord>,
+    /// Source citation for this descendant node.
+    pub source: SourceRef,
+    /// Review metadata for this descendant node.
+    pub review: ReviewRecord,
 }
 
 /// Etymology prose, ancestor/cognate links, and descendant tree for an entry.
@@ -587,6 +587,10 @@ pub enum HitKind {
 }
 
 /// Matched inflected form or rune-key hit returned by index lookups.
+///
+/// Note: replaces the flat `(slot, origin)` shape in the draft spec so lemma
+/// rune-key hits stay distinct from form hits; final search ergonomics are
+/// owned by SF-382.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormHit {
     /// Entry summary for the hit.

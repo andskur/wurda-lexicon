@@ -1,0 +1,81 @@
+# Wurda Lexicon Decision Log
+
+This log records engineering and format choices made in `wurda-lexicon` where `docs/spec.md` was silent, marked proposed, or required a v1-frozen choice. Every change to this file goes through a pull request. Cross-engine decisions are mirrored in [wurda/docs/decisions.md](https://github.com/andskur/wurda/blob/main/docs/decisions.md) (`wurda#6`).
+
+## Entry format
+
+- **Date:** YYYY-MM-DD
+- **Question:** What needed deciding
+- **Options:** Alternatives considered
+- **Choice:** What was chosen
+- **Reason:** Why this keeps the engine deterministic, I/O-free, wasm-ready, and easy to maintain
+- **Spec section:** Relevant document and section
+- **PR:** Pull request link or identifier
+
+---
+
+## 2026-12-17: Numeric section kind IDs, required v1 sections, and flag handling
+
+- **Question:** What numeric IDs identify the 13 pack sections, whether all 13 are required in format major 1, and how header flags, reserved bytes, and section flags are validated.
+- **Options:** Optional subsets of v1 sections vs requiring all 13 canonical sections; rejecting non-zero flags on all sections vs rejecting non-zero flags on known v1 sections while ignoring flags on unknown minor-version sections.
+- **Choice:** Freeze section kind IDs `1..=13` (`Meta = 1`, `Strings = 2`, `Entries = 3`, `Forms = 4`, `Postings = 5`, `FstId = 6`, `FstLemma = 7`, `FstForm = 8`, `FstGloss = 9`, `FstRunekey = 10`, `Names = 11`, `Etym = 12`, `Redirects = 13`), require all 13 sections in format major `1`, and require header `flags == 0`, reserved header bytes `20..32 == 0`, and known-section `flags == 0` (rejected with `pack_bounds`). Unknown section kinds (`> 13`) from newer minor versions are preserved for `Pack::verify` / `Pack::verify_bytes` and otherwise ignored, including any section flags on those unknown sections.
+- **Reason:** Keeps v1 pack structure unambiguous while preserving forward compatibility when a minor version adds optional flagged sections.
+- **Spec section:** `docs/spec.md` (Pack format, Errors), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Indexed-blob layout for ENTRIES, FORMS, ETYM, and STRINGS
+
+- **Question:** How `ENTRIES`, `FORMS`, `ETYM`, and `STRINGS` are laid out so individual records can be accessed in O(1) without `unsafe` code or re-validating an entire section per lookup.
+- **Options:** Single root `rkyv` `Vec` per section (requiring full-section `bytecheck` on every lookup unless `unsafe` is used) vs an offset-indexed blob array with independent per-entry `rkyv` archives.
+- **Choice:** Use `[count: u32 LE][offsets: [u32 LE; count + 1]][concatenated payloads]` for `STRINGS`, `ENTRIES`, `FORMS`, and `ETYM`. Each item in `ENTRIES`, `FORMS`, and `ETYM` is an independent `rkyv` archive validated via `bytecheck` at `Pack::open`; `STRINGS` is validated once for monotonic offsets and UTF-8 boundaries.
+- **Reason:** Enables safe O(1) per-entry access under `#![forbid(unsafe_code)]` while keeping full-section validation at open fast.
+- **Spec section:** `docs/spec.md` (Pack format, Non-functional), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Varint posting encoding, lemma sentinel, and gloss sense flag
+
+- **Question:** Exact binary layout of posting lists in `POSTINGS` and the meaning of `secondary` and `flags` per FST index.
+- **Options:** Fixed-width 12-byte tuples vs LEB128 varint triples; separate posting format per index vs one shared triple format.
+- **Choice:** Each posting list in `POSTINGS` starts with `count` (LEB128 `u32`), followed by `count` triples of LEB128 `u32` values `(entry_idx, secondary, flags)`. In `FST_FORM` and `FST_RUNEKEY`, `secondary` holds the zero-based `FormRow` index (with `u32::MAX` = `LEMMA_POSTING_SLOT` marking a lemma-level rune key) and `flags` carries the `FormOrigin` discriminant. In `FST_GLOSS`, `secondary` holds the sense index and `flags` bit `0` (`1`) marks the entry's first sense.
+- **Reason:** One compact shared varint encoding serves all four posting-backed FST indexes.
+- **Spec section:** `docs/spec.md` (Pack format, Folding and search), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Explicit rkyv format features and postcard for META
+
+- **Question:** Which `rkyv` format-control features are pinned for cross-platform packs, and which serialization format encodes `META`.
+- **Options:** Implicit default `rkyv` features vs explicitly pinning `little_endian`, `unaligned`, and `pointer_width_32`; `rkyv` vs `postcard` for `META`.
+- **Choice:** Pin `rkyv = "0.8.18"` with `default-features = false` and features `["std", "bytecheck", "little_endian", "unaligned", "pointer_width_32"]`, and serialize `PackMeta` in `META` with `postcard = "1.2.0"` (`default-features = false`, `features = ["use-std"]`).
+- **Reason:** Pinning `little_endian`, `unaligned`, and `pointer_width_32` guarantees byte-identical archives and safe `rkyv::access` across 32-bit (`wasm32`) and 64-bit hosts regardless of `Arc<[u8]>` slice alignment, while `postcard` avoids `heapless` advisories and matches the spec proposal.
+- **Spec section:** `docs/spec.md` (Pack format, Open points), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Zero unsafe reader, eager NAMES/REDIRECTS, and validation split vs 20 ms budget
+
+- **Question:** Whether `wurda-lexicon` uses `unsafe` for archived access, how `NAMES` and `REDIRECTS` are accessed after open, and which checks run at `Pack::open` vs `Pack::verify` / `Pack::verify_bytes` given the `< 20 ms` phone open budget and untrusted-FST safety.
+- **Options:** Audited `unsafe` access after open vs `#![forbid(unsafe_code)]`; streaming all 5 FSTs and decoding all posting lists during `Pack::open` vs running CRC32C FST verification + `bytecheck` at `open` and full FST stream/SHA-256 verification in `verify`/`verify_bytes`.
+- **Choice:** Keep `#![forbid(unsafe_code)]` across the workspace. Deserialize `NAMES` and `REDIRECTS` (verified sorted) once into owned vectors during `Pack::open`. At `Pack::open`, validate header, bounds, alignment, `META`, `STRINGS`, `ENTRIES`/`FORMS`/`ETYM` (`bytecheck`, `affix` only on `Pos::X`, strictly pre-order `descendants`), `POSTINGS`, and all five FST headers and CRC32C checksums (`as_fst().verify()`). Move full SHA-256 section checks into `Pack::verify_bytes(&[u8])` (callable before `open` without parsing FST/rkyv) and `Pack::verify(&self)` (which also runs full `FST_ID` and posting-FST stream/offset checks). Because a crafted FST with a valid CRC32C checksum can still panic inside `fst` traversal, callers MUST verify the release signature and whole-pack hash (or `Pack::verify_bytes`) before calling `Pack::open`.
+- **Reason:** Release benchmark on a 5.45 MiB (3,600-entry) synthetic pack measured `open = 2.31 ms`, `verify_bytes = 2.70 ms`, and `verify = 3.94 ms` (well within the 20 ms open budget) while preserving zero `unsafe` and an explicit untrusted-pack verification boundary.
+- **Spec section:** `docs/spec.md` (Non-functional, Pack format, Security, Testing and acceptance), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Entry model provenance, descendant tree representation, and FormHit shape
+
+- **Question:** How `descendants` trees, per-fact provenance on grammar/etymology fields, and lemma vs form rune-key hits (`FormHit`) are typed in v1.
+- **Options:** Recursive `Vec<DescendantNode>` vs pre-order `parent_index: Option<u32>`; optional vs required `source` and `review` on etymology/descendant edges; synthetic `"lemma"` slot on `FormHit` vs explicit `HitKind` enum.
+- **Choice:**
+  1. Store `descendants` as a pre-order `Vec<DescendantNode>` with `parent_index: Option<u32>` (`parent_index < index`, validated at `Pack::open`) so arbitrary tree depth needs no recursive `rkyv` bounds.
+  2. Require `source` and `review` on `gender`, `class`, `stems` (via `Fact<T>`), `FormOverride`, `EtymologyLink`, and `DescendantNode`, and require `review` on `NameData`. Enforce `affix.is_some() => pos == Pos::X` in both writer and reader.
+  3. Type `FormHit` as `{ entry, form, kind: HitKind }` (`HitKind::Lemma` vs `HitKind::Form { slot, origin }`), requesting a Lexicon spec Rust API update; final public search/lookup ergonomics remain owned by `SF-382` (and `fst` `levenshtein` is deferred until `SF-382`).
+- **Reason:** Enforces "refuse a fact without a source" and per-fact review in the type system, keeps `rkyv` validation stack-safe, and separates lemma rune-key matches from inflected form matches.
+- **Spec section:** `docs/spec.md` (Requirements, Entry model, Interfaces), SF-377, SF-382
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Align sha2 on 0.11 across all Wurda engines
+
+- **Question:** Which `sha2` major version `wurda-lexicon` uses alongside `wurda-alphabet` and `wurda-morphology`.
+- **Options:** Keep `sha2 = "0.10"` vs align on `sha2 = "0.11"`.
+- **Choice:** Use `sha2 = "0.11"` in `Cargo.toml` workspace dependencies.
+- **Reason:** Matches `wurda-alphabet` and `wurda-morphology` so the builder (`SF-381`) and SDK do not compile two `sha2`/`digest` dependency trees.
+- **Spec section:** `docs/spec.md` (Architecture), SF-377
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
