@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use wurda_lexicon::{
-    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ManifestError,
-    ReleaseManifest, ReleasePublicKey,
+    DataVersion, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ManifestError,
+    ReleaseManifest, ReleasePublicKey, VerifiedManifest,
 };
 use wurda_lexicon_builder::{
     EntryInput, GlossInput, MinisignKeyPair, PackInput, PackMetaInput, PackWriter, ReviewInput,
@@ -21,7 +21,7 @@ fn ephemeral_test_keypair() -> MinisignKeyPair {
     MinisignKeyPair::from_seed(seed, key_id)
 }
 
-fn sample_pack_bytes() -> Vec<u8> {
+fn sample_pack_bytes_for(data_version: &str, language: &str) -> Vec<u8> {
     let source = SourceInput::Wiktionary {
         page: "Reconstruction:Proto-Germanic/swerdą".to_owned(),
         url: "https://en.wiktionary.org/wiki/Reconstruction:Proto-Germanic/swerd%C4%85".to_owned(),
@@ -34,8 +34,8 @@ fn sample_pack_bytes() -> Vec<u8> {
     };
     PackWriter::write(&PackInput {
         meta: PackMetaInput {
-            data_version: "2027.01.15-1".to_owned(),
-            languages: vec!["gem-pro".to_owned()],
+            data_version: data_version.to_owned(),
+            languages: vec![language.to_owned()],
             sources: vec![wurda_lexicon::PackSource {
                 id: "enwiktionary-2026-10-01".to_owned(),
                 name: "English Wiktionary".to_owned(),
@@ -52,7 +52,7 @@ fn sample_pack_bytes() -> Vec<u8> {
         },
         entries: vec![EntryInput {
             id: "gem-pro/swerda-1".to_owned(),
-            lang: "gem-pro".to_owned(),
+            lang: language.to_owned(),
             lemma: "swerdą".to_owned(),
             pos: wurda_lexicon::Pos::Noun,
             affix: None,
@@ -83,6 +83,10 @@ fn sample_pack_bytes() -> Vec<u8> {
     .expect("pack write")
 }
 
+fn sample_pack_bytes() -> Vec<u8> {
+    sample_pack_bytes_for("2027.01.15-1", "gem-pro")
+}
+
 #[test]
 fn signed_manifest_and_pack_verify_round_trip_and_determinism() {
     let keypair = ephemeral_test_keypair();
@@ -109,13 +113,7 @@ fn signed_manifest_and_pack_verify_round_trip_and_determinism() {
         &pack_bytes,
         "wurda-lexicon-gem-pro-2027.01.15-1.wpk.minisig",
     );
-    let manifest = ReleaseManifest {
-        manifest_format: MANIFEST_FORMAT_VERSION,
-        data_version: "2027.01.15-1".to_owned(),
-        min_sdk: "0.1.0".to_owned(),
-        packs: vec![pack_entry],
-        next_key: None,
-    };
+    let manifest = ReleaseManifest::new("2027.01.15-1", "0.1.0", vec![pack_entry]);
 
     let (manifest_bytes, manifest_sig) = sign_manifest(
         &manifest,
@@ -136,13 +134,23 @@ fn signed_manifest_and_pack_verify_round_trip_and_determinism() {
     assert_eq!(manifest_bytes, manifest_bytes_2);
     assert_eq!(manifest_sig, manifest_sig_2);
 
-    let verified_manifest =
-        ReleaseManifest::verify_and_parse(&manifest_bytes, &manifest_sig, &pub_key_file, "0.1.0")
-            .expect("verify manifest");
-    assert_eq!(verified_manifest, manifest);
-    assert_eq!(verified_manifest.schema_version(), 1);
+    // Pre-release current_sdk ("0.1.0-alpha.1") is accepted against min_sdk "0.1.0".
+    let verified = VerifiedManifest::verify_and_parse(
+        &manifest_bytes,
+        &manifest_sig,
+        &pub_key_file,
+        "0.1.0-alpha.1",
+    )
+    .expect("verify manifest");
+    assert_eq!(verified.manifest(), &manifest);
+    assert_eq!(verified.manifest().schema_version(), 1);
+    assert_eq!(
+        verified.data_version(),
+        DataVersion::parse("2027.01.15-1").expect("data_version")
+    );
+    assert_eq!(verified.next_key(), None);
 
-    let pack = verified_manifest
+    let pack = verified
         .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig, &pub_key_file)
         .expect("verify pack");
     assert_eq!(
@@ -161,19 +169,17 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         .sign_bytes(&pack_bytes, "wurda-test-key-do-not-trust", "file:pack.wpk")
         .expect("sign pack");
 
-    let manifest = ReleaseManifest {
-        manifest_format: MANIFEST_FORMAT_VERSION,
-        data_version: "2027.01.15-1".to_owned(),
-        min_sdk: "0.1.0".to_owned(),
-        packs: vec![build_manifest_pack(
+    let manifest = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.1.0",
+        vec![build_manifest_pack(
             "lexicon-gem-pro",
             "gem-pro",
             "https://example.invalid/pack.wpk",
             &pack_bytes,
             "pack.wpk.minisig",
         )],
-        next_key: None,
-    };
+    );
     let (manifest_bytes, manifest_sig) = sign_manifest(
         &manifest,
         &keypair,
@@ -181,19 +187,22 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         "file:manifest.json",
     )
     .expect("sign manifest");
+    let verified =
+        VerifiedManifest::verify_and_parse(&manifest_bytes, &manifest_sig, &pub_key, "0.1.0")
+            .expect("verify manifest");
 
     // 1. Flip 1 byte in pack_bytes -> Sha256Mismatch ("pack_hash").
     let mut bad_pack = pack_bytes.clone();
     let last = bad_pack.len() - 1;
     bad_pack[last] ^= 0x01;
-    let err = manifest
+    let err = verified
         .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig, &pub_key)
         .expect_err("flipped byte in pack must fail");
     assert!(matches!(err, ManifestError::Sha256Mismatch { .. }));
     assert_eq!(err.code(), "pack_hash");
 
-    // Even if manifest sha256 matched the tampered pack, signature verification still fails.
-    let mut rehashed_manifest = manifest.clone();
+    // Even if manifest sha256 matched the tampered pack, signature verification still fails ("signature").
+    let mut rehashed_manifest = manifest;
     rehashed_manifest.packs[0] = build_manifest_pack(
         "lexicon-gem-pro",
         "gem-pro",
@@ -201,24 +210,42 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         &bad_pack,
         "pack.wpk.minisig",
     );
-    let sig_err = rehashed_manifest
+    let (rehashed_bytes, rehashed_sig) = sign_manifest(
+        &rehashed_manifest,
+        &keypair,
+        "wurda-test-key-do-not-trust",
+        "file:manifest.json",
+    )
+    .expect("sign rehashed manifest");
+    let verified_rehashed =
+        VerifiedManifest::verify_and_parse(&rehashed_bytes, &rehashed_sig, &pub_key, "0.1.0")
+            .expect("verify rehashed manifest");
+    let sig_err = verified_rehashed
         .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig, &pub_key)
         .expect_err("signature must catch tampered pack even if sha256 recomputed");
     assert!(matches!(
         sig_err,
         ManifestError::SignatureVerificationFailed
     ));
-    assert_eq!(sig_err.code(), "signature_invalid");
+    assert_eq!(sig_err.code(), "signature");
 
-    // 2. Pack size mismatch.
+    // 2. Pack size mismatch -> SizeMismatch ("pack_hash").
     let mut truncated_pack = pack_bytes;
     truncated_pack.pop();
-    let size_err = manifest
+    let size_err = verified
         .verify_pack("lexicon-gem-pro", &truncated_pack, &pack_sig, &pub_key)
         .expect_err("truncated pack must fail");
     assert!(matches!(size_err, ManifestError::SizeMismatch { .. }));
+    assert_eq!(size_err.code(), "pack_hash");
 
-    // 3. Flip 1 byte in manifest_bytes -> SignatureVerificationFailed.
+    // Missing pack name -> PackNotFound ("manifest").
+    let missing_err = verified
+        .verify_pack("missing-pack", &truncated_pack, &pack_sig, &pub_key)
+        .expect_err("missing pack must fail");
+    assert!(matches!(missing_err, ManifestError::PackNotFound(_)));
+    assert_eq!(missing_err.code(), "manifest");
+
+    // 3. Flip 1 byte in manifest_bytes -> SignatureVerificationFailed ("signature").
     let mut bad_manifest = manifest_bytes.clone();
     let pos = bad_manifest
         .iter()
@@ -226,17 +253,18 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         .expect("digit in manifest");
     bad_manifest[pos] = b'8';
     let man_err =
-        ReleaseManifest::verify_and_parse(&bad_manifest, &manifest_sig, &pub_key, "0.1.0")
+        VerifiedManifest::verify_and_parse(&bad_manifest, &manifest_sig, &pub_key, "0.1.0")
             .expect_err("tampered manifest must fail");
     assert!(matches!(
         man_err,
         ManifestError::SignatureVerificationFailed
     ));
+    assert_eq!(man_err.code(), "signature");
 
     // 4. Tamper with trusted comment in manifest_sig -> SignatureVerificationFailed (global sig).
     let tampered_comment_sig = manifest_sig.replace("file:manifest.json", "file:evil.json");
     assert!(matches!(
-        ReleaseManifest::verify_and_parse(
+        VerifiedManifest::verify_and_parse(
             &manifest_bytes,
             &tampered_comment_sig,
             &pub_key,
@@ -245,14 +273,14 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         Err(ManifestError::SignatureVerificationFailed)
     ));
 
-    // 5. Corrupt signature line 2 byte -> SignatureVerificationFailed or InvalidSignatureEncoding.
+    // 5. Corrupt signature line 2 byte -> SignatureVerificationFailed.
     let mut lines: Vec<String> = manifest_sig.lines().map(ToOwned::to_owned).collect();
     let mut raw_sig = STANDARD.decode(&lines[1]).expect("b64");
     raw_sig[20] ^= 0xFF;
     lines[1] = STANDARD.encode(raw_sig);
     let flipped_sig = format!("{}\n", lines.join("\n"));
     assert!(matches!(
-        ReleaseManifest::verify_and_parse(&manifest_bytes, &flipped_sig, &pub_key, "0.1.0"),
+        VerifiedManifest::verify_and_parse(&manifest_bytes, &flipped_sig, &pub_key, "0.1.0"),
         Err(ManifestError::SignatureVerificationFailed)
     ));
 }
@@ -270,19 +298,17 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
         .sign_bytes(&pack_bytes, "wurda-test-key-do-not-trust", "file:pack.wpk")
         .expect("sign pack");
 
-    let manifest = ReleaseManifest {
-        manifest_format: MANIFEST_FORMAT_VERSION,
-        data_version: "2027.01.15-1".to_owned(),
-        min_sdk: "0.2.0".to_owned(),
-        packs: vec![build_manifest_pack(
+    let manifest = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.2.0",
+        vec![build_manifest_pack(
             "lexicon-gem-pro",
             "gem-pro",
             "https://example.invalid/pack.wpk",
             &pack_bytes,
             "pack.wpk.minisig",
         )],
-        next_key: None,
-    };
+    );
     let (manifest_bytes, manifest_sig) = sign_manifest(
         &manifest,
         &key1,
@@ -291,20 +317,20 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
     )
     .expect("sign manifest");
 
-    // Wrong key ID -> UnexpectedKeyId
-    assert!(matches!(
-        ReleaseManifest::verify_and_parse(
-            &manifest_bytes,
-            &manifest_sig,
-            &wrong_id_key.release_public_key().expect("pub"),
-            "0.2.0"
-        ),
-        Err(ManifestError::UnexpectedKeyId)
-    ));
+    // Wrong key ID -> UnexpectedKeyId ("signature").
+    let wrong_id_err = VerifiedManifest::verify_and_parse(
+        &manifest_bytes,
+        &manifest_sig,
+        &wrong_id_key.release_public_key().expect("pub"),
+        "0.2.0",
+    )
+    .expect_err("wrong key id");
+    assert!(matches!(wrong_id_err, ManifestError::UnexpectedKeyId));
+    assert_eq!(wrong_id_err.code(), "signature");
 
-    // Same key ID, different secret -> SignatureVerificationFailed
+    // Same key ID, different secret -> SignatureVerificationFailed ("signature").
     assert!(matches!(
-        ReleaseManifest::verify_and_parse(
+        VerifiedManifest::verify_and_parse(
             &manifest_bytes,
             &manifest_sig,
             &same_id_wrong_secret.release_public_key().expect("pub"),
@@ -313,22 +339,22 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
         Err(ManifestError::SignatureVerificationFailed)
     ));
 
-    // Incompatible min_sdk ("0.1.0" < "0.2.0")
+    // Incompatible min_sdk ("0.1.0-alpha.1" < "0.2.0") -> IncompatibleSdk ("incompatible").
     let pub1 = key1.release_public_key().expect("pub1");
-    let sdk_err = ReleaseManifest::verify_and_parse(&manifest_bytes, &manifest_sig, &pub1, "0.1.0")
-        .expect_err("older SDK must fail");
+    let sdk_err =
+        VerifiedManifest::verify_and_parse(&manifest_bytes, &manifest_sig, &pub1, "0.1.0-alpha.1")
+            .expect_err("older SDK must fail");
     assert!(matches!(sdk_err, ManifestError::IncompatibleSdk { .. }));
-    assert_eq!(sdk_err.code(), "sdk_incompatible");
+    assert_eq!(sdk_err.code(), "incompatible");
 
-    // Unsupported manifest_format (2)
-    let mut bad_schema = manifest.clone();
-    bad_schema.manifest_format = 2;
-    let bad_schema_bytes = serde_json::to_vec(&bad_schema).expect("json");
-    let bad_schema_sig = key1
-        .sign_bytes(&bad_schema_bytes, "wurda-test-key-do-not-trust", "v2")
+    // Future manifest_format (2) WITH unknown future fields -> UnsupportedSchemaVersion ("incompatible").
+    let future_schema_bytes =
+        br#"{"manifest_format":2,"future_field":{"nested":true},"data_version":"2028.01.01-1"}"#;
+    let future_schema_sig = key1
+        .sign_bytes(future_schema_bytes, "wurda-test-key-do-not-trust", "v2")
         .expect("sign");
     let schema_err =
-        ReleaseManifest::verify_and_parse(&bad_schema_bytes, &bad_schema_sig, &pub1, "0.2.0")
+        VerifiedManifest::verify_and_parse(future_schema_bytes, &future_schema_sig, &pub1, "0.2.0")
             .expect_err("unsupported schema version must fail");
     assert!(matches!(
         schema_err,
@@ -337,24 +363,43 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
             supported: 1
         }
     ));
-    assert_eq!(schema_err.code(), "pack_major");
+    assert_eq!(schema_err.code(), "incompatible");
 
-    // Unknown field rejected (`deny_unknown_fields`)
+    // Unknown field on v1 rejected (`deny_unknown_fields`) -> Json ("manifest").
     let extra_json =
-        br#"{"manifest_format":1,"data_version":"1","min_sdk":"0.1.0","packs":[],"extra":1}"#;
-    assert!(matches!(
-        ReleaseManifest::from_json_bytes(extra_json),
-        Err(ManifestError::Json(_))
-    ));
+        br#"{"manifest_format":1,"data_version":"2027.01.15-1","min_sdk":"0.1.0","packs":[],"extra":1}"#;
+    let extra_sig = key1
+        .sign_bytes(extra_json, "wurda-test-key-do-not-trust", "extra")
+        .expect("sign extra");
+    let json_err = VerifiedManifest::verify_and_parse(extra_json, &extra_sig, &pub1, "0.2.0")
+        .expect_err("unknown field on v1 must fail");
+    assert!(matches!(json_err, ManifestError::Json(_)));
+    assert_eq!(json_err.code(), "manifest");
 
-    // Unsupported non-Ed25519 key prefix rejected
+    // Pack format major mismatch -> UnsupportedPackFormat ("pack_major").
+    let mut bad_pack_fmt = manifest.clone();
+    bad_pack_fmt.packs[0].format = "2.0".to_owned();
+    let bad_pack_fmt_json = serde_json::to_vec(&bad_pack_fmt).expect("json");
+    let bad_pack_fmt_sig = key1
+        .sign_bytes(&bad_pack_fmt_json, "wurda-test-key-do-not-trust", "fmt")
+        .expect("sign");
+    let fmt_err =
+        VerifiedManifest::verify_and_parse(&bad_pack_fmt_json, &bad_pack_fmt_sig, &pub1, "0.2.0")
+            .expect_err("unsupported pack major must fail");
+    assert!(matches!(
+        fmt_err,
+        ManifestError::UnsupportedPackFormat { .. }
+    ));
+    assert_eq!(fmt_err.code(), "pack_major");
+
+    // Unsupported non-Ed25519 key prefix rejected.
     let slh_fake_b64 = STANDARD.encode([b'S', b'L', 1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(matches!(
         ReleasePublicKey::parse(&slh_fake_b64),
         Err(ManifestError::InvalidPublicKey(_))
     ));
 
-    // Legacy unhashed `Ed` signature rejected
+    // Legacy unhashed `Ed` signature rejected.
     let mut sig_lines: Vec<String> = pack_sig.lines().map(ToOwned::to_owned).collect();
     let mut bin1 = STANDARD.decode(&sig_lines[1]).expect("b64");
     bin1[1] = b'd'; // flip `ED` -> `Ed` (legacy)
@@ -365,9 +410,14 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
         Err(ManifestError::UnsupportedSignatureAlgorithm)
     ));
 
-    // Oversized manifest and signature limits
+    // Oversized manifest and signature limits.
     assert!(matches!(
-        ReleaseManifest::from_json_bytes(&vec![b' '; MAX_MANIFEST_BYTES + 1]),
+        VerifiedManifest::verify_and_parse(
+            &vec![b' '; MAX_MANIFEST_BYTES + 1],
+            &manifest_sig,
+            &pub1,
+            "0.2.0"
+        ),
         Err(ManifestError::TooLarge {
             kind: "manifest",
             ..
@@ -383,57 +433,130 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
 }
 
 #[test]
-fn supports_key_rotation_via_next_key() {
+fn rejects_pack_meta_data_version_and_language_mismatch() {
+    let keypair = ephemeral_test_keypair();
+    let pub_key = keypair.release_public_key().expect("pub");
+
+    // Pack declares wrong data_version in META.
+    let wrong_ver_pack = sample_pack_bytes_for("2027.01.14-1", "gem-pro");
+    let wrong_ver_sig = keypair
+        .sign_bytes(&wrong_ver_pack, "wurda-test-key-do-not-trust", "pack")
+        .expect("sign pack");
+    let m1 = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.1.0",
+        vec![build_manifest_pack(
+            "lexicon-gem-pro",
+            "gem-pro",
+            "https://example.invalid/pack.wpk",
+            &wrong_ver_pack,
+            "pack.wpk.minisig",
+        )],
+    );
+    let (m1_bytes, m1_sig) =
+        sign_manifest(&m1, &keypair, "wurda-test-key-do-not-trust", "m1").expect("sign m1");
+    let v1 = VerifiedManifest::verify_and_parse(&m1_bytes, &m1_sig, &pub_key, "0.1.0")
+        .expect("verify m1");
+    let ver_err = v1
+        .verify_pack("lexicon-gem-pro", &wrong_ver_pack, &wrong_ver_sig, &pub_key)
+        .expect_err("pack meta data_version mismatch must fail");
+    assert!(matches!(ver_err, ManifestError::PackMetaMismatch { .. }));
+    assert_eq!(ver_err.code(), "manifest");
+
+    // Pack declares wrong language in META.
+    let wrong_lang_pack = sample_pack_bytes_for("2027.01.15-1", "non");
+    let wrong_lang_sig = keypair
+        .sign_bytes(&wrong_lang_pack, "wurda-test-key-do-not-trust", "pack")
+        .expect("sign pack");
+    let m2 = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.1.0",
+        vec![build_manifest_pack(
+            "lexicon-gem-pro",
+            "gem-pro",
+            "https://example.invalid/pack.wpk",
+            &wrong_lang_pack,
+            "pack.wpk.minisig",
+        )],
+    );
+    let (m2_bytes, m2_sig) =
+        sign_manifest(&m2, &keypair, "wurda-test-key-do-not-trust", "m2").expect("sign m2");
+    let v2 = VerifiedManifest::verify_and_parse(&m2_bytes, &m2_sig, &pub_key, "0.1.0")
+        .expect("verify m2");
+    let lang_err = v2
+        .verify_pack(
+            "lexicon-gem-pro",
+            &wrong_lang_pack,
+            &wrong_lang_sig,
+            &pub_key,
+        )
+        .expect_err("pack meta language mismatch must fail");
+    assert!(matches!(lang_err, ManifestError::PackMetaMismatch { .. }));
+    assert_eq!(lang_err.code(), "manifest");
+}
+
+#[test]
+fn supports_key_rotation_via_next_key_only_after_verification() {
     let key1 = ephemeral_test_keypair();
     let key2 = ephemeral_test_keypair();
     let pub1 = key1.release_public_key().expect("pub1");
 
     let pack_bytes = sample_pack_bytes();
+    let pack_bytes_2 = sample_pack_bytes_for("2027.02.01-1", "gem-pro");
     let pack_sig_2 = key2
-        .sign_bytes(&pack_bytes, "wurda-test-key-do-not-trust", "rotated")
+        .sign_bytes(&pack_bytes_2, "wurda-test-key-do-not-trust", "rotated")
         .expect("sign pack with key2");
 
     // Release 1 signed with key1 announces key2 via `next_key`.
-    let m1 = ReleaseManifest {
-        manifest_format: MANIFEST_FORMAT_VERSION,
-        data_version: "2027.01.15-1".to_owned(),
-        min_sdk: "0.1.0".to_owned(),
-        packs: vec![build_manifest_pack(
+    // Note: `ReleaseManifest` itself does not expose `next_key()` or `verify_pack()`,
+    // so only `VerifiedManifest` can yield `next_key`.
+    let m1 = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.1.0",
+        vec![build_manifest_pack(
             "lexicon-gem-pro",
             "gem-pro",
             "https://example.invalid/r1.wpk",
             &pack_bytes,
             "r1.wpk.minisig",
         )],
-        next_key: Some(key2.public_key_base64()),
-    };
+    )
+    .with_next_key(Some(key2.public_key_base64()));
     let (m1_bytes, m1_sig) =
         sign_manifest(&m1, &key1, "wurda-test-key-do-not-trust", "r1").expect("sign m1");
     let verified_m1 =
-        ReleaseManifest::verify_and_parse(&m1_bytes, &m1_sig, &pub1, "0.1.0").expect("verify m1");
-    let rotated_pub = ReleasePublicKey::parse(verified_m1.next_key.as_deref().expect("next_key"))
-        .expect("parse rotated next_key");
+        VerifiedManifest::verify_and_parse(&m1_bytes, &m1_sig, &pub1, "0.1.0").expect("verify m1");
+    let rotated_pub = ReleasePublicKey::parse_single_line(
+        verified_m1
+            .next_key()
+            .expect("next_key from VerifiedManifest"),
+    )
+    .expect("parse rotated next_key");
 
     // Release 2 signed with key2 verifies cleanly under rotated_pub.
-    let m2 = ReleaseManifest {
-        manifest_format: MANIFEST_FORMAT_VERSION,
-        data_version: "2027.02.01-1".to_owned(),
-        min_sdk: "0.1.0".to_owned(),
-        packs: vec![build_manifest_pack(
+    let m2 = ReleaseManifest::new(
+        "2027.02.01-1",
+        "0.1.0",
+        vec![build_manifest_pack(
             "lexicon-gem-pro",
             "gem-pro",
             "https://example.invalid/r2.wpk",
-            &pack_bytes,
+            &pack_bytes_2,
             "r2.wpk.minisig",
         )],
-        next_key: None,
-    };
+    );
+    assert!(verified_m1.data_version() < m2.parsed_data_version().expect("v2"));
     let (m2_bytes, m2_sig) =
         sign_manifest(&m2, &key2, "wurda-test-key-do-not-trust", "r2").expect("sign m2");
-    let verified_m2 = ReleaseManifest::verify_and_parse(&m2_bytes, &m2_sig, &rotated_pub, "0.1.0")
+    let verified_m2 = VerifiedManifest::verify_and_parse(&m2_bytes, &m2_sig, &rotated_pub, "0.1.0")
         .expect("verify m2 under rotated key");
     let pack = verified_m2
-        .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig_2, &rotated_pub)
+        .verify_pack("lexicon-gem-pro", &pack_bytes_2, &pack_sig_2, &rotated_pub)
         .expect("verify pack under rotated key");
     assert_eq!(pack.entry_count(), 1);
+}
+
+#[test]
+fn verifies_pack_only_against_parsed_manifest_constant_check() {
+    assert_eq!(MANIFEST_FORMAT_VERSION, 1);
 }

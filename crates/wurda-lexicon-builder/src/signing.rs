@@ -1,18 +1,16 @@
-//! Minisign Ed25519 release signing helpers and manifest assembly for `wurda-lexicon-builder`.
+//! Test-only raw-seed minisign Ed25519 signing helpers (`test-signing` feature).
 //!
-//! No production private keys are ever stored in this crate. Release signing uses
-//! Andrew's local private key (`wurda sign` in SF-388); automated tests use ephemeral
-//! throwaway keys created at runtime inside the test.
+//! No production private keys are ever stored in this crate. Production release
+//! signing belongs to `SF-388` (`wurda sign` with scrypt-encrypted minisign keys
+//! and refusal when `CI` is set); this module exists only for automated tests using
+//! ephemeral throwaway seeds created at runtime.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use blake2::{Blake2b512, Digest as _};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use thiserror::Error;
-use wurda_lexicon::{
-    FORMAT_MAJOR, FORMAT_MINOR, ManifestError, ManifestPack, ReleaseManifest, ReleasePublicKey,
-    sha256_hex,
-};
+use wurda_lexicon::{ManifestError, ReleaseManifest, ReleasePublicKey};
 
 const MINISIGN_PUB_ALG: [u8; 2] = *b"Ed";
 const MINISIGN_PREHASHED_SIG_ALG: [u8; 2] = *b"ED";
@@ -110,26 +108,6 @@ impl MinisignKeyPair {
             STANDARD.encode(bin1),
             STANDARD.encode(global_sig.to_bytes()),
         ))
-    }
-}
-
-/// Builds a [`ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.
-pub fn build_manifest_pack(
-    name: impl Into<String>,
-    language: impl Into<String>,
-    url: impl Into<String>,
-    pack_bytes: &[u8],
-    signature_ref: impl Into<String>,
-) -> ManifestPack {
-    ManifestPack {
-        name: name.into(),
-        kind: "lexicon".to_owned(),
-        language: language.into(),
-        format: format!("{FORMAT_MAJOR}.{FORMAT_MINOR}"),
-        url: url.into(),
-        size: pack_bytes.len() as u64,
-        sha256: sha256_hex(pack_bytes),
-        signature: signature_ref.into(),
     }
 }
 

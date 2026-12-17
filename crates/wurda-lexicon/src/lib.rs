@@ -15,8 +15,8 @@ pub use format::{
     SECTION_ALIGNMENT, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
 };
 pub use manifest::{
-    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ManifestError, ManifestPack,
-    ReleaseManifest, ReleasePublicKey, sha256_hex,
+    DataVersion, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ManifestError,
+    ManifestPack, ReleaseManifest, ReleasePublicKey, VerifiedManifest, sha256_hex,
 };
 pub use model::{
     AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
