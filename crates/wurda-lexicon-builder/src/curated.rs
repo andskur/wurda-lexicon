@@ -881,6 +881,8 @@ pub struct ApplyReport {
     pub unmatched: Vec<IdMapEntry>,
     /// Incoming records still held in `pending_new` because unmatched active rows remained.
     pub pending_new: Vec<UnassignedRecord>,
+    /// Incoming records held for curation due to ambiguous duplicate keys.
+    pub ambiguous_records: Vec<UnassignedRecord>,
 }
 
 /// Loads all `*.yaml` curated files from `lang_dir` in deterministic filename order.
@@ -1025,6 +1027,9 @@ pub fn apply_curated_on_import(
             .extend(assign_report.newly_created);
         report.unmatched.extend(assign_report.unmatched);
         report.pending_new.extend(assign_report.pending_new);
+        report
+            .ambiguous_records
+            .extend(assign_report.ambiguous_records);
 
         let mut iter = lang_items.into_iter();
         for item in &mut working_imported {

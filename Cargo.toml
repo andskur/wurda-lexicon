@@ -23,6 +23,7 @@ jsonschema = { version = "0.18", default-features = false, features = ["draft202
 minisign-verify = "0.3"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rkyv = { version = "0.8.18", default-features = false, features = ["std", "bytecheck", "little_endian", "unaligned", "pointer_width_32"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
@@ -30,6 +31,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
+wurda-alphabet = { version = "0.1.0", path = "../wurda-alphabet" }
+wurda-morphology = { version = "0.1.0", path = "../wurda-morphology" }
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]

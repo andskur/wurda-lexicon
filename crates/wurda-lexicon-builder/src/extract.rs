@@ -466,7 +466,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ExtractError> {
     sha256_reader(&mut reader)
 }
 
-fn sha256_reader<R: Read>(reader: &mut R) -> Result<String, ExtractError> {
+pub(crate) fn sha256_reader<R: Read>(reader: &mut R) -> Result<String, ExtractError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
