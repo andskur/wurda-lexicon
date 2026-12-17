@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
+use granit_parser::{Event, Parser};
 use serde::{Deserialize, Serialize};
 use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy};
 use thiserror::Error;
@@ -12,17 +14,22 @@ use wurda_lexicon::{
 };
 
 use crate::ids::{IdError, IdMap, IdState, parse_entry_id, validate_iso_date};
+use crate::import::{ImportKey, ImportedEntry};
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
     GlossInput, NameInput, ReviewInput, SenseInput, SourceInput,
 };
 
-/// Build strictness controlling whether `imported` curated changes are accepted.
+/// Maximum curated or catalog YAML file size in bytes (1 MiB).
+pub const MAX_CURATED_YAML_BYTES: usize = 1024 * 1024;
+
+/// Build strictness controlling validation and `IdMap` persistence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
-    /// Applies all structurally valid curated changes and records unreviewed ones in `ApplyReport`.
+    /// Applies valid curated changes, records unreviewed/unsourced/stale items in `ApplyReport`,
+    /// and never mutates the caller's `IdMap` (preview maps must never be persisted).
     Preview,
-    /// Rejects any curated change whose review status is still `imported`.
+    /// Stops on any unsourced or unreviewed curated change and commits lifecycle `IdMap` updates.
     Release,
 }
 
@@ -33,7 +40,7 @@ pub enum CuratedError {
     #[error("curated layer I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// YAML syntax, tag, anchor, duplicate key, or schema failure.
+    /// YAML syntax, size cap, tag, anchor, duplicate key, or schema failure.
     #[error("invalid curated YAML in '{path}': {reason}")]
     Yaml {
         /// File or logical source label.
@@ -72,7 +79,7 @@ pub enum CuratedError {
         state: String,
     },
 
-    /// Linguistic fact added or replaced without a source citation.
+    /// Linguistic fact added or replaced without a valid source citation.
     #[error("unsourced curated change '{op}' on '{id}'")]
     MissingSource {
         /// Target entry identifier.
@@ -129,6 +136,26 @@ pub enum CuratedError {
     },
 }
 
+impl CuratedError {
+    /// Maps this error to its canonical `docs/spec.md` report error code.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MissingSource { .. } | Self::UnknownWork { .. } => "unsourced_fact",
+            Self::UnreviewedChangeInRelease { .. } | Self::InvalidReview { .. } => {
+                "unreviewed_change"
+            }
+            Self::UnknownEntryId(_) | Self::EntryNotActive { .. } => "unmatched_id",
+            Self::Io(_)
+            | Self::Yaml { .. }
+            | Self::Id(_)
+            | Self::DuplicateTargetId(_)
+            | Self::PathIdMismatch { .. }
+            | Self::MissingReason { .. }
+            | Self::InvalidOperation { .. } => "curated_invalid",
+        }
+    }
+}
+
 /// Entry in `sources/works.yaml` describing a scholarly work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,7 +184,7 @@ pub struct WorksFile {
 }
 
 impl WorksFile {
-    /// Parses `sources/works.yaml` with strict schema, tag, and anchor checks.
+    /// Parses `sources/works.yaml` with strict schema, size, tag, and anchor checks.
     pub fn from_yaml_str(input: &str, label: &str) -> Result<Self, CuratedError> {
         let parsed: Self = parse_yaml_strict(input, label)?;
         for (key, work) in &parsed.works {
@@ -177,9 +204,9 @@ impl WorksFile {
         Ok(parsed)
     }
 
-    /// Loads `sources/works.yaml` from disk.
+    /// Loads `sources/works.yaml` from disk (capped at [`MAX_CURATED_YAML_BYTES`]).
     pub fn from_path(path: &Path) -> Result<Self, CuratedError> {
-        let raw = fs::read_to_string(path)?;
+        let raw = read_yaml_bounded(path)?;
         Self::from_yaml_str(&raw, &path.display().to_string())
     }
 }
@@ -188,8 +215,9 @@ impl WorksFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewerEntry {
-    /// Display name (or handle with consent).
-    pub name: String,
+    /// Optional display name or pseudonym (omitted when a verifier prefers key-only).
+    #[serde(default)]
+    pub name: Option<String>,
     /// Optional role note (for example `maintainer` or `linguist`).
     #[serde(default)]
     pub role: Option<String>,
@@ -207,23 +235,23 @@ pub struct ReviewersFile {
 }
 
 impl ReviewersFile {
-    /// Parses `reviewers.yaml` with strict schema, tag, and anchor checks.
+    /// Parses `reviewers.yaml` with strict schema, size, tag, and anchor checks.
     pub fn from_yaml_str(input: &str, label: &str) -> Result<Self, CuratedError> {
         let parsed: Self = parse_yaml_strict(input, label)?;
         for (key, rev) in &parsed.reviewers {
-            if key.trim().is_empty() || rev.name.trim().is_empty() {
+            if key.trim().is_empty() || rev.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
                 return Err(CuratedError::Yaml {
                     path: label.to_owned(),
-                    reason: format!("empty key or name for reviewer '{key}'"),
+                    reason: format!("empty reviewer key or name for '{key}'"),
                 });
             }
         }
         Ok(parsed)
     }
 
-    /// Loads `reviewers.yaml` from disk.
+    /// Loads `reviewers.yaml` from disk (capped at [`MAX_CURATED_YAML_BYTES`]).
     pub fn from_path(path: &Path) -> Result<Self, CuratedError> {
-        let raw = fs::read_to_string(path)?;
+        let raw = read_yaml_bounded(path)?;
         Self::from_yaml_str(&raw, &path.display().to_string())
     }
 }
@@ -256,24 +284,12 @@ impl From<CuratedReviewStatus> for ReviewStatus {
 pub struct CuratedReview {
     /// Review level (`imported`, `reviewed`, or `verified`).
     pub status: CuratedReviewStatus,
-    /// Reviewer key listed in `reviewers.yaml` (required for `reviewed`/`verified`).
+    /// Reviewer key listed in `reviewers.yaml` (required for `reviewed`/`verified`; checked if present).
     #[serde(default)]
     pub by: Option<String>,
     /// ISO-8601 `YYYY-MM-DD` date (required for `reviewed`/`verified`).
     #[serde(default)]
     pub date: Option<String>,
-}
-
-/// Wiktionary source block inside YAML.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CuratedWiktionarySource {
-    /// Wiktionary page title.
-    pub page: String,
-    /// Canonical page URL.
-    pub url: String,
-    /// Dump date string.
-    pub dump_date: String,
 }
 
 /// Work source citation (`{ work: <key>, locator: <loc> }`).
@@ -291,27 +307,19 @@ pub struct CuratedWorkSource {
 #[serde(deny_unknown_fields)]
 pub struct CuratedInscriptionSource {
     /// Corpus inscription identifier.
+    // TODO(MS2): verify inscription IDs against wurda-inscriptions once MS2 corpus lands.
     pub inscription: String,
 }
 
-/// Wiktionary source wrapper (`{ wiktionary: { ... } }`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CuratedWiktionaryWrapper {
-    /// Wiktionary citation details.
-    pub wiktionary: CuratedWiktionarySource,
-}
-
-/// Polymorphic curated source block matching `docs/spec.md`.
+/// Curated source citation (`work` + `locator`, or corpus `inscription`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CuratedSource {
     /// Scholarly work citation referencing `sources/works.yaml`.
     Work(CuratedWorkSource),
     /// Runic inscription citation.
+    // TODO(MS2): verify inscription IDs against wurda-inscriptions once MS2 corpus lands.
     Inscription(CuratedInscriptionSource),
-    /// Wiktionary page citation.
-    Wiktionary(CuratedWiktionaryWrapper),
 }
 
 /// Lowercase UD part-of-speech enum for curated YAML.
@@ -372,15 +380,12 @@ impl From<CuratedAffixKind> for AffixKind {
     }
 }
 
-/// Grammatical gender enum for curated YAML (`Masc`/`Fem`/`Neut`, matching `docs/spec.md`).
+/// Canonical grammatical gender enum for curated YAML (`Masc`, `Fem`, `Neut`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub enum CuratedGender {
-    #[serde(alias = "masc")]
     Masc,
-    #[serde(alias = "fem")]
     Fem,
-    #[serde(alias = "neut")]
     Neut,
 }
 
@@ -394,12 +399,11 @@ impl From<CuratedGender> for Gender {
     }
 }
 
-/// Name kind enum for curated YAML (`name`/`full` / `element`).
+/// Canonical name kind enum for curated YAML (`name`, `element`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum CuratedNameKind {
-    #[serde(alias = "full")]
     Name,
     Element,
 }
@@ -413,7 +417,7 @@ impl From<CuratedNameKind> for NameKind {
     }
 }
 
-/// Compounding position enum for curated YAML (`first` / `second`).
+/// Canonical compounding position enum for curated YAML (`first`, `second`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
@@ -431,14 +435,12 @@ impl From<CuratedPosition> for Position {
     }
 }
 
-/// Override kind enum for curated YAML (`form`/`replace`, `addition`/`add`, `defective`, `full_table`).
+/// Canonical override kind enum for curated YAML (`form`, `addition`, `defective`, `full_table`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
 pub enum CuratedOverrideKind {
-    #[serde(alias = "replace")]
     Form,
-    #[serde(alias = "add")]
     Addition,
     Defective,
     FullTable,
@@ -455,7 +457,7 @@ impl From<CuratedOverrideKind> for OverrideKind {
     }
 }
 
-/// Etymology relation enum for curated YAML.
+/// Canonical etymology relation enum for curated YAML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(missing_docs)]
@@ -477,6 +479,16 @@ impl From<CuratedEtymologyRelation> for EtymologyRelation {
             CuratedEtymologyRelation::Uncertain => Self::Uncertain,
         }
     }
+}
+
+/// Expected upstream value pinned by `review.set` so silent upstream changes go stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ReviewExpect {
+    /// Single string expectation (lemma, gender, class, gloss text, name kind, or override form).
+    Text(String),
+    /// Ordered stem list expectation when `target == "stems"`.
+    List(Vec<String>),
 }
 
 /// Gloss entry inside a curated `entry.add` sense.
@@ -511,7 +523,7 @@ pub struct CuratedSense {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CuratedOverride {
-    /// Override behavior (`replace`, `add`, or `defective`).
+    /// Override behavior (`form`, `addition`, `defective`, or `full_table`).
     pub kind: CuratedOverrideKind,
     /// Target morphological slot key.
     pub slot: String,
@@ -576,20 +588,10 @@ pub enum CuratedChange {
         /// Review metadata.
         review: CuratedReview,
     },
-    /// Redirects a merged entry ID to a surviving entry ID.
-    #[serde(rename = "entry.merge")]
-    EntryMerge {
-        /// Surviving permanent target entry ID.
-        target: String,
-        /// Non-empty rationale.
-        reason: String,
-        /// Review metadata.
-        review: CuratedReview,
-    },
-    /// Permanently retires an entry ID (optionally recording a redirect target).
+    /// Permanently retires an entry ID (with optional redirect target for merges).
     #[serde(rename = "entry.retire")]
     EntryRetire {
-        /// Optional replacement entry ID.
+        /// Optional replacement entry ID (used when merging entries).
         #[serde(default)]
         redirect_to: Option<String>,
         /// Non-empty rationale.
@@ -618,7 +620,7 @@ pub enum CuratedChange {
         /// Review metadata.
         review: CuratedReview,
     },
-    /// Replaces an existing gloss (detected stale if target `sense` or `expect` is absent).
+    /// Replaces an existing gloss matching `expect` (stale if `sense` or `expect` is absent).
     #[serde(rename = "gloss.replace")]
     GlossReplace {
         /// Target sense identifier.
@@ -626,9 +628,8 @@ pub enum CuratedChange {
         /// Target language code (defaults to `"en"`).
         #[serde(default = "default_en")]
         lang: String,
-        /// Expected upstream gloss text being replaced (for stale detection).
-        #[serde(default)]
-        expect: Option<String>,
+        /// Expected upstream gloss text being replaced (required for stale detection).
+        expect: String,
         /// Replacement gloss text.
         text: String,
         /// Source citation.
@@ -681,8 +682,8 @@ pub enum CuratedChange {
         /// Review metadata.
         review: CuratedReview,
     },
-    /// Sets or replaces per-slot Morphology overrides (`forms.set` / `overrides.set`).
-    #[serde(rename = "overrides.set", alias = "forms.set")]
+    /// Sets or replaces per-slot Morphology overrides.
+    #[serde(rename = "overrides.set")]
     OverridesSet {
         /// Slot overrides with per-override sources.
         overrides: Vec<CuratedOverride>,
@@ -710,16 +711,15 @@ pub enum CuratedChange {
         /// Review metadata.
         review: CuratedReview,
     },
-    /// Removes a matching etymology link (detected stale if absent).
+    /// Removes an exact matching etymology link (detected stale if absent).
     #[serde(rename = "etymology.remove")]
     EtymologyRemove {
         /// Relationship kind to match.
         relation: CuratedEtymologyRelation,
         /// Language code to match.
         lang: String,
-        /// Optional term to match.
-        #[serde(default)]
-        term: Option<String>,
+        /// Exact term string to match (required; no wildcard wipe).
+        term: String,
         /// Non-empty rationale.
         reason: String,
         /// Review metadata.
@@ -766,11 +766,13 @@ pub enum CuratedChange {
         /// Review metadata.
         review: CuratedReview,
     },
-    /// Marks an existing fact as reviewed or verified without changing its value.
+    /// Marks an existing fact reviewed or verified when its current value matches `expect`.
     #[serde(rename = "review.set")]
     ReviewSet {
-        /// Target selector (for example `"entry"`, `"gender"`, `"class"`, `"stems"`, `"name"`, or `"senses.s1.glosses.en"`).
+        /// Target selector (`entry`, `gender`, `class`, `stems`, `name`, `overrides.<slot>`, or `senses.<id>.glosses.<lang>`).
         target: String,
+        /// Expected current fact value (required so upstream value edits mark this change stale).
+        expect: ReviewExpect,
         /// Review metadata (must be `reviewed` or `verified`).
         review: CuratedReview,
     },
@@ -781,7 +783,6 @@ impl CuratedChange {
         match self {
             Self::EntryAdd { .. } => "entry.add",
             Self::EntryMove { .. } => "entry.move",
-            Self::EntryMerge { .. } => "entry.merge",
             Self::EntryRetire { .. } => "entry.retire",
             Self::GlossAdd { .. } => "gloss.add",
             Self::GlossReplace { .. } => "gloss.replace",
@@ -802,7 +803,6 @@ impl CuratedChange {
         match self {
             Self::EntryAdd { review, .. }
             | Self::EntryMove { review, .. }
-            | Self::EntryMerge { review, .. }
             | Self::EntryRetire { review, .. }
             | Self::GlossAdd { review, .. }
             | Self::GlossReplace { review, .. }
@@ -831,7 +831,7 @@ pub struct CuratedFile {
 }
 
 impl CuratedFile {
-    /// Parses a curated YAML file using strict schema, tag, and anchor checks.
+    /// Parses a curated YAML file using strict schema, size, tag, and anchor checks.
     pub fn from_yaml_str(input: &str, label: &str) -> Result<Self, CuratedError> {
         let file: Self = parse_yaml_strict(input, label)?;
         parse_entry_id(&file.id)?;
@@ -845,32 +845,36 @@ impl CuratedFile {
     }
 }
 
-/// Record summarizing a stale or unreviewed curated change in [`ApplyReport`].
+/// Record summarizing a stale, unreviewed, or unsourced curated change in [`ApplyReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuratedChangeRecord {
     /// Target entry ID.
     pub id: String,
     /// Operation name.
     pub op: String,
+    /// Spec report error code (`"stale_change"`, `"unreviewed_change"`, or `"unsourced_fact"`).
+    pub code: String,
     /// Diagnostic explanation.
     pub detail: String,
 }
 
-/// Structured summary returned by [`apply_curated`].
+/// Structured summary returned by [`apply_curated`] and [`apply_curated_on_import`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApplyReport {
     /// Count of curated changes successfully applied (or idempotently confirmed).
     pub applied: usize,
-    /// Curated changes whose upstream target no longer matched (not applied).
+    /// Curated changes whose upstream target no longer matched (`code == "stale_change"`).
     pub stale: Vec<CuratedChangeRecord>,
-    /// Curated changes marked `imported` applied during a preview build.
+    /// Curated changes marked `imported` applied during a preview build (`code == "unreviewed_change"`).
     pub unreviewed: Vec<CuratedChangeRecord>,
+    /// Curated changes rejected for missing/unknown sources during a preview build (`code == "unsourced_fact"`).
+    pub unsourced: Vec<CuratedChangeRecord>,
     /// Entry IDs added via `entry.add`.
     pub added_entries: Vec<String>,
     /// Entry IDs updated via `entry.move`.
     pub moved_entries: Vec<String>,
-    /// Entry IDs retired or merged via `entry.retire` or `entry.merge`.
-    pub retired_or_merged: Vec<String>,
+    /// Entry IDs retired or redirected via `entry.retire`.
+    pub retired_entries: Vec<String>,
 }
 
 /// Loads all `*.yaml` curated files from `lang_dir` in deterministic filename order.
@@ -905,7 +909,7 @@ pub fn load_curated_dir(lang_dir: &Path, lang: &str) -> Result<Vec<CuratedFile>,
     let mut seen_ids = BTreeSet::new();
     for path in paths {
         let label = path.display().to_string();
-        let raw = fs::read_to_string(&path)?;
+        let raw = read_yaml_bounded(&path)?;
         let parsed = CuratedFile::from_yaml_str(&raw, &label)?;
         let parsed_id = parse_entry_id(&parsed.id)?;
         let expected_stem = format!("{}-{}", parsed_id.slug, parsed_id.number);
@@ -924,17 +928,171 @@ pub fn load_curated_dir(lang_dir: &Path, lang: &str) -> Result<Vec<CuratedFile>,
     Ok(files)
 }
 
+/// Applies curated files in two phases directly over raw `imported` entries:
+///
+/// 1. Applies `entry.move` and `entry.retire` to a working `IdMap` and resolves any pending
+///    (renamed) `ImportedEntry` records whose `(page, pos, etymology_number)` now matches.
+/// 2. Builds active `EntryInput`s and applies `entry.add` and all field-level changes.
+///
+/// In [`BuildMode::Preview`], the caller's `id_map` and `imported` IDs are **never mutated**
+/// (a preview map must never be persisted to `ids/<lang>.tsv`). In [`BuildMode::Release`],
+/// both `id_map` and `imported` are updated atomically after all validation succeeds.
+pub fn apply_curated_on_import(
+    files: &[CuratedFile],
+    imported: &mut [ImportedEntry],
+    id_map: &mut IdMap,
+    works: &WorksFile,
+    reviewers: &ReviewersFile,
+    build_date: &str,
+    mode: BuildMode,
+) -> Result<(Vec<EntryInput>, ApplyReport), CuratedError> {
+    validate_iso_date(build_date)?;
+    validate_files_list(files)?;
+
+    let mut working_map = id_map.clone();
+    let mut working_imported = imported.to_vec();
+    let mut report = ApplyReport::default();
+
+    // Phase 1: ID lifecycle transitions (`entry.move`, `entry.retire`).
+    for file in files {
+        for change in &file.changes {
+            if matches!(
+                change,
+                CuratedChange::EntryMove { .. } | CuratedChange::EntryRetire { .. }
+            ) {
+                apply_lifecycle_change(
+                    &file.id,
+                    change,
+                    &mut working_map,
+                    reviewers,
+                    build_date,
+                    mode,
+                    &mut report,
+                )?;
+            }
+        }
+    }
+
+    // Re-match any pending imported records whose page moved via `entry.move`.
+    let mut active_by_key: BTreeMap<ImportKey, String> = BTreeMap::new();
+    let mut duplicate_keys: BTreeSet<ImportKey> = BTreeSet::new();
+    for row in working_map.entries().values() {
+        if row.state == IdState::Active && !row.page.is_empty() {
+            let key = row.import_key();
+            if active_by_key.insert(key.clone(), row.id.clone()).is_some() {
+                duplicate_keys.insert(key);
+            }
+        }
+    }
+    for dup in &duplicate_keys {
+        active_by_key.remove(dup);
+    }
+
+    let mut incoming_counts: BTreeMap<ImportKey, usize> = BTreeMap::new();
+    for item in &working_imported {
+        *incoming_counts.entry(item.key.clone()).or_insert(0) += 1;
+    }
+
+    let mut working_entries: Vec<EntryInput> = Vec::new();
+    for item in &mut working_imported {
+        if item.entry.id.is_empty()
+            && incoming_counts.get(&item.key).copied() == Some(1)
+            && let Some(id) = active_by_key.get(&item.key)
+        {
+            item.entry.id = id.clone();
+        }
+        if !item.entry.id.is_empty()
+            && working_map
+                .get(&item.entry.id)
+                .is_some_and(|r| r.state == IdState::Active)
+        {
+            working_entries.push(item.entry.clone());
+        }
+    }
+
+    // Phase 2: `entry.add` and all field-level changes.
+    apply_non_lifecycle_files(
+        files,
+        &mut working_entries,
+        &mut working_map,
+        works,
+        reviewers,
+        build_date,
+        mode,
+        &mut report,
+    )?;
+
+    working_entries.sort_by(|a, b| a.id.cmp(&b.id));
+    if mode == BuildMode::Release {
+        *id_map = working_map;
+        imported.clone_from_slice(&working_imported);
+    }
+    Ok((working_entries, report))
+}
+
 /// Validates and applies `files` in file order, then change order, transactionally.
 ///
-/// Neither `entries` nor `id_map` is modified if any validation error occurs.
+/// In [`BuildMode::Preview`], the caller's `id_map` is **never mutated** (lifecycle changes run
+/// only on a scratch preview copy that must never be persisted). Neither `entries` nor
+/// `id_map` is modified if any validation error occurs.
 pub fn apply_curated(
     files: &[CuratedFile],
     entries: &mut Vec<EntryInput>,
     id_map: &mut IdMap,
     works: &WorksFile,
     reviewers: &ReviewersFile,
+    build_date: &str,
     mode: BuildMode,
 ) -> Result<ApplyReport, CuratedError> {
+    validate_iso_date(build_date)?;
+    validate_files_list(files)?;
+
+    let mut working_entries = entries.clone();
+    let mut working_map = id_map.clone();
+    let mut report = ApplyReport::default();
+
+    for file in files {
+        for change in &file.changes {
+            if matches!(
+                change,
+                CuratedChange::EntryMove { .. } | CuratedChange::EntryRetire { .. }
+            ) {
+                apply_lifecycle_change(
+                    &file.id,
+                    change,
+                    &mut working_map,
+                    reviewers,
+                    build_date,
+                    mode,
+                    &mut report,
+                )?;
+                if matches!(change, CuratedChange::EntryRetire { .. }) {
+                    working_entries.retain(|e| e.id != file.id);
+                }
+            }
+        }
+    }
+
+    apply_non_lifecycle_files(
+        files,
+        &mut working_entries,
+        &mut working_map,
+        works,
+        reviewers,
+        build_date,
+        mode,
+        &mut report,
+    )?;
+
+    working_entries.sort_by(|a, b| a.id.cmp(&b.id));
+    *entries = working_entries;
+    if mode == BuildMode::Release {
+        *id_map = working_map;
+    }
+    Ok(report)
+}
+
+fn validate_files_list(files: &[CuratedFile]) -> Result<(), CuratedError> {
     let mut seen_file_ids = BTreeSet::new();
     for file in files {
         parse_entry_id(&file.id)?;
@@ -949,179 +1107,29 @@ pub fn apply_curated(
             return Err(CuratedError::DuplicateTargetId(file.id.clone()));
         }
     }
-
-    let mut next_entries = entries.clone();
-    let mut next_id_map = id_map.clone();
-    let mut report = ApplyReport::default();
-
-    for file in files {
-        for change in &file.changes {
-            apply_single_change(
-                &file.id,
-                change,
-                &mut next_entries,
-                &mut next_id_map,
-                works,
-                reviewers,
-                mode,
-                &mut report,
-            )?;
-        }
-    }
-
-    next_entries.sort_by(|a, b| a.id.cmp(&b.id));
-    *entries = next_entries;
-    *id_map = next_id_map;
-    Ok(report)
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_single_change(
+fn apply_lifecycle_change(
     id: &str,
     change: &CuratedChange,
-    entries: &mut Vec<EntryInput>,
     id_map: &mut IdMap,
-    works: &WorksFile,
     reviewers: &ReviewersFile,
+    build_date: &str,
     mode: BuildMode,
     report: &mut ApplyReport,
 ) -> Result<(), CuratedError> {
     let op = change.op_name();
     let rev = convert_review(id, op, change.review(), reviewers, mode, report)?;
-
+    let eff_date = rev.date.as_deref().unwrap_or(build_date);
     match change {
-        CuratedChange::EntryAdd {
-            lemma,
-            pos,
-            affix,
-            gender,
-            class,
-            stems,
-            senses,
-            sources,
-            ..
-        } => {
-            if lemma.trim().is_empty() {
-                return Err(CuratedError::InvalidOperation {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                    reason: "lemma must be non-empty".to_owned(),
-                });
-            }
-            if sources.is_empty() {
-                return Err(CuratedError::MissingSource {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                });
-            }
-            let pos_val = Pos::from(*pos);
-            let affix_val = affix.map(AffixKind::from);
-            if affix_val.is_some() && pos_val != Pos::X {
-                return Err(CuratedError::InvalidOperation {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                    reason: "affix is only valid when pos is x".to_owned(),
-                });
-            }
-            let pos_str = serde_json::to_string(&pos)
-                .map(|s| s.trim_matches('"').to_owned())
-                .unwrap_or_else(|_| "x".to_owned());
-            let add_date = rev.date.as_deref().unwrap_or("1970-01-01");
-            validate_iso_date(add_date)?;
-            if let Some(row) = id_map.get(id) {
-                match row.state {
-                    IdState::Retired => return Err(IdError::RetiredIdReused(id.to_owned()).into()),
-                    IdState::Redirect(_) => {
-                        return Err(CuratedError::EntryNotActive {
-                            id: id.to_owned(),
-                            state: row.state.to_string(),
-                        });
-                    }
-                    IdState::Active if !row.page.is_empty() => {
-                        return Err(CuratedError::DuplicateTargetId(id.to_owned()));
-                    }
-                    IdState::Active => {}
-                }
-            }
-            if entries.iter().any(|e| e.id == id) {
-                return Err(CuratedError::DuplicateTargetId(id.to_owned()));
-            }
-            id_map.register_curated(id, lemma, &pos_str, add_date)?;
-            let conv_sources = sources
-                .iter()
-                .map(|s| convert_source(id, op, s, works))
-                .collect::<Result<Vec<_>, _>>()?;
-            let primary_src = conv_sources[0].clone();
-            let parsed_id = parse_entry_id(id)?;
-
-            let mut conv_senses = Vec::with_capacity(senses.len());
-            for s in senses {
-                let mut glosses = Vec::with_capacity(s.glosses.len());
-                for g in &s.glosses {
-                    if g.text.trim().is_empty() || g.lang.trim().is_empty() {
-                        return Err(CuratedError::InvalidOperation {
-                            id: id.to_owned(),
-                            op: op.to_owned(),
-                            reason: "gloss lang and text must be non-empty".to_owned(),
-                        });
-                    }
-                    glosses.push(GlossInput {
-                        lang: g.lang.clone(),
-                        text: g.text.clone(),
-                        source: convert_source(id, op, &g.source, works)?,
-                        review: convert_review(id, op, &g.review, reviewers, mode, report)?,
-                    });
-                }
-                conv_senses.push(SenseInput {
-                    id: s.id.clone(),
-                    glosses,
-                    tags: s.tags.clone(),
-                });
-            }
-
-            let entry = EntryInput {
-                id: id.to_owned(),
-                lang: parsed_id.lang.to_owned(),
-                lemma: lemma.clone(),
-                pos: pos_val,
-                affix: affix_val,
-                gender: gender.map(|g| FactInput {
-                    value: Gender::from(g),
-                    source: primary_src.clone(),
-                    review: rev.clone(),
-                }),
-                class: class.as_ref().map(|c| FactInput {
-                    value: c.clone(),
-                    source: primary_src.clone(),
-                    review: rev.clone(),
-                }),
-                stems: stems.as_ref().map(|st| FactInput {
-                    value: st.clone(),
-                    source: primary_src.clone(),
-                    review: rev.clone(),
-                }),
-                overrides: Vec::new(),
-                senses: conv_senses,
-                name: None,
-                wiktionary_forms: Vec::new(),
-                rune_keys: Vec::new(),
-                sources: conv_sources,
-                review: rev,
-                forms: Vec::new(),
-                etymology: EtymologyInput::default(),
-            };
-            entries.push(entry);
-            report.added_entries.push(id.to_owned());
-            report.applied += 1;
-            return Ok(());
-        }
         CuratedChange::EntryMove {
             new_page,
             new_lemma,
             new_pos,
             new_etymology_number,
             reason,
-            review,
+            ..
         } => {
             require_reason(id, op, reason)?;
             let row = id_map
@@ -1134,7 +1142,6 @@ fn apply_single_change(
                     state: row.state.to_string(),
                 });
             }
-            let date = review.date.as_deref().unwrap_or(&row.date).to_owned();
             let already_moved = row.page == *new_page
                 && new_lemma.as_deref().is_none_or(|l| l == row.lemma)
                 && new_pos.as_deref().is_none_or(|p| p == row.pos)
@@ -1148,72 +1155,244 @@ fn apply_single_change(
                     new_lemma.as_deref(),
                     new_pos.as_deref(),
                     new_etymology_number.as_deref(),
-                    &date,
+                    eff_date,
                 )?;
             }
             report.moved_entries.push(id.to_owned());
             report.applied += 1;
-            return Ok(());
-        }
-        CuratedChange::EntryMerge {
-            target,
-            reason,
-            review,
-        } => {
-            require_reason(id, op, reason)?;
-            let row = id_map
-                .get(id)
-                .ok_or_else(|| CuratedError::UnknownEntryId(id.to_owned()))?
-                .clone();
-            let date = review.date.as_deref().unwrap_or(&row.date).to_owned();
-            if row.state != IdState::Redirect(target.clone()) {
-                id_map.merge_or_redirect(id, target, &date)?;
-            }
-            entries.retain(|e| e.id != id);
-            report.retired_or_merged.push(id.to_owned());
-            report.applied += 1;
-            return Ok(());
+            Ok(())
         }
         CuratedChange::EntryRetire {
             redirect_to,
             reason,
-            review,
+            ..
         } => {
             require_reason(id, op, reason)?;
             let row = id_map
                 .get(id)
                 .ok_or_else(|| CuratedError::UnknownEntryId(id.to_owned()))?
                 .clone();
-            let date = review.date.as_deref().unwrap_or(&row.date).to_owned();
             if let Some(target) = redirect_to {
                 if row.state != IdState::Redirect(target.clone()) {
-                    id_map.merge_or_redirect(id, target, &date)?;
+                    id_map.merge_or_redirect(id, target, eff_date)?;
                 }
             } else if row.state != IdState::Retired {
-                id_map.retire(id, &date)?;
+                id_map.retire(id, eff_date)?;
             }
-            entries.retain(|e| e.id != id);
-            report.retired_or_merged.push(id.to_owned());
+            report.retired_entries.push(id.to_owned());
             report.applied += 1;
-            return Ok(());
+            Ok(())
         }
-        _ => {}
-    }
-
-    // All remaining field-level changes require an active known entry in `entries`.
-    if let Some(row) = id_map.get(id)
-        && row.state != IdState::Active
-    {
-        return Err(CuratedError::EntryNotActive {
+        other => Err(CuratedError::InvalidOperation {
             id: id.to_owned(),
-            state: row.state.to_string(),
-        });
+            op: other.op_name().to_owned(),
+            reason: "internal lifecycle dispatch mismatch".to_owned(),
+        }),
     }
-    let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
-        return Err(CuratedError::UnknownEntryId(id.to_owned()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_non_lifecycle_files(
+    files: &[CuratedFile],
+    entries: &mut Vec<EntryInput>,
+    id_map: &mut IdMap,
+    works: &WorksFile,
+    reviewers: &ReviewersFile,
+    build_date: &str,
+    mode: BuildMode,
+    report: &mut ApplyReport,
+) -> Result<(), CuratedError> {
+    for file in files {
+        for change in &file.changes {
+            match change {
+                CuratedChange::EntryMove { .. } | CuratedChange::EntryRetire { .. } => {}
+                CuratedChange::EntryAdd { .. } => {
+                    apply_entry_add(
+                        &file.id, change, entries, id_map, works, reviewers, build_date, mode,
+                        report,
+                    )?;
+                }
+                _ => {
+                    let op = change.op_name();
+                    let rev =
+                        convert_review(&file.id, op, change.review(), reviewers, mode, report)?;
+                    if let Some(row) = id_map.get(&file.id)
+                        && row.state != IdState::Active
+                    {
+                        return Err(CuratedError::EntryNotActive {
+                            id: file.id.clone(),
+                            state: row.state.to_string(),
+                        });
+                    }
+                    let Some(entry) = entries.iter_mut().find(|e| e.id == file.id) else {
+                        return Err(CuratedError::UnknownEntryId(file.id.clone()));
+                    };
+                    apply_field_change(
+                        entry, &file.id, op, change, works, reviewers, mode, rev, report,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_entry_add(
+    id: &str,
+    change: &CuratedChange,
+    entries: &mut Vec<EntryInput>,
+    id_map: &mut IdMap,
+    works: &WorksFile,
+    reviewers: &ReviewersFile,
+    build_date: &str,
+    mode: BuildMode,
+    report: &mut ApplyReport,
+) -> Result<(), CuratedError> {
+    let op = change.op_name();
+    let CuratedChange::EntryAdd {
+        lemma,
+        pos,
+        affix,
+        gender,
+        class,
+        stems,
+        senses,
+        sources,
+        review,
+    } = change
+    else {
+        return Err(CuratedError::InvalidOperation {
+            id: id.to_owned(),
+            op: op.to_owned(),
+            reason: "expected entry.add".to_owned(),
+        });
     };
 
-    apply_field_change(entry, id, op, change, works, reviewers, rev, report)
+    let rev = convert_review(id, op, review, reviewers, mode, report)?;
+    if lemma.trim().is_empty() {
+        return Err(CuratedError::InvalidOperation {
+            id: id.to_owned(),
+            op: op.to_owned(),
+            reason: "lemma must be non-empty".to_owned(),
+        });
+    }
+    let pos_val = Pos::from(*pos);
+    let affix_val = affix.map(AffixKind::from);
+    if affix_val.is_some() && pos_val != Pos::X {
+        return Err(CuratedError::InvalidOperation {
+            id: id.to_owned(),
+            op: op.to_owned(),
+            reason: "affix is only valid when pos is x".to_owned(),
+        });
+    }
+    if let Some(row) = id_map.get(id) {
+        match row.state {
+            IdState::Retired => return Err(IdError::RetiredIdReused(id.to_owned()).into()),
+            IdState::Redirect(_) => {
+                return Err(CuratedError::EntryNotActive {
+                    id: id.to_owned(),
+                    state: row.state.to_string(),
+                });
+            }
+            IdState::Active if !row.page.is_empty() => {
+                return Err(CuratedError::DuplicateTargetId(id.to_owned()));
+            }
+            IdState::Active => {}
+        }
+    }
+    if entries.iter().any(|e| e.id == id) {
+        return Err(CuratedError::DuplicateTargetId(id.to_owned()));
+    }
+
+    if sources.is_empty() {
+        return handle_source_failure(
+            CuratedError::MissingSource {
+                id: id.to_owned(),
+                op: op.to_owned(),
+            },
+            id,
+            op,
+            mode,
+            report,
+        );
+    }
+
+    let mut conv_sources = Vec::with_capacity(sources.len());
+    for s in sources {
+        match resolve_source(id, op, s, works, mode, report)? {
+            Some(src) => conv_sources.push(src),
+            None => return Ok(()),
+        }
+    }
+
+    let mut conv_senses = Vec::with_capacity(senses.len());
+    for s in senses {
+        let mut glosses = Vec::with_capacity(s.glosses.len());
+        for g in &s.glosses {
+            if g.text.trim().is_empty() || g.lang.trim().is_empty() {
+                return Err(CuratedError::InvalidOperation {
+                    id: id.to_owned(),
+                    op: op.to_owned(),
+                    reason: "gloss lang and text must be non-empty".to_owned(),
+                });
+            }
+            let Some(g_src) = resolve_source(id, op, &g.source, works, mode, report)? else {
+                return Ok(());
+            };
+            glosses.push(GlossInput {
+                lang: g.lang.clone(),
+                text: g.text.clone(),
+                source: g_src,
+                review: convert_review(id, op, &g.review, reviewers, mode, report)?,
+            });
+        }
+        conv_senses.push(SenseInput {
+            id: s.id.clone(),
+            glosses,
+            tags: s.tags.clone(),
+        });
+    }
+
+    let eff_date = rev.date.as_deref().unwrap_or(build_date);
+    id_map.register_curated(id, lemma, pos_to_wiktextract(pos_val, affix_val), eff_date)?;
+
+    let primary_src = conv_sources[0].clone();
+    let parsed_id = parse_entry_id(id)?;
+    entries.push(EntryInput {
+        id: id.to_owned(),
+        lang: parsed_id.lang.to_owned(),
+        lemma: lemma.clone(),
+        pos: pos_val,
+        affix: affix_val,
+        gender: gender.map(|g| FactInput {
+            value: Gender::from(g),
+            source: primary_src.clone(),
+            review: rev.clone(),
+        }),
+        class: class.as_ref().map(|c| FactInput {
+            value: c.clone(),
+            source: primary_src.clone(),
+            review: rev.clone(),
+        }),
+        stems: stems.as_ref().map(|st| FactInput {
+            value: st.clone(),
+            source: primary_src,
+            review: rev.clone(),
+        }),
+        overrides: Vec::new(),
+        senses: conv_senses,
+        name: None,
+        wiktionary_forms: Vec::new(),
+        rune_keys: Vec::new(),
+        sources: conv_sources,
+        review: rev,
+        forms: Vec::new(),
+        etymology: EtymologyInput::default(),
+    });
+    report.added_entries.push(id.to_owned());
+    report.applied += 1;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,6 +1403,7 @@ fn apply_field_change(
     change: &CuratedChange,
     works: &WorksFile,
     reviewers: &ReviewersFile,
+    mode: BuildMode,
     rev: ReviewInput,
     report: &mut ApplyReport,
 ) -> Result<(), CuratedError> {
@@ -1244,7 +1424,9 @@ fn apply_field_change(
                     reason: "gloss text and lang must be non-empty".to_owned(),
                 });
             }
-            let src = convert_source(id, op, source, works)?;
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             if let Some(s) = entry.senses.iter_mut().find(|s| s.id == *sense) {
                 if !s.glosses.iter().any(|g| g.lang == *lang && g.text == *text) {
                     s.glosses.push(GlossInput {
@@ -1279,26 +1461,25 @@ fn apply_field_change(
             source,
             ..
         } => {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || expect.trim().is_empty() {
                 return Err(CuratedError::InvalidOperation {
                     id: id.to_owned(),
                     op: op.to_owned(),
-                    reason: "replacement gloss text must be non-empty".to_owned(),
+                    reason: "expect and replacement gloss text must be non-empty".to_owned(),
                 });
             }
-            let src = convert_source(id, op, source, works)?;
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             let Some(s) = entry.senses.iter_mut().find(|s| s.id == *sense) else {
                 record_stale(report, id, op, format!("sense '{sense}' missing"));
                 return Ok(());
             };
-            let pos = if let Some(exp) = expect {
-                s.glosses
-                    .iter()
-                    .position(|g| g.lang == *lang && g.text == *exp)
-            } else {
-                s.glosses.iter().position(|g| g.lang == *lang)
-            };
-            if let Some(idx) = pos {
+            if let Some(idx) = s
+                .glosses
+                .iter()
+                .position(|g| g.lang == *lang && g.text == *expect)
+            {
                 s.glosses[idx] = GlossInput {
                     lang: lang.clone(),
                     text: text.clone(),
@@ -1311,7 +1492,7 @@ fn apply_field_change(
                     report,
                     id,
                     op,
-                    format!("target gloss in '{sense}' not found"),
+                    format!("expected gloss '{expect}' in '{sense}' not found"),
                 );
             }
         }
@@ -1353,17 +1534,23 @@ fn apply_field_change(
                     reason: "class ID must be non-empty".to_owned(),
                 });
             }
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             entry.class = Some(FactInput {
                 value: class.clone(),
-                source: convert_source(id, op, source, works)?,
+                source: src,
                 review: rev,
             });
             report.applied += 1;
         }
         CuratedChange::GenderSet { gender, source, .. } => {
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             entry.gender = Some(FactInput {
                 value: Gender::from(*gender),
-                source: convert_source(id, op, source, works)?,
+                source: src,
                 review: rev,
             });
             report.applied += 1;
@@ -1376,20 +1563,30 @@ fn apply_field_change(
                     reason: "stems must be non-empty strings".to_owned(),
                 });
             }
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             entry.stems = Some(FactInput {
                 value: stems.clone(),
-                source: convert_source(id, op, source, works)?,
+                source: src,
                 review: rev,
             });
             report.applied += 1;
         }
-        CuratedChange::OverridesSet { overrides, review } => {
+        CuratedChange::OverridesSet { overrides, .. } => {
             if overrides.is_empty() {
-                return Err(CuratedError::MissingSource {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                });
+                return handle_source_failure(
+                    CuratedError::MissingSource {
+                        id: id.to_owned(),
+                        op: op.to_owned(),
+                    },
+                    id,
+                    op,
+                    mode,
+                    report,
+                );
             }
+            let mut staged = Vec::with_capacity(overrides.len());
             for ov in overrides {
                 if ov.slot.trim().is_empty() {
                     return Err(CuratedError::InvalidOperation {
@@ -1398,11 +1595,6 @@ fn apply_field_change(
                         reason: "override slot must be non-empty".to_owned(),
                     });
                 }
-                let src = convert_source(id, op, &ov.source, works)?;
-                let ov_rev = match &ov.review {
-                    Some(r) => convert_review_no_report(id, op, r, reviewers)?,
-                    None => rev.clone(),
-                };
                 if matches!(ov.kind, CuratedOverrideKind::Defective) && ov.form.is_some() {
                     return Err(CuratedError::InvalidOperation {
                         id: id.to_owned(),
@@ -1419,15 +1611,24 @@ fn apply_field_change(
                         reason: format!("override on slot '{}' requires a form", ov.slot),
                     });
                 }
-                let _ = review;
-                entry.overrides.retain(|existing| existing.slot != ov.slot);
-                entry.overrides.push(FormOverrideInput {
+                let ov_rev = match &ov.review {
+                    Some(r) => convert_review(id, op, r, reviewers, mode, report)?,
+                    None => rev.clone(),
+                };
+                let Some(src) = resolve_source(id, op, &ov.source, works, mode, report)? else {
+                    return Ok(());
+                };
+                staged.push(FormOverrideInput {
                     kind: OverrideKind::from(ov.kind),
                     slot: ov.slot.clone(),
                     form: ov.form.clone(),
                     source: src,
                     review: ov_rev,
                 });
+            }
+            for ov in staged {
+                entry.overrides.retain(|existing| existing.slot != ov.slot);
+                entry.overrides.push(ov);
             }
             entry.overrides.sort_by(|a, b| a.slot.cmp(&b.slot));
             report.applied += 1;
@@ -1448,13 +1649,16 @@ fn apply_field_change(
                     reason: "etymology link lang must be non-empty".to_owned(),
                 });
             }
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             let link = EtymologyLinkInput {
                 relation: EtymologyRelation::from(*relation),
                 lang: lang.clone(),
                 term: term.clone(),
                 gloss: gloss.clone(),
                 target_id: target_id.clone(),
-                source: convert_source(id, op, source, works)?,
+                source: src,
                 review: rev,
             };
             if !entry.etymology.links.contains(&link) {
@@ -1470,17 +1674,24 @@ fn apply_field_change(
             ..
         } => {
             require_reason(id, op, reason)?;
+            if term.trim().is_empty() {
+                return Err(CuratedError::InvalidOperation {
+                    id: id.to_owned(),
+                    op: op.to_owned(),
+                    reason: "etymology.remove requires non-empty term".to_owned(),
+                });
+            }
             let rel = EtymologyRelation::from(*relation);
             let before = entry.etymology.links.len();
             entry.etymology.links.retain(|l| {
-                !(l.relation == rel && l.lang == *lang && (term.is_none() || l.term == *term))
+                !(l.relation == rel && l.lang == *lang && l.term.as_deref() == Some(term.as_str()))
             });
             if entry.etymology.links.len() == before {
                 record_stale(
                     report,
                     id,
                     op,
-                    format!("matching etymology link ({lang}) absent"),
+                    format!("matching etymology link ({lang} '{term}') absent"),
                 );
             } else {
                 report.applied += 1;
@@ -1501,12 +1712,15 @@ fn apply_field_change(
                     reason: "descendant lang and term must be non-empty".to_owned(),
                 });
             }
+            let Some(src) = resolve_source(id, op, source, works, mode, report)? else {
+                return Ok(());
+            };
             let desc = DescendantInput {
                 lang: lang.clone(),
                 term: term.clone(),
                 target_id: target_id.clone(),
                 uncertain: *uncertain,
-                source: convert_source(id, op, source, works)?,
+                source: src,
                 review: rev,
                 children: Vec::new(),
             };
@@ -1524,18 +1738,31 @@ fn apply_field_change(
             sources,
             ..
         } => {
-            let mut combined = Vec::new();
+            let total_sources = usize::from(source.is_some()) + sources.len();
+            if total_sources == 0 {
+                return handle_source_failure(
+                    CuratedError::MissingSource {
+                        id: id.to_owned(),
+                        op: op.to_owned(),
+                    },
+                    id,
+                    op,
+                    mode,
+                    report,
+                );
+            }
+            let mut combined = Vec::with_capacity(total_sources);
             if let Some(s) = source {
-                combined.push(convert_source(id, op, s, works)?);
+                let Some(src) = resolve_source(id, op, s, works, mode, report)? else {
+                    return Ok(());
+                };
+                combined.push(src);
             }
             for s in sources {
-                combined.push(convert_source(id, op, s, works)?);
-            }
-            if combined.is_empty() {
-                return Err(CuratedError::MissingSource {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                });
+                let Some(src) = resolve_source(id, op, s, works, mode, report)? else {
+                    return Ok(());
+                };
+                combined.push(src);
             }
             entry.name = Some(NameInput {
                 kind: NameKind::from(*kind),
@@ -1547,42 +1774,116 @@ fn apply_field_change(
             });
             report.applied += 1;
         }
-        CuratedChange::ReviewSet { target, .. } => {
+        CuratedChange::ReviewSet { target, expect, .. } => {
             if rev.status == ReviewStatus::Imported {
                 return Err(CuratedError::InvalidReview {
                     id: id.to_owned(),
                     reason: "review.set must set status to reviewed or verified".to_owned(),
                 });
             }
-            if !apply_review_target(entry, target, rev) {
-                record_stale(report, id, op, format!("review target '{target}' missing"));
-            } else {
+            if apply_review_target(entry, target, expect, rev) {
                 report.applied += 1;
+            } else {
+                record_stale(
+                    report,
+                    id,
+                    op,
+                    format!("review target '{target}' missing or value does not match expect"),
+                );
             }
         }
-        CuratedChange::EntryAdd { .. }
-        | CuratedChange::EntryMove { .. }
-        | CuratedChange::EntryMerge { .. }
-        | CuratedChange::EntryRetire { .. } => unreachable!(),
+        other => {
+            return Err(CuratedError::InvalidOperation {
+                id: id.to_owned(),
+                op: other.op_name().to_owned(),
+                reason: "unexpected non-field operation".to_owned(),
+            });
+        }
     }
     Ok(())
 }
 
-fn apply_review_target(entry: &mut EntryInput, target: &str, rev: ReviewInput) -> bool {
+fn apply_review_target(
+    entry: &mut EntryInput,
+    target: &str,
+    expect: &ReviewExpect,
+    rev: ReviewInput,
+) -> bool {
     match target {
         "entry" => {
-            entry.review = rev;
-            true
+            if matches!(expect, ReviewExpect::Text(t) if t == &entry.lemma) {
+                entry.review = rev;
+                true
+            } else {
+                false
+            }
         }
-        "gender" => entry.gender.as_mut().map(|g| g.review = rev).is_some(),
-        "class" => entry.class.as_mut().map(|c| c.review = rev).is_some(),
-        "stems" => entry.stems.as_mut().map(|s| s.review = rev).is_some(),
-        "name" => entry.name.as_mut().map(|n| n.review = rev).is_some(),
+        "gender" => {
+            let Some(fact) = entry.gender.as_mut() else {
+                return false;
+            };
+            let label = match fact.value {
+                Gender::Masc => "Masc",
+                Gender::Fem => "Fem",
+                Gender::Neut => "Neut",
+            };
+            if matches!(expect, ReviewExpect::Text(t) if t == label) {
+                fact.review = rev;
+                true
+            } else {
+                false
+            }
+        }
+        "class" => {
+            let Some(fact) = entry.class.as_mut() else {
+                return false;
+            };
+            if matches!(expect, ReviewExpect::Text(t) if t == &fact.value) {
+                fact.review = rev;
+                true
+            } else {
+                false
+            }
+        }
+        "stems" => {
+            let Some(fact) = entry.stems.as_mut() else {
+                return false;
+            };
+            let matches_expect = match expect {
+                ReviewExpect::List(list) => list == &fact.value,
+                ReviewExpect::Text(t) => t == &fact.value.join(","),
+            };
+            if matches_expect {
+                fact.review = rev;
+                true
+            } else {
+                false
+            }
+        }
+        "name" => {
+            let Some(name) = entry.name.as_mut() else {
+                return false;
+            };
+            let label = match name.kind {
+                NameKind::Name => "name",
+                NameKind::Element => "element",
+            };
+            if matches!(expect, ReviewExpect::Text(t) if t == label) {
+                name.review = rev;
+                true
+            } else {
+                false
+            }
+        }
         _ => {
             if let Some(slot) = target.strip_prefix("overrides.") {
+                let ReviewExpect::Text(exp) = expect else {
+                    return false;
+                };
                 let mut matched = false;
                 for ov in &mut entry.overrides {
-                    if ov.slot == slot {
+                    let current = ov.form.as_deref().unwrap_or("defective");
+                    if ov.slot == slot && current == exp {
                         ov.review = rev.clone();
                         matched = true;
                     }
@@ -1593,9 +1894,12 @@ fn apply_review_target(entry: &mut EntryInput, target: &str, rev: ReviewInput) -
                 && let Some((sense_id, tail)) = rest.split_once(".glosses.")
                 && let Some(sense) = entry.senses.iter_mut().find(|s| s.id == sense_id)
             {
+                let ReviewExpect::Text(exp) = expect else {
+                    return false;
+                };
                 let mut matched = false;
                 for g in &mut sense.glosses {
-                    if g.lang == tail {
+                    if g.lang == tail && g.text == *exp {
                         g.review = rev.clone();
                         matched = true;
                     }
@@ -1607,7 +1911,45 @@ fn apply_review_target(entry: &mut EntryInput, target: &str, rev: ReviewInput) -
     }
 }
 
-fn convert_source(
+fn resolve_source(
+    id: &str,
+    op: &str,
+    src: &CuratedSource,
+    works: &WorksFile,
+    mode: BuildMode,
+    report: &mut ApplyReport,
+) -> Result<Option<SourceInput>, CuratedError> {
+    match convert_source_checked(id, op, src, works) {
+        Ok(source) => Ok(Some(source)),
+        Err(err) => {
+            handle_source_failure(err, id, op, mode, report)?;
+            Ok(None)
+        }
+    }
+}
+
+fn handle_source_failure(
+    err: CuratedError,
+    id: &str,
+    op: &str,
+    mode: BuildMode,
+    report: &mut ApplyReport,
+) -> Result<(), CuratedError> {
+    match mode {
+        BuildMode::Release => Err(err),
+        BuildMode::Preview => {
+            report.unsourced.push(CuratedChangeRecord {
+                id: id.to_owned(),
+                op: op.to_owned(),
+                code: err.code().to_owned(),
+                detail: err.to_string(),
+            });
+            Ok(())
+        }
+    }
+}
+
+fn convert_source_checked(
     id: &str,
     op: &str,
     src: &CuratedSource,
@@ -1643,22 +1985,6 @@ fn convert_source(
                 inscription: ins.inscription.clone(),
             })
         }
-        CuratedSource::Wiktionary(w) => {
-            if w.wiktionary.page.trim().is_empty()
-                || w.wiktionary.url.trim().is_empty()
-                || w.wiktionary.dump_date.trim().is_empty()
-            {
-                return Err(CuratedError::MissingSource {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                });
-            }
-            Ok(SourceInput::Wiktionary {
-                page: w.wiktionary.page.clone(),
-                url: w.wiktionary.url.clone(),
-                dump_date: w.wiktionary.dump_date.clone(),
-            })
-        }
     }
 }
 
@@ -1670,34 +1996,20 @@ fn convert_review(
     mode: BuildMode,
     report: &mut ApplyReport,
 ) -> Result<ReviewInput, CuratedError> {
-    let out = convert_review_no_report(id, op, rev, reviewers)?;
-    if out.status == ReviewStatus::Imported {
-        match mode {
-            BuildMode::Release => {
-                return Err(CuratedError::UnreviewedChangeInRelease {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                });
-            }
-            BuildMode::Preview => {
-                report.unreviewed.push(CuratedChangeRecord {
-                    id: id.to_owned(),
-                    op: op.to_owned(),
-                    detail: "review status is imported".to_owned(),
-                });
-            }
+    let status = ReviewStatus::from(rev.status);
+
+    if let Some(raw_by) = rev.by.as_deref() {
+        let by = raw_by.trim();
+        if by.is_empty() || !reviewers.reviewers.contains_key(by) {
+            return Err(CuratedError::InvalidReview {
+                id: id.to_owned(),
+                reason: format!(
+                    "unknown or empty reviewer key '{raw_by}' not found in reviewers.yaml"
+                ),
+            });
         }
     }
-    Ok(out)
-}
 
-fn convert_review_no_report(
-    id: &str,
-    _op: &str,
-    rev: &CuratedReview,
-    reviewers: &ReviewersFile,
-) -> Result<ReviewInput, CuratedError> {
-    let status = ReviewStatus::from(rev.status);
     if status != ReviewStatus::Imported {
         let Some(by) = rev.by.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(CuratedError::InvalidReview {
@@ -1705,12 +2017,7 @@ fn convert_review_no_report(
                 reason: "reviewed/verified status requires non-empty 'by' reviewer key".to_owned(),
             });
         };
-        if !reviewers.reviewers.contains_key(by) {
-            return Err(CuratedError::InvalidReview {
-                id: id.to_owned(),
-                reason: format!("unknown reviewer key '{by}' not found in reviewers.yaml"),
-            });
-        }
+        let _ = by;
         let Some(date) = rev.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(CuratedError::InvalidReview {
                 id: id.to_owned(),
@@ -1722,11 +2029,50 @@ fn convert_review_no_report(
         validate_iso_date(date)?;
     }
 
+    if status == ReviewStatus::Imported {
+        match mode {
+            BuildMode::Release => {
+                return Err(CuratedError::UnreviewedChangeInRelease {
+                    id: id.to_owned(),
+                    op: op.to_owned(),
+                });
+            }
+            BuildMode::Preview => {
+                report.unreviewed.push(CuratedChangeRecord {
+                    id: id.to_owned(),
+                    op: op.to_owned(),
+                    code: "unreviewed_change".to_owned(),
+                    detail: "review status is imported".to_owned(),
+                });
+            }
+        }
+    }
+
     Ok(ReviewInput {
         status,
         by: rev.by.clone(),
         date: rev.date.clone(),
     })
+}
+
+fn pos_to_wiktextract(pos: Pos, affix: Option<AffixKind>) -> &'static str {
+    match (pos, affix) {
+        (Pos::Noun, _) => "noun",
+        (Pos::Propn, _) => "name",
+        (Pos::Verb, _) => "verb",
+        (Pos::Adj, _) => "adj",
+        (Pos::Adv, _) => "adv",
+        (Pos::Pron, _) => "pron",
+        (Pos::Det, _) => "det",
+        (Pos::Num, _) => "num",
+        (Pos::Adp, _) => "prep",
+        (Pos::Cconj, _) => "conj",
+        (Pos::Part, _) => "particle",
+        (Pos::Intj, _) => "intj",
+        (Pos::X, Some(AffixKind::Prefix)) => "prefix",
+        (Pos::X, Some(AffixKind::Suffix)) => "suffix",
+        (Pos::X, None) => "affix",
+    }
 }
 
 fn require_reason(id: &str, op: &str, reason: &str) -> Result<(), CuratedError> {
@@ -1743,6 +2089,7 @@ fn record_stale(report: &mut ApplyReport, id: &str, op: &str, detail: String) {
     report.stale.push(CuratedChangeRecord {
         id: id.to_owned(),
         op: op.to_owned(),
+        code: "stale_change".to_owned(),
         detail,
     });
 }
@@ -1751,10 +2098,77 @@ fn default_en() -> String {
     "en".to_owned()
 }
 
+fn read_yaml_bounded(path: &Path) -> Result<String, CuratedError> {
+    let label = path.display().to_string();
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_CURATED_YAML_BYTES as u64 {
+        return Err(CuratedError::Yaml {
+            path: label,
+            reason: format!("file exceeds {MAX_CURATED_YAML_BYTES} byte limit"),
+        });
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CURATED_YAML_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_CURATED_YAML_BYTES {
+        return Err(CuratedError::Yaml {
+            path: label,
+            reason: format!("file exceeds {MAX_CURATED_YAML_BYTES} byte limit"),
+        });
+    }
+    String::from_utf8(buf).map_err(|err| CuratedError::Yaml {
+        path: label,
+        reason: format!("invalid UTF-8: {err}"),
+    })
+}
+
 fn parse_yaml_strict<T: serde::de::DeserializeOwned>(
     input: &str,
     label: &str,
 ) -> Result<T, CuratedError> {
+    if input.len() > MAX_CURATED_YAML_BYTES {
+        return Err(CuratedError::Yaml {
+            path: label.to_owned(),
+            reason: format!("YAML input exceeds {MAX_CURATED_YAML_BYTES} byte limit"),
+        });
+    }
+
+    // Pre-scan parser events so every tag (including core tags like `!!str`),
+    // anchor, and alias is rejected without false positives on quoted strings.
+    let mut parser = Parser::new_from_str(input);
+    for item in parser.by_ref() {
+        let (event, _span) = item.map_err(|err| CuratedError::Yaml {
+            path: label.to_owned(),
+            reason: err.to_string(),
+        })?;
+        match event {
+            Event::Scalar { tag, anchor_id, .. }
+            | Event::SequenceStart { tag, anchor_id, .. }
+            | Event::MappingStart { tag, anchor_id, .. } => {
+                if tag.is_some() {
+                    return Err(CuratedError::Yaml {
+                        path: label.to_owned(),
+                        reason: "YAML tags are forbidden in curated files".to_owned(),
+                    });
+                }
+                if anchor_id != 0 {
+                    return Err(CuratedError::Yaml {
+                        path: label.to_owned(),
+                        reason: "YAML anchors are forbidden in curated files".to_owned(),
+                    });
+                }
+            }
+            Event::Alias { .. } | Event::UnresolvedAlias { .. } => {
+                return Err(CuratedError::Yaml {
+                    path: label.to_owned(),
+                    reason: "YAML aliases are forbidden in curated files".to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     let options = serde_saphyr::options! {
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::Error,

@@ -13,9 +13,9 @@ pub use curated::{
     ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
     CuratedEtymologyRelation, CuratedFile, CuratedGender, CuratedGloss, CuratedInscriptionSource,
     CuratedNameKind, CuratedOverride, CuratedOverrideKind, CuratedPos, CuratedPosition,
-    CuratedReview, CuratedReviewStatus, CuratedSense, CuratedSource, CuratedWiktionarySource,
-    CuratedWiktionaryWrapper, CuratedWorkSource, ReviewerEntry, ReviewersFile, WorkEntry,
-    WorksFile, apply_curated, load_curated_dir,
+    CuratedReview, CuratedReviewStatus, CuratedSense, CuratedSource, CuratedWorkSource,
+    MAX_CURATED_YAML_BYTES, ReviewExpect, ReviewerEntry, ReviewersFile, WorkEntry, WorksFile,
+    apply_curated, apply_curated_on_import, load_curated_dir,
 };
 
 pub use extract::{

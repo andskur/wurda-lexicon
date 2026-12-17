@@ -9,6 +9,7 @@ description = "Lexicon pack builder, importer, and exporter for Wurda"
 [dependencies]
 flate2.workspace = true
 fst.workspace = true
+granit-parser.workspace = true
 postcard.workspace = true
 rkyv.workspace = true
 serde.workspace = true
@@ -20,6 +21,9 @@ toml.workspace = true
 unicode-normalization.workspace = true
 wurda-lexicon = { version = "0.1.0", path = "../wurda-lexicon" }
 zstd.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
 
 [lints]
 workspace = true

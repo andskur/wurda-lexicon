@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wurda.dev/schemas/reviewers.schema.json",
+  "title": "Wurda Lexicon Reviewers Catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reviewers"],
+  "properties": {
+    "reviewers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": ["string", "null"], "minLength": 1 },
+          "role": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}
