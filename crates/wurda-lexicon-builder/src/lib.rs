@@ -3,10 +3,20 @@
 
 //! Wurda Lexicon builder, importer, validator, and pack writer crate.
 
+pub mod curated;
 pub mod extract;
 pub mod ids;
 pub mod import;
 pub mod pack_writer;
+
+pub use curated::{
+    ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
+    CuratedEtymologyRelation, CuratedFile, CuratedGender, CuratedGloss, CuratedInscriptionSource,
+    CuratedNameKind, CuratedOverride, CuratedOverrideKind, CuratedPos, CuratedPosition,
+    CuratedReview, CuratedReviewStatus, CuratedSense, CuratedSource, CuratedWiktionarySource,
+    CuratedWiktionaryWrapper, CuratedWorkSource, ReviewerEntry, ReviewersFile, WorkEntry,
+    WorksFile, apply_curated, load_curated_dir,
+};
 
 pub use extract::{
     BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,

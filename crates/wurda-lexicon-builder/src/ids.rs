@@ -463,7 +463,7 @@ impl IdMap {
                 if parsed.number > *entry_max {
                     *entry_max = parsed.number;
                 }
-                if row.state == IdState::Active {
+                if row.state == IdState::Active && !row.page.is_empty() {
                     active_by_key
                         .entry(row.import_key())
                         .or_default()
@@ -713,6 +713,48 @@ impl IdMap {
         }
         Ok(())
     }
+
+    /// Registers a curated-only `entry.add` identifier so future imports never reuse its number.
+    ///
+    /// Idempotent when `id` is already an active curated-only row (`page.is_empty()`).
+    pub(crate) fn register_curated(
+        &mut self,
+        id: &str,
+        lemma: &str,
+        pos: &str,
+        date: &str,
+    ) -> Result<(), IdError> {
+        parse_entry_id(id)?;
+        validate_iso_date(date)?;
+        check_tsv_field("lemma", lemma)?;
+        check_tsv_field("pos", pos)?;
+
+        if let Some(existing) = self.entries.get(id) {
+            return match existing.state {
+                IdState::Retired => Err(IdError::RetiredIdReused(id.to_owned())),
+                IdState::Redirect(_) => Err(IdError::NotActive {
+                    id: id.to_owned(),
+                    state: existing.state.to_string(),
+                }),
+                IdState::Active if existing.page.is_empty() => Ok(()),
+                IdState::Active => Err(IdError::DuplicateId(id.to_owned())),
+            };
+        }
+
+        self.entries.insert(
+            id.to_owned(),
+            IdMapEntry {
+                id: id.to_owned(),
+                lemma: lemma.to_owned(),
+                pos: pos.to_owned(),
+                page: String::new(),
+                etymology_number: String::new(),
+                state: IdState::Active,
+                date: date.to_owned(),
+            },
+        );
+        Ok(())
+    }
 }
 
 fn validate_redirects_map(entries: &BTreeMap<String, IdMapEntry>) -> Result<(), IdError> {
@@ -901,7 +943,7 @@ fn parse_id_state(raw: &str, line: usize) -> Result<IdState, IdError> {
     }
 }
 
-fn validate_iso_date(date: &str) -> Result<(), IdError> {
+pub(crate) fn validate_iso_date(date: &str) -> Result<(), IdError> {
     let bytes = date.as_bytes();
     if bytes.len() != 10
         || bytes[4] != b'-'
