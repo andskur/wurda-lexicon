@@ -143,7 +143,11 @@ fn signed_manifest_and_pack_verify_round_trip_and_determinism() {
     )
     .expect("verify manifest");
     assert_eq!(verified.manifest(), &manifest);
-    assert_eq!(verified.manifest().schema_version(), 1);
+    assert_eq!(
+        verified.manifest().schema_version(),
+        MANIFEST_FORMAT_VERSION
+    );
+    assert_eq!(verified.verifying_key(), &pub_key_file);
     assert_eq!(
         verified.data_version(),
         DataVersion::parse("2027.01.15-1").expect("data_version")
@@ -151,7 +155,7 @@ fn signed_manifest_and_pack_verify_round_trip_and_determinism() {
     assert_eq!(verified.next_key(), None);
 
     let pack = verified
-        .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig, &pub_key_file)
+        .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig)
         .expect("verify pack");
     assert_eq!(
         pack.entry("gem-pro/swerda-1").expect("swerda-1").lemma(),
@@ -196,7 +200,7 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
     let last = bad_pack.len() - 1;
     bad_pack[last] ^= 0x01;
     let err = verified
-        .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig, &pub_key)
+        .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig)
         .expect_err("flipped byte in pack must fail");
     assert!(matches!(err, ManifestError::Sha256Mismatch { .. }));
     assert_eq!(err.code(), "pack_hash");
@@ -221,7 +225,7 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
         VerifiedManifest::verify_and_parse(&rehashed_bytes, &rehashed_sig, &pub_key, "0.1.0")
             .expect("verify rehashed manifest");
     let sig_err = verified_rehashed
-        .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig, &pub_key)
+        .verify_pack("lexicon-gem-pro", &bad_pack, &pack_sig)
         .expect_err("signature must catch tampered pack even if sha256 recomputed");
     assert!(matches!(
         sig_err,
@@ -233,14 +237,14 @@ fn rejects_single_byte_tampering_in_pack_manifest_or_signatures() {
     let mut truncated_pack = pack_bytes;
     truncated_pack.pop();
     let size_err = verified
-        .verify_pack("lexicon-gem-pro", &truncated_pack, &pack_sig, &pub_key)
+        .verify_pack("lexicon-gem-pro", &truncated_pack, &pack_sig)
         .expect_err("truncated pack must fail");
     assert!(matches!(size_err, ManifestError::SizeMismatch { .. }));
     assert_eq!(size_err.code(), "pack_hash");
 
     // Missing pack name -> PackNotFound ("manifest").
     let missing_err = verified
-        .verify_pack("missing-pack", &truncated_pack, &pack_sig, &pub_key)
+        .verify_pack("missing-pack", &truncated_pack, &pack_sig)
         .expect_err("missing pack must fail");
     assert!(matches!(missing_err, ManifestError::PackNotFound(_)));
     assert_eq!(missing_err.code(), "manifest");
@@ -376,21 +380,69 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
     assert!(matches!(json_err, ManifestError::Json(_)));
     assert_eq!(json_err.code(), "manifest");
 
-    // Pack format major mismatch -> UnsupportedPackFormat ("pack_major").
-    let mut bad_pack_fmt = manifest.clone();
-    bad_pack_fmt.packs[0].format = "2.0".to_owned();
-    let bad_pack_fmt_json = serde_json::to_vec(&bad_pack_fmt).expect("json");
-    let bad_pack_fmt_sig = key1
-        .sign_bytes(&bad_pack_fmt_json, "wurda-test-key-do-not-trust", "fmt")
-        .expect("sign");
-    let fmt_err =
-        VerifiedManifest::verify_and_parse(&bad_pack_fmt_json, &bad_pack_fmt_sig, &pub1, "0.2.0")
-            .expect_err("unsupported pack major must fail");
+    // Mixed-major manifest ("1.0" + "2.0") parses cleanly, selects supported v1 pack,
+    // and rejects `verify_pack` on the v2 pack with UnsupportedPackFormat ("pack_major").
+    let mut mixed = ReleaseManifest::new(
+        "2027.01.15-1",
+        "0.2.0",
+        vec![
+            build_manifest_pack(
+                "lexicon-gem-pro",
+                "gem-pro",
+                "https://example.invalid/pack-v1.wpk",
+                &pack_bytes,
+                "pack-v1.wpk.minisig",
+            ),
+            build_manifest_pack(
+                "lexicon-gem-pro-v2",
+                "gem-pro",
+                "https://example.invalid/pack-v2.wpk",
+                &pack_bytes,
+                "pack-v2.wpk.minisig",
+            ),
+        ],
+    );
+    mixed.packs[1].format = "2.0".to_owned();
+    let (mixed_json, mixed_sig) =
+        sign_manifest(&mixed, &key1, "wurda-test-key-do-not-trust", "mixed").expect("sign mixed");
+    let verified_mixed =
+        VerifiedManifest::verify_and_parse(&mixed_json, &mixed_sig, &pub1, "0.2.0")
+            .expect("mixed-major manifest must parse cleanly");
+    let supported: Vec<&str> = verified_mixed
+        .supported_packs()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(supported, vec!["lexicon-gem-pro"]);
+    verified_mixed
+        .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig)
+        .expect("supported 1.0 pack inside mixed-major manifest verifies");
+    let fmt_err = verified_mixed
+        .verify_pack("lexicon-gem-pro-v2", &pack_bytes, &pack_sig)
+        .expect_err("unsupported pack major must fail on verify_pack");
     assert!(matches!(
         fmt_err,
         ManifestError::UnsupportedPackFormat { .. }
     ));
     assert_eq!(fmt_err.code(), "pack_major");
+
+    // Malformed pack format ("abc") fails manifest validation with InvalidField ("manifest").
+    let mut malformed_fmt = manifest;
+    malformed_fmt.packs[0].format = "abc".to_owned();
+    let malformed_json = serde_json::to_vec(&malformed_fmt).expect("json");
+    let malformed_sig = key1
+        .sign_bytes(&malformed_json, "wurda-test-key-do-not-trust", "badfmt")
+        .expect("sign");
+    let malformed_err =
+        VerifiedManifest::verify_and_parse(&malformed_json, &malformed_sig, &pub1, "0.2.0")
+            .expect_err("malformed pack format must fail");
+    assert!(matches!(
+        malformed_err,
+        ManifestError::InvalidField {
+            field: "format",
+            ..
+        }
+    ));
+    assert_eq!(malformed_err.code(), "manifest");
 
     // Unsupported non-Ed25519 key prefix rejected.
     let slh_fake_b64 = STANDARD.encode([b'S', b'L', 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -458,7 +510,7 @@ fn rejects_pack_meta_data_version_and_language_mismatch() {
     let v1 = VerifiedManifest::verify_and_parse(&m1_bytes, &m1_sig, &pub_key, "0.1.0")
         .expect("verify m1");
     let ver_err = v1
-        .verify_pack("lexicon-gem-pro", &wrong_ver_pack, &wrong_ver_sig, &pub_key)
+        .verify_pack("lexicon-gem-pro", &wrong_ver_pack, &wrong_ver_sig)
         .expect_err("pack meta data_version mismatch must fail");
     assert!(matches!(ver_err, ManifestError::PackMetaMismatch { .. }));
     assert_eq!(ver_err.code(), "manifest");
@@ -484,12 +536,7 @@ fn rejects_pack_meta_data_version_and_language_mismatch() {
     let v2 = VerifiedManifest::verify_and_parse(&m2_bytes, &m2_sig, &pub_key, "0.1.0")
         .expect("verify m2");
     let lang_err = v2
-        .verify_pack(
-            "lexicon-gem-pro",
-            &wrong_lang_pack,
-            &wrong_lang_sig,
-            &pub_key,
-        )
+        .verify_pack("lexicon-gem-pro", &wrong_lang_pack, &wrong_lang_sig)
         .expect_err("pack meta language mismatch must fail");
     assert!(matches!(lang_err, ManifestError::PackMetaMismatch { .. }));
     assert_eq!(lang_err.code(), "manifest");
@@ -551,12 +598,7 @@ fn supports_key_rotation_via_next_key_only_after_verification() {
     let verified_m2 = VerifiedManifest::verify_and_parse(&m2_bytes, &m2_sig, &rotated_pub, "0.1.0")
         .expect("verify m2 under rotated key");
     let pack = verified_m2
-        .verify_pack("lexicon-gem-pro", &pack_bytes_2, &pack_sig_2, &rotated_pub)
+        .verify_pack("lexicon-gem-pro", &pack_bytes_2, &pack_sig_2)
         .expect("verify pack under rotated key");
     assert_eq!(pack.entry_count(), 1);
-}
-
-#[test]
-fn verifies_pack_only_against_parsed_manifest_constant_check() {
-    assert_eq!(MANIFEST_FORMAT_VERSION, 1);
 }

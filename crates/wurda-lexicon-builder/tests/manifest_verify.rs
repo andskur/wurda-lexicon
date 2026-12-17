@@ -78,6 +78,7 @@ fn data_version_parsing_ordering_and_rejection() {
     assert_eq!(v10.to_string(), "2027.01.15-10");
 
     assert!(DataVersion::parse("2024.02.29-1").is_ok());
+    assert!(DataVersion::parse("0000.01.01-1").is_err());
     assert!(DataVersion::parse("2026.02.29-1").is_err());
     assert!(DataVersion::parse("2026.10.01-0").is_err());
     assert!(DataVersion::parse("2026.10.01-01").is_err());
@@ -85,29 +86,63 @@ fn data_version_parsing_ordering_and_rejection() {
 }
 
 #[test]
-fn rejects_non_https_urls_and_multiline_next_key() {
-    let http_manifest = ReleaseManifest::new(
-        "2027.01.15-1",
-        "0.1.0",
-        vec![ManifestPack {
-            name: "lexicon-gem-pro".to_owned(),
-            kind: "lexicon".to_owned(),
-            language: "gem-pro".to_owned(),
-            format: "1.0".to_owned(),
-            url: "http://example.invalid/pack.wpk".to_owned(),
-            size: 128,
-            sha256: "a".repeat(64),
-            signature: "pack.wpk.minisig".to_owned(),
-        }],
-    );
-    let url_err = http_manifest
-        .validate()
-        .expect_err("non-https pack URL must fail");
-    assert!(matches!(
-        url_err,
-        ManifestError::InvalidField { field: "url", .. }
-    ));
-    assert_eq!(url_err.code(), "manifest");
+fn rejects_unsafe_urls_malformed_format_and_multiline_next_key() {
+    for bad_url in [
+        "http://example.invalid/pack.wpk",
+        "https://h\0/p",
+        "https://user@evil/p",
+    ] {
+        let bad_url_manifest = ReleaseManifest::new(
+            "2027.01.15-1",
+            "0.1.0",
+            vec![ManifestPack {
+                name: "lexicon-gem-pro".to_owned(),
+                kind: "lexicon".to_owned(),
+                language: "gem-pro".to_owned(),
+                format: "1.0".to_owned(),
+                url: bad_url.to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                signature: "pack.wpk.minisig".to_owned(),
+            }],
+        );
+        let url_err = bad_url_manifest
+            .validate()
+            .expect_err("unsafe pack URL must fail");
+        assert!(matches!(
+            url_err,
+            ManifestError::InvalidField { field: "url", .. }
+        ));
+        assert_eq!(url_err.code(), "manifest");
+    }
+
+    for bad_fmt in ["abc", "1"] {
+        let bad_fmt_manifest = ReleaseManifest::new(
+            "2027.01.15-1",
+            "0.1.0",
+            vec![ManifestPack {
+                name: "lexicon-gem-pro".to_owned(),
+                kind: "lexicon".to_owned(),
+                language: "gem-pro".to_owned(),
+                format: bad_fmt.to_owned(),
+                url: "https://example.invalid/pack.wpk".to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                signature: "pack.wpk.minisig".to_owned(),
+            }],
+        );
+        let fmt_err = bad_fmt_manifest
+            .validate()
+            .expect_err("malformed format must fail");
+        assert!(matches!(
+            fmt_err,
+            ManifestError::InvalidField {
+                field: "format",
+                ..
+            }
+        ));
+        assert_eq!(fmt_err.code(), "manifest");
+    }
 
     let multiline_next_key = format!(
         "untrusted comment: evil\n{}",

@@ -60,6 +60,9 @@ impl DataVersion {
         let year: u16 = y_str
             .parse()
             .map_err(|_| format!("invalid year in '{raw}'"))?;
+        if year == 0 {
+            return Err(format!("year must be >= 1 in data_version '{raw}'"));
+        }
         let month: u8 = m_str
             .parse()
             .map_err(|_| format!("invalid month in '{raw}'"))?;
@@ -432,7 +435,6 @@ impl ReleaseManifest {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn parse_unverified(bytes: &[u8]) -> Result<Self, ManifestError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge {
@@ -519,18 +521,13 @@ impl ReleaseManifest {
                     reason: format!("pack '{}' sha256 must be 64 lowercase hex chars", pack.name),
                 });
             }
-            let (major, _minor) = parse_major_minor(&pack.format).ok_or_else(|| {
-                ManifestError::UnsupportedPackFormat {
-                    pack: pack.name.clone(),
-                    format: pack.format.clone(),
-                }
+            parse_major_minor(&pack.format).map_err(|reason| ManifestError::InvalidField {
+                field: "format",
+                reason: format!(
+                    "pack '{}' has invalid format '{}': {reason}",
+                    pack.name, pack.format
+                ),
             })?;
-            if major != FORMAT_MAJOR {
-                return Err(ManifestError::UnsupportedPackFormat {
-                    pack: pack.name.clone(),
-                    format: pack.format.clone(),
-                });
-            }
         }
 
         if let Some(next_key) = &self.next_key {
@@ -577,10 +574,32 @@ impl ReleaseManifest {
 /// Cryptographically verified and SDK-compatible release manifest.
 ///
 /// Can only be constructed via [`VerifiedManifest::verify_and_parse`].
+///
+/// ```compile_fail
+/// use wurda_lexicon::ReleaseManifest;
+/// let m = ReleaseManifest::new("2027.01.15-1", "0.1.0", Vec::new());
+/// let _ = m.next_key();
+/// ```
+///
+/// ```compile_fail
+/// use wurda_lexicon::ReleaseManifest;
+/// let m = ReleaseManifest::new("2027.01.15-1", "0.1.0", Vec::new());
+/// let _ = m.verify_pack("lexicon-gem-pro", &[], "");
+/// ```
+///
+/// ```compile_fail
+/// use wurda_lexicon::{DataVersion, ReleaseManifest, VerifiedManifest};
+/// let m = ReleaseManifest::new("2027.01.15-1", "0.1.0", Vec::new());
+/// let _ = VerifiedManifest {
+///     inner: m,
+///     data_version: DataVersion::parse("2027.01.15-1").unwrap(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedManifest {
     inner: ReleaseManifest,
     data_version: DataVersion,
+    verifying_key: ReleasePublicKey,
 }
 
 impl VerifiedManifest {
@@ -606,6 +625,7 @@ impl VerifiedManifest {
         Ok(Self {
             inner,
             data_version,
+            verifying_key: key.clone(),
         })
     }
 
@@ -619,6 +639,11 @@ impl VerifiedManifest {
         self.data_version
     }
 
+    /// Returns the trusted [`ReleasePublicKey`] that verified this manifest.
+    pub const fn verifying_key(&self) -> &ReleasePublicKey {
+        &self.verifying_key
+    }
+
     /// Returns the optional verified single-line Ed25519 rotation key (`next_key`).
     pub fn next_key(&self) -> Option<&str> {
         self.inner.next_key.as_deref()
@@ -629,18 +654,41 @@ impl VerifiedManifest {
         self.inner.packs.iter().find(|p| p.name == name)
     }
 
-    /// Verifies pack size, SHA-256 digest, detached minisign signature, binary section hashes,
-    /// and embedded `META` (`data_version` and `language`), returning the verified [`Pack`].
+    /// Iterates over pack entries whose binary `format` major matches [`FORMAT_MAJOR`].
+    pub fn supported_packs(&self) -> impl Iterator<Item = &ManifestPack> {
+        self.inner
+            .packs
+            .iter()
+            .filter(|p| parse_major_minor(&p.format).is_ok_and(|(maj, _)| maj == FORMAT_MAJOR))
+    }
+
+    /// Verifies pack format major, size, SHA-256 digest, detached minisign signature using the
+    /// manifest's verifying key, binary section hashes, and embedded `META` (`data_version` and
+    /// `language`), returning the verified [`Pack`].
     pub fn verify_pack(
         &self,
         pack_name: &str,
         pack_bytes: &[u8],
         signature_str: &str,
-        key: &ReleasePublicKey,
     ) -> Result<Pack, ManifestError> {
         let entry = self
             .pack(pack_name)
             .ok_or_else(|| ManifestError::PackNotFound(pack_name.to_owned()))?;
+
+        let (major, _minor) =
+            parse_major_minor(&entry.format).map_err(|reason| ManifestError::InvalidField {
+                field: "format",
+                reason: format!(
+                    "pack '{}' has invalid format '{}': {reason}",
+                    entry.name, entry.format
+                ),
+            })?;
+        if major != FORMAT_MAJOR {
+            return Err(ManifestError::UnsupportedPackFormat {
+                pack: entry.name.clone(),
+                format: entry.format.clone(),
+            });
+        }
 
         let actual_len = pack_bytes.len() as u64;
         if actual_len != entry.size {
@@ -660,7 +708,7 @@ impl VerifiedManifest {
             });
         }
 
-        key.verify_bytes(pack_bytes, signature_str)?;
+        self.verifying_key.verify_bytes(pack_bytes, signature_str)?;
         let pack = Pack::open(Arc::from(pack_bytes))?;
         pack.verify()?;
 
@@ -707,24 +755,36 @@ fn is_valid_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    !host.is_empty() && !url.bytes().any(|b| b.is_ascii_whitespace())
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn parse_major_minor(s: &str) -> Option<(u16, u16)> {
-    let (maj, min) = s.split_once('.')?;
+fn parse_major_minor(s: &str) -> Result<(u16, u16), String> {
+    let Some((maj, min)) = s.split_once('.') else {
+        return Err("expected MAJOR.MINOR format version".to_owned());
+    };
     if maj.is_empty()
         || min.is_empty()
+        || !maj.bytes().all(|b| b.is_ascii_digit())
+        || !min.bytes().all(|b| b.is_ascii_digit())
         || (maj.len() > 1 && maj.starts_with('0'))
         || (min.len() > 1 && min.starts_with('0'))
     {
-        return None;
+        return Err("expected unsigned non-padded MAJOR.MINOR digits".to_owned());
     }
-    Some((maj.parse().ok()?, min.parse().ok()?))
+    let major = maj
+        .parse()
+        .map_err(|_| "major version out of u16 range".to_owned())?;
+    let minor = min
+        .parse()
+        .map_err(|_| "minor version out of u16 range".to_owned())?;
+    Ok((major, minor))
 }
 
 fn parse_strict_semver(s: &str) -> Result<(u64, u64, u64), String> {
@@ -814,5 +874,60 @@ mod tests {
             .check_sdk_compatibility("0.1.0-")
             .expect_err("empty pre-release rejected");
         assert_eq!(bad.code(), "manifest");
+    }
+
+    #[test]
+    fn rejects_year_zero_malformed_pack_format_and_unsafe_https_urls() {
+        let year_zero = DataVersion::parse("0000.01.01-1").expect_err("year 0000 rejected");
+        assert!(year_zero.contains("year must be >= 1"));
+        let zero_err = ReleaseManifest::new("0000.01.01-1", "0.1.0", Vec::new())
+            .parsed_data_version()
+            .expect_err("year 0000 returns InvalidField");
+        assert_eq!(zero_err.code(), "manifest");
+
+        for bad_fmt in ["abc", "1", "01.0", "+1.0", "1."] {
+            let m = ReleaseManifest::new(
+                "2027.01.15-1",
+                "0.1.0",
+                vec![ManifestPack {
+                    name: "lexicon-gem-pro".to_owned(),
+                    kind: "lexicon".to_owned(),
+                    language: "gem-pro".to_owned(),
+                    format: bad_fmt.to_owned(),
+                    url: "https://example.invalid/pack.wpk".to_owned(),
+                    size: 128,
+                    sha256: "a".repeat(64),
+                    signature: "pack.wpk.minisig".to_owned(),
+                }],
+            );
+            let err = m.validate().expect_err("malformed format rejected");
+            assert!(
+                matches!(
+                    err,
+                    ManifestError::InvalidField {
+                        field: "format",
+                        ..
+                    }
+                ),
+                "expected InvalidField for {bad_fmt}, got {err:?}"
+            );
+            assert_eq!(err.code(), "manifest");
+        }
+
+        for bad_url in [
+            "https://h\0/p",
+            "https://h\n/p",
+            "https://user@evil/p",
+            "https://user:pass@evil.example/p",
+            "https:///missing-host",
+        ] {
+            assert!(
+                !is_valid_https_url(bad_url),
+                "expected unsafe URL '{bad_url:?}' to be rejected"
+            );
+        }
+        assert!(is_valid_https_url(
+            "https://github.com/andskur/wurda-lexicon-data/releases/download/2027.01.15-1/pack.wpk"
+        ));
     }
 }
