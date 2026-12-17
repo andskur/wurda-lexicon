@@ -10,8 +10,11 @@ description = "Lexicon pack builder, importer, and exporter for Wurda"
 fst.workspace = true
 postcard.workspace = true
 rkyv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
 wurda-lexicon = { version = "0.1.0", path = "../wurda-lexicon" }
 
 [lints]

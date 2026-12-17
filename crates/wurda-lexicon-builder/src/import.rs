@@ -1,0 +1,755 @@
+//! Wiktextract JSONL importer mapping pinned Kaikki records to Wurda entry inputs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
+use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, Pos, ReviewStatus};
+
+use crate::pack_writer::{
+    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
+    GlossInput, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput,
+};
+
+/// Errors returned when reading the JSONL import stream.
+#[derive(Debug, Error)]
+pub enum ImportError {
+    /// Underlying stream I/O failure.
+    #[error("import I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Configuration for importing a pinned Wiktextract JSONL extract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConfig {
+    /// Wiktionary dump date string (for example `"2026-10-01"`).
+    pub dump_date: String,
+    /// Target language code to import (for example `"gem-pro"`).
+    pub lang_code: String,
+}
+
+/// Composite key used to match Wiktextract records to stable IDs in SF-379.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ImportKey {
+    /// Wiktionary page title (`original_title`, or `word` if absent).
+    pub page: String,
+    /// Raw Wiktextract part of speech string.
+    pub pos: String,
+    /// Etymology number within the page (empty string when absent).
+    pub etymology_number: String,
+}
+
+/// Single successfully mapped entry awaiting stable ID assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedEntry {
+    /// Matching key for stable ID assignment.
+    pub key: ImportKey,
+    /// Canonical attribution tag (`enwiktionary:<dump_date>:<page>`).
+    pub attribution_id: String,
+    /// Mapped entry payload (`entry.id` is empty until SF-379 assigns stable IDs).
+    pub entry: EntryInput,
+}
+
+/// Record that could not be mapped cleanly, preserved in the import report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmappedRecord {
+    /// One-based JSONL line number.
+    pub line: usize,
+    /// Headword string if JSON parsing succeeded, else empty.
+    pub word: String,
+    /// Wiktionary page title if available.
+    pub page: String,
+    /// Raw Wiktextract part of speech if available.
+    pub pos: String,
+    /// Etymology number if available.
+    pub etymology_number: String,
+    /// Deterministic reason explaining why the record did not import.
+    pub reason: String,
+}
+
+/// Structured result of importing a pinned Wiktextract JSONL extract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Configured dump date for this import run.
+    pub dump_date: String,
+    /// Total non-empty JSONL records inspected.
+    pub total_records: usize,
+    /// Successfully mapped entries.
+    pub imported: Vec<ImportedEntry>,
+    /// Records that failed validation or mapping, each with an explicit reason.
+    pub unmapped: Vec<UnmappedRecord>,
+    /// Keys of imported entries that carry no Morphology inflection class.
+    pub without_class: Vec<ImportKey>,
+    /// Keys and template/tag descriptions for classes not yet mapped to Morphology IDs.
+    pub unmapped_classes: Vec<(ImportKey, String)>,
+}
+
+#[derive(Deserialize)]
+struct RawRecord {
+    word: String,
+    lang_code: String,
+    pos: String,
+    original_title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+    etymology_number: Option<String>,
+    #[serde(default)]
+    head_templates: Vec<RawTemplate>,
+    #[serde(default)]
+    inflection_templates: Vec<RawTemplate>,
+    #[serde(default)]
+    senses: Vec<RawSense>,
+    etymology_text: Option<String>,
+    #[serde(default)]
+    etymology_templates: Vec<RawTemplate>,
+    #[serde(default)]
+    descendants: Vec<RawDescendant>,
+    #[serde(default)]
+    forms: Vec<RawForm>,
+}
+
+#[derive(Deserialize)]
+struct RawTemplate {
+    name: String,
+    #[serde(default)]
+    args: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawSense {
+    #[serde(default)]
+    glosses: Vec<String>,
+    #[serde(default)]
+    raw_glosses: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawForm {
+    form: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDescendant {
+    lang_code: Option<String>,
+    word: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    raw_tags: Vec<String>,
+    #[serde(default)]
+    descendants: Vec<RawDescendant>,
+}
+
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Str(String),
+        Num(u64),
+    }
+
+    let opt = Option::<StrOrNum>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        StrOrNum::Str(s) => s,
+        StrOrNum::Num(n) => n.to_string(),
+    }))
+}
+
+/// Imports every JSONL line from `reader` according to `config`.
+///
+/// Every non-empty record is either added to `ImportReport::imported` or
+/// recorded in `ImportReport::unmapped` with a reason, so
+/// `imported.len() + unmapped.len() == total_records`.
+pub fn import_jsonl<R: BufRead>(
+    reader: R,
+    config: &ImportConfig,
+) -> Result<ImportReport, ImportError> {
+    let mut report = ImportReport {
+        dump_date: config.dump_date.clone(),
+        total_records: 0,
+        imported: Vec::new(),
+        unmapped: Vec::new(),
+        without_class: Vec::new(),
+        unmapped_classes: Vec::new(),
+    };
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let raw = line_res?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        report.total_records += 1;
+        let line_no = idx + 1;
+
+        let rec: RawRecord = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(err) => {
+                report.unmapped.push(UnmappedRecord {
+                    line: line_no,
+                    word: String::new(),
+                    page: String::new(),
+                    pos: String::new(),
+                    etymology_number: String::new(),
+                    reason: format!("invalid json: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let page = rec
+            .original_title
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rec.word.clone());
+        let etym_num = rec.etymology_number.clone().unwrap_or_default();
+        let key = ImportKey {
+            page: page.clone(),
+            pos: rec.pos.clone(),
+            etymology_number: etym_num.clone(),
+        };
+
+        if rec.lang_code != config.lang_code {
+            report.unmapped.push(UnmappedRecord {
+                line: line_no,
+                word: rec.word,
+                page,
+                pos: rec.pos,
+                etymology_number: etym_num,
+                reason: format!("unexpected lang_code: {}", rec.lang_code),
+            });
+            continue;
+        }
+
+        match map_record(&rec, &key, config) {
+            Ok((entry, unmapped_class)) => {
+                if entry.class.is_none() {
+                    report.without_class.push(key.clone());
+                }
+                if let Some(cls) = unmapped_class {
+                    report.unmapped_classes.push((key.clone(), cls));
+                }
+                let attribution_id = format!("enwiktionary:{}:{}", config.dump_date, key.page);
+                report.imported.push(ImportedEntry {
+                    key,
+                    attribution_id,
+                    entry,
+                });
+            }
+            Err(reason) => {
+                report.unmapped.push(UnmappedRecord {
+                    line: line_no,
+                    word: rec.word,
+                    page,
+                    pos: rec.pos,
+                    etymology_number: etym_num,
+                    reason,
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn map_record(
+    rec: &RawRecord,
+    key: &ImportKey,
+    config: &ImportConfig,
+) -> Result<(EntryInput, Option<String>), String> {
+    let lemma_raw = rec.word.trim();
+    let lemma_stripped = lemma_raw.strip_prefix('*').unwrap_or(lemma_raw);
+    let lemma: String = lemma_stripped.nfc().collect();
+    if lemma.is_empty() {
+        return Err("empty lemma".to_owned());
+    }
+
+    let (pos, affix) = map_pos(&rec.pos).ok_or_else(|| format!("unmapped pos: {}", rec.pos))?;
+
+    let url = format!(
+        "https://en.wiktionary.org/wiki/{}",
+        key.page.replace(' ', "_")
+    );
+    let source = SourceInput::Wiktionary {
+        page: key.page.clone(),
+        url,
+        dump_date: config.dump_date.clone(),
+    };
+    let review = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+
+    let gender_val = extract_gender(rec, pos);
+    let gender = gender_val.map(|g| FactInput {
+        value: g,
+        source: source.clone(),
+        review: review.clone(),
+    });
+
+    let (class_val, unmapped_class) = map_class(rec, pos, gender_val);
+    let class = class_val.map(|c| FactInput {
+        value: c,
+        source: source.clone(),
+        review: review.clone(),
+    });
+
+    let stems = extract_stems(rec).map(|s| FactInput {
+        value: s,
+        source: source.clone(),
+        review: review.clone(),
+    });
+
+    let senses = map_senses(rec, &source, &review);
+    if senses.is_empty() {
+        return Err("no English glosses in senses".to_owned());
+    }
+
+    let wiktionary_forms = map_wiktionary_forms(rec);
+    let etymology = map_etymology(rec, &source, &review);
+
+    let entry = EntryInput {
+        id: String::new(),
+        lang: config.lang_code.clone(),
+        lemma,
+        pos,
+        affix,
+        gender,
+        class,
+        stems,
+        overrides: Vec::<FormOverrideInput>::new(),
+        senses,
+        name: None,
+        wiktionary_forms,
+        rune_keys: Vec::new(),
+        sources: vec![source],
+        review,
+        forms: Vec::new(),
+        etymology,
+    };
+
+    Ok((entry, unmapped_class))
+}
+
+fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
+    match pos {
+        "noun" => Some((Pos::Noun, None)),
+        "name" => Some((Pos::Propn, None)),
+        "verb" => Some((Pos::Verb, None)),
+        "adj" => Some((Pos::Adj, None)),
+        "adv" => Some((Pos::Adv, None)),
+        "pron" => Some((Pos::Pron, None)),
+        "det" => Some((Pos::Det, None)),
+        "num" => Some((Pos::Num, None)),
+        "prep" => Some((Pos::Adp, None)),
+        "conj" => Some((Pos::Cconj, None)),
+        "particle" => Some((Pos::Part, None)),
+        "intj" => Some((Pos::Intj, None)),
+        "prefix" => Some((Pos::X, Some(AffixKind::Prefix))),
+        "suffix" => Some((Pos::X, Some(AffixKind::Suffix))),
+        _ => None,
+    }
+}
+
+fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
+    tpl.args
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_gender(rec: &RawRecord, pos: Pos) -> Option<Gender> {
+    if !matches!(pos, Pos::Noun | Pos::Propn) {
+        return None;
+    }
+    for tpl in &rec.head_templates {
+        if matches!(tpl.name.as_str(), "gem-noun" | "gem-proper noun")
+            && let Some(arg) = template_arg(tpl, "1")
+        {
+            return match arg {
+                "m" | "m-p" => Some(Gender::Masc),
+                "f" | "f-p" => Some(Gender::Fem),
+                "n" | "n-p" => Some(Gender::Neut),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn map_class(
+    rec: &RawRecord,
+    pos: Pos,
+    gender: Option<Gender>,
+) -> (Option<String>, Option<String>) {
+    let mut templates: BTreeSet<&str> = BTreeSet::new();
+    for tpl in &rec.inflection_templates {
+        templates.insert(tpl.name.as_str());
+    }
+    let mut class_tags: BTreeSet<&str> = BTreeSet::new();
+    for f in &rec.forms {
+        if f.tags.iter().any(|t| t == "class") {
+            let trimmed = f.form.trim();
+            if !trimmed.is_empty() {
+                class_tags.insert(trimmed);
+            }
+        }
+    }
+
+    if templates.is_empty() && class_tags.is_empty() {
+        return (None, None);
+    }
+
+    match pos {
+        Pos::Noun | Pos::Propn => map_noun_class(&templates, &class_tags, gender),
+        Pos::Adj | Pos::Det | Pos::Num => map_adj_class(&templates, &class_tags),
+        Pos::Verb => map_verb_class(rec, &templates),
+        Pos::Pron
+            if templates.contains("gem-decl-pron-hwaz")
+                || templates.contains("gem-decl-num-pron") =>
+        {
+            (Some("pron.full".to_owned()), None)
+        }
+        _ => (
+            None,
+            Some(format!(
+                "templates={:?},class_tags={:?}",
+                templates.into_iter().collect::<Vec<_>>(),
+                class_tags.into_iter().collect::<Vec<_>>()
+            )),
+        ),
+    }
+}
+
+fn map_noun_class(
+    templates: &BTreeSet<&str>,
+    class_tags: &BTreeSet<&str>,
+    gender: Option<Gender>,
+) -> (Option<String>, Option<String>) {
+    if class_tags.len() == 1
+        && let Some(&tag) = class_tags.iter().next()
+    {
+        let mapped = match (tag, gender) {
+            ("a-stem", Some(Gender::Masc)) => Some("noun.a.m"),
+            ("a-stem", Some(Gender::Neut)) => Some("noun.a.n"),
+            ("ō-stem", _) => Some("noun.o.f"),
+            ("an-stem", Some(Gender::Masc)) => Some("noun.an.m"),
+            ("an-stem", Some(Gender::Neut)) => Some("noun.an.n"),
+            ("i-stem", Some(Gender::Masc)) => Some("noun.i.m"),
+            ("i-stem", Some(Gender::Fem)) => Some("noun.i.f"),
+            ("i-stem", Some(Gender::Neut)) => Some("noun.i.n"),
+            ("ōn-stem" | "on-stem", _) => Some("noun.on.f"),
+            ("ja-stem", Some(Gender::Masc)) => Some("noun.ja.m"),
+            ("ja-stem", Some(Gender::Neut)) => Some("noun.ja.n"),
+            ("u-stem", Some(Gender::Masc)) => Some("noun.u.m"),
+            ("u-stem", Some(Gender::Fem)) => Some("noun.u.f"),
+            ("u-stem", Some(Gender::Neut)) => Some("noun.u.n"),
+            ("īn-stem", _) => Some("noun.in.f"),
+            ("z-stem", _) => Some("noun.z.n"),
+            ("ī/jō-stem", _) => Some("noun.i-jo.f"),
+            ("r-stem", _) => Some("noun.r"),
+            _ => None,
+        };
+        if let Some(id) = mapped {
+            return (Some(id.to_owned()), None);
+        }
+    }
+
+    if class_tags.is_empty() && templates.contains("gem-decl-noun") {
+        return (Some("noun.root".to_owned()), None);
+    }
+
+    (
+        None,
+        Some(format!(
+            "noun:templates={:?},class_tags={:?},gender={gender:?}",
+            templates.iter().copied().collect::<Vec<_>>(),
+            class_tags.iter().copied().collect::<Vec<_>>()
+        )),
+    )
+}
+
+fn map_adj_class(
+    templates: &BTreeSet<&str>,
+    class_tags: &BTreeSet<&str>,
+) -> (Option<String>, Option<String>) {
+    for tpl in [
+        "gem-decl-adj-a",
+        "gem-decl-adj-i",
+        "gem-decl-adj-u",
+        "gem-decl-adj-n",
+        "gem-decl-adj-in",
+    ] {
+        if templates.contains(tpl) {
+            let id = tpl.replace("gem-decl-adj-", "adj.");
+            return (Some(id), None);
+        }
+    }
+    if class_tags.len() == 1
+        && let Some(&tag) = class_tags.iter().next()
+    {
+        let mapped = match tag {
+            "a-stem" => Some("adj.a"),
+            "i-stem" => Some("adj.i"),
+            "ja-stem" => Some("adj.ja"),
+            "u-stem" => Some("adj.u"),
+            "n-stem" => Some("adj.n"),
+            "an/īn-stem" => Some("adj.in"),
+            _ => None,
+        };
+        if let Some(id) = mapped {
+            return (Some(id.to_owned()), None);
+        }
+    }
+    (
+        None,
+        Some(format!(
+            "adj:templates={:?},class_tags={:?}",
+            templates.iter().copied().collect::<Vec<_>>(),
+            class_tags.iter().copied().collect::<Vec<_>>()
+        )),
+    )
+}
+
+fn map_verb_class(rec: &RawRecord, templates: &BTreeSet<&str>) -> (Option<String>, Option<String>) {
+    if templates.len() == 1
+        && let Some(&tpl_name) = templates.iter().next()
+    {
+        match tpl_name {
+            "gem-conj-wk1" => return (Some("verb.wk.1".to_owned()), None),
+            "gem-conj-wk2" => return (Some("verb.wk.2".to_owned()), None),
+            "gem-conj-wk3" => return (Some("verb.wk.3".to_owned()), None),
+            "gem-conj-wk4" => return (Some("verb.wk.4".to_owned()), None),
+            "gem-conj-pp" => return (Some("verb.pp".to_owned()), None),
+            "gem-conj-irreg" => return (Some("verb.irreg".to_owned()), None),
+            "gem-conj-st" => {
+                if let Some(cls) = rec
+                    .inflection_templates
+                    .iter()
+                    .find(|t| t.name == "gem-conj-st")
+                    .and_then(|t| template_arg(t, "class"))
+                {
+                    let base = cls.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    if matches!(base, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                        return (Some(format!("verb.st.{base}")), None);
+                    }
+                }
+            }
+            "gem-conj-st-j" => {
+                if let Some(cls) = rec
+                    .inflection_templates
+                    .iter()
+                    .find(|t| t.name == "gem-conj-st-j")
+                    .and_then(|t| template_arg(t, "class"))
+                {
+                    let base = cls.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    if matches!(base, "5" | "6" | "7") {
+                        return (Some(format!("verb.st-j.{base}")), None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        None,
+        Some(format!(
+            "verb:templates={:?}",
+            templates.iter().copied().collect::<Vec<_>>()
+        )),
+    )
+}
+
+fn extract_stems(rec: &RawRecord) -> Option<Vec<String>> {
+    for tpl in &rec.inflection_templates {
+        let count = match tpl.name.as_str() {
+            "gem-conj-st" | "gem-conj-st-j" => 4,
+            "gem-conj-pp" => 3,
+            _ => continue,
+        };
+        let mut stems = Vec::with_capacity(count);
+        for idx in 1..=count {
+            if let Some(val) = template_arg(tpl, &idx.to_string()) {
+                stems.push(val.to_owned());
+            }
+        }
+        if !stems.is_empty() {
+            return Some(stems);
+        }
+    }
+    None
+}
+
+fn map_senses(rec: &RawRecord, source: &SourceInput, review: &ReviewInput) -> Vec<SenseInput> {
+    let mut out = Vec::new();
+    for (idx, sense) in rec.senses.iter().enumerate() {
+        let texts = if !sense.glosses.is_empty() {
+            &sense.glosses
+        } else {
+            &sense.raw_glosses
+        };
+        let mut glosses = Vec::new();
+        for g in texts {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() {
+                glosses.push(GlossInput {
+                    lang: "en".to_owned(),
+                    text: trimmed.to_owned(),
+                    source: source.clone(),
+                    review: review.clone(),
+                });
+            }
+        }
+        if glosses.is_empty() {
+            continue;
+        }
+        out.push(SenseInput {
+            id: format!("s{}", idx + 1),
+            glosses,
+            tags: sense.tags.clone(),
+        });
+    }
+    out
+}
+
+fn map_wiktionary_forms(rec: &RawRecord) -> Vec<WiktionaryFormInput> {
+    let mut out = Vec::new();
+    for fm in &rec.forms {
+        if fm.tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "table-tags"
+                    | "inflection-template"
+                    | "class"
+                    | "alternative"
+                    | "canonical"
+                    | "error-unrecognized-form"
+            )
+        }) {
+            continue;
+        }
+        let form = fm.form.trim();
+        if form.is_empty() {
+            continue;
+        }
+        let mut tags = fm.tags.clone();
+        tags.sort();
+        tags.dedup();
+        let slot = if tags.is_empty() {
+            "untagged".to_owned()
+        } else {
+            tags.join(".")
+        };
+        out.push(WiktionaryFormInput {
+            slot,
+            form: form.to_owned(),
+        });
+    }
+    out
+}
+
+fn map_etymology(rec: &RawRecord, source: &SourceInput, review: &ReviewInput) -> EtymologyInput {
+    let mut links = Vec::new();
+    for tpl in &rec.etymology_templates {
+        let (relation, lang, term) = match tpl.name.as_str() {
+            "inh" => (
+                EtymologyRelation::Inherited,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3"),
+            ),
+            "der" => (
+                EtymologyRelation::Derived,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3"),
+            ),
+            "bor" => (
+                EtymologyRelation::Borrowed,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3"),
+            ),
+            "cog" | "ncog" | "noncog" => (
+                EtymologyRelation::Cognate,
+                template_arg(tpl, "1"),
+                template_arg(tpl, "2"),
+            ),
+            "unc" => (
+                EtymologyRelation::Uncertain,
+                template_arg(tpl, "2").or_else(|| template_arg(tpl, "1")),
+                template_arg(tpl, "3").or_else(|| template_arg(tpl, "2")),
+            ),
+            _ => continue,
+        };
+        let (Some(lang), Some(term)) = (lang, term) else {
+            continue;
+        };
+        let gloss = template_arg(tpl, "t")
+            .or_else(|| template_arg(tpl, "gloss"))
+            .map(str::to_owned);
+        links.push(EtymologyLinkInput {
+            relation,
+            lang: lang.to_owned(),
+            term: term.to_owned(),
+            gloss,
+            target_id: None,
+            source: source.clone(),
+            review: review.clone(),
+        });
+    }
+
+    let mut descendants = Vec::new();
+    for d in &rec.descendants {
+        collect_descendants(d, source, review, &mut descendants);
+    }
+
+    EtymologyInput {
+        text: rec.etymology_text.clone(),
+        links,
+        descendants,
+    }
+}
+
+fn collect_descendants(
+    raw: &RawDescendant,
+    source: &SourceInput,
+    review: &ReviewInput,
+    out: &mut Vec<DescendantInput>,
+) {
+    let mut children = Vec::new();
+    for child in &raw.descendants {
+        collect_descendants(child, source, review, &mut children);
+    }
+
+    let lang = raw.lang_code.as_deref().unwrap_or("").trim();
+    let term = raw.word.as_deref().unwrap_or("").trim();
+    if lang.is_empty() || term.is_empty() {
+        out.extend(children);
+        return;
+    }
+
+    let uncertain = raw
+        .tags
+        .iter()
+        .chain(raw.raw_tags.iter())
+        .any(|t| t.eq_ignore_ascii_case("uncertain"));
+
+    out.push(DescendantInput {
+        lang: lang.to_owned(),
+        term: term.to_owned(),
+        target_id: None,
+        uncertain,
+        source: source.clone(),
+        review: review.clone(),
+        children,
+    });
+}

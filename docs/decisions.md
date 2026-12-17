@@ -79,3 +79,16 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Reason:** Matches `wurda-alphabet` and `wurda-morphology` so the builder (`SF-381`) and SDK do not compile two `sha2`/`digest` dependency trees.
 - **Spec section:** `docs/spec.md` (Architecture), SF-377
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
+
+## 2026-12-17: Wiktextract import mapping, unmapped-class reporting, and no-gloss handling
+
+- **Question:** How `import_jsonl` handles real 2026-10-01 Kaikki extract quirks: `etymology_number` types, `Pos::Propn` (`name`) noun declensions, unspec'd weak verb templates, `no-gloss` stubs, empty descendant group headers, and Wiktionary form tag filtering.
+- **Options:** Silently dropping unmapped records or failing the whole build vs recording unmapped records with explicit reasons and reporting unmapped classes alongside Morphology's class census; mapping `gem-conj-wk1-j`/`wk3-j`/`wk-nosuff` prematurely vs keeping them in `ImportReport::unmapped_classes` until Morphology adds them.
+- **Choice:**
+  1. Accept `etymology_number` as string or integer and sort extracted lines by `(original_title.unwrap_or(word), pos, etymology_number)`.
+  2. Map `noun` and `name` (`Pos::Propn`) through `map_noun_class` (supporting `m-p`, `f-p`, `n-p` plurale tantum genders and untagged `gem-decl-noun` -> `noun.root`), `adj`/`det`/`num` through `map_adj_class` (`gem-decl-adj` + `class` tag as well as legacy split templates), and `verb` through `map_verb_class` (`gem-conj-wk1..4`, `gem-conj-st`, `gem-conj-st-j`, `gem-conj-pp`, `gem-conj-irreg`). Record `gem-conj-wk1-j`, `gem-conj-wk3-j`, `gem-conj-wk-nosuff`, dual templates, and missing-gender nouns in `ImportReport::unmapped_classes` with `class: None` until Morphology or curated overrides supply them.
+  3. Reject entries with zero English glosses (such as `huldą` tagged `no-gloss`) into `ImportReport::unmapped` with an explicit reason so `imported.len() + unmapped.len() == total_records` holds strictly.
+  4. Promote descendant children across language-group header nodes that lack a `word` or `lang_code`, and filter Wiktionary form rows tagged `table-tags`, `inflection-template`, `class`, `alternative`, `canonical`, or `error-unrecognized-form` (matching Morphology's `ignored_wiktionary_tags`).
+- **Reason:** Matches `wurda-morphology/docs/class-census.md`, guarantees every record in the pinned extract is either imported with Wiktionary provenance or listed with a reason, and preserves lossless descendant trees.
+- **Spec section:** `docs/spec.md` (Upstream data, Mapping from the extract, Testing and acceptance), SF-378
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/6 (and https://github.com/andskur/wurda-lexicon-data/pull/3)
