@@ -88,6 +88,14 @@ pub struct SourceConfig {
 pub struct LanguageConfig {
     /// Alphabet pairing IDs used to generate rune keys for this language.
     pub pairings: Vec<String>,
+    /// Optional conditional `(sibling_ending, abbreviated_suffix)` pairs used to expand
+    /// `-suffix` Wiktionary forms against sibling full forms in the same inflection cell.
+    #[serde(default)]
+    pub sibling_suffix_pairs: Vec<[String; 2]>,
+    /// Optional sibling full-form endings stripped before appending an abbreviated `-suffix`
+    /// Wiktionary form in the same inflection cell.
+    #[serde(default)]
+    pub sibling_suffix_endings: Vec<String>,
 }
 
 /// `[release]` section from `config/build.toml`.
@@ -128,6 +136,20 @@ impl BuildConfig {
                 return Err(ExtractError::InvalidConfig(format!(
                     "language.{lang}.pairings must not be empty"
                 )));
+            }
+            for pair in &lang_cfg.sibling_suffix_pairs {
+                if pair[0].is_empty() || pair[1].is_empty() {
+                    return Err(ExtractError::InvalidConfig(format!(
+                        "language.{lang}.sibling_suffix_pairs entries must be non-empty"
+                    )));
+                }
+            }
+            for ending in &lang_cfg.sibling_suffix_endings {
+                if ending.is_empty() {
+                    return Err(ExtractError::InvalidConfig(format!(
+                        "language.{lang}.sibling_suffix_endings entries must be non-empty"
+                    )));
+                }
             }
         }
         Ok(cfg)

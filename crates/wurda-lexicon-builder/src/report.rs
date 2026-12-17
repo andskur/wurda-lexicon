@@ -208,12 +208,28 @@ impl BuildReport {
 
         let mut seen_unmatched_ids: BTreeSet<String> = BTreeSet::new();
         let mut seen_unsourced: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_form_diff: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_uncompared: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_suffix_only: BTreeSet<(String, String)> = BTreeSet::new();
         for err in &self.errors {
             *self.error_counts.entry(err.code.clone()).or_default() += 1;
-            if err.code == "unmatched_id" {
-                seen_unmatched_ids.insert(err.entry_id.clone());
-            } else if err.code == "unsourced_fact" {
-                seen_unsourced.insert((err.entry_id.clone(), err.detail.clone()));
+            match err.code.as_str() {
+                "unmatched_id" => {
+                    seen_unmatched_ids.insert(err.entry_id.clone());
+                }
+                "unsourced_fact" => {
+                    seen_unsourced.insert((err.entry_id.clone(), err.detail.clone()));
+                }
+                "form_difference" => {
+                    seen_form_diff.insert((err.entry_id.clone(), err.detail.clone()));
+                }
+                "uncompared_verb_slot" => {
+                    seen_uncompared.insert((err.entry_id.clone(), err.detail.clone()));
+                }
+                "suffix_only_wiktionary_cell" => {
+                    seen_suffix_only.insert((err.entry_id.clone(), err.detail.clone()));
+                }
+                _ => {}
             }
             self.diagnostics.push(err.clone());
         }
@@ -276,18 +292,38 @@ impl BuildReport {
             }
         }
         for (entry_id, raw_slot) in &self.uncompared_verb_slots {
-            self.diagnostics.push(DiagnosticItem {
-                code: "uncompared_verb_slot".to_owned(),
-                entry_id: entry_id.clone(),
-                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
-            });
+            let detail = format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag");
+            if seen_uncompared.insert((entry_id.clone(), detail.clone())) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "uncompared_verb_slot".to_owned(),
+                    entry_id: entry_id.clone(),
+                    detail,
+                });
+            }
         }
         for (entry_id, ud_slot, raw_suffix) in &self.suffix_only_wiktionary_cells {
-            self.diagnostics.push(DiagnosticItem {
-                code: "suffix_only_wiktionary_cell".to_owned(),
-                entry_id: entry_id.clone(),
-                detail: format!("suffix form '{raw_suffix}' at {ud_slot} has no sibling full form"),
-            });
+            let detail =
+                format!("suffix form '{raw_suffix}' at {ud_slot} has no sibling full form");
+            if seen_suffix_only.insert((entry_id.clone(), detail.clone())) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "suffix_only_wiktionary_cell".to_owned(),
+                    entry_id: entry_id.clone(),
+                    detail,
+                });
+            }
+        }
+        for diff in &self.form_differences {
+            let detail = format!(
+                "unexplained form difference for {} at {}",
+                diff.class, diff.slot
+            );
+            if seen_form_diff.insert((diff.entry_id.clone(), detail.clone())) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "form_difference".to_owned(),
+                    entry_id: diff.entry_id.clone(),
+                    detail,
+                });
+            }
         }
 
         for diag in &self.diagnostics {
@@ -1252,12 +1288,11 @@ fn decode_old_runes_from_keys(
 ) -> Option<String> {
     let pairing = alphabet.pairings().iter().find(|p| p.id == pairing_id)?;
     let ortho_prefix = format!("{}@", pairing.orthography.id);
-    let script = pairing
-        .orthography
-        .id
-        .split('.')
-        .next()
-        .unwrap_or(&pairing.orthography.id);
+    let ortho_profile = alphabet
+        .orthography_profiles()
+        .iter()
+        .find(|o| o.id == pairing.orthography.id)?;
+    let script = ortho_profile.script.as_str();
 
     let mut decoded = Vec::new();
     for key in prev_rune_keys {

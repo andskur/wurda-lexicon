@@ -107,7 +107,7 @@ fail_on_unexplained_form_differences = {fail_on_diff}
 const WORKS_YAML: &str = "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n";
 const REVIEWERS_YAML: &str = "reviewers:\n  andskur:\n    name: Andrew\n";
 
-const SWERDA_LINE: &str = r#"{"word":"swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"-ą","tags":["nominative","singular"]}],"senses":[{"glosses":["sword"]}],"etymology_text":"From PIE *swerdʰom."}"#;
+const SWERDA_LINE: &str = r#"{"word":"swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"swerdą","tags":["nominative","singular"]},{"form":"-ą","tags":["nominative","singular"]}],"senses":[{"glosses":["sword"]}],"etymology_text":"From PIE *swerdʰom."}"#;
 const HILDIZ_LINE: &str = r#"{"word":"hildiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"forms":[{"form":"i-stem","tags":["class"]}],"senses":[{"glosses":["battle","strife"]}]}"#;
 const INVALID_CHAR_LINE: &str =
     r#"{"word":"bad@word","lang_code":"gem-pro","pos":"adv","senses":[{"glosses":["bad"]}]}"#;
@@ -144,6 +144,26 @@ fail_on_unexplained_form_differences = true
     );
     let doc: Value = toml::from_str(&sample).expect("parse sample toml as json value");
     assert!(compiled.is_valid(&doc), "sample config must validate");
+
+    let with_suffix_cfg = format!(
+        "{sample}\n[language.gem-pro-custom]\npairings = [\"gem-pro.elder-futhark\"]\nsibling_suffix_pairs = [[\"ijas\", \"īs\"]]\nsibling_suffix_endings = [\"asuh\", \"as\", \"ą\"]\n"
+    );
+    let doc_with_suffix: Value =
+        toml::from_str(&with_suffix_cfg).expect("parse config with suffix rules");
+    assert!(compiled.is_valid(&doc_with_suffix));
+    let parsed_with_suffix = wurda_lexicon_builder::BuildConfig::from_toml_str(&with_suffix_cfg)
+        .expect("BuildConfig parses optional suffix expansion fields");
+    assert_eq!(
+        parsed_with_suffix.language["gem-pro-custom"].sibling_suffix_pairs,
+        vec![["ijas".to_owned(), "īs".to_owned()]]
+    );
+    assert!(
+        wurda_lexicon_builder::BuildConfig::from_toml_str(
+            &with_suffix_cfg.replace("\"asuh\"", "\"\"")
+        )
+        .is_err(),
+        "empty sibling suffix ending must fail"
+    );
 
     let bad_lang: Value =
         toml::from_str(&sample.replace("[language.gem-pro]", "[language.\"../evil\"]"))
@@ -232,13 +252,13 @@ fn end_to_end_build_produces_byte_identical_outputs_and_complete_exports() {
         .expect("query etymology -1 provenance");
     assert_eq!(sqlite_entries as u32, v1_pack.meta().counts.entries);
     assert_eq!(sqlite_forms as u32, v1_pack.meta().counts.forms);
-    assert_eq!(sqlite_wik_forms, 1);
+    assert_eq!(sqlite_wik_forms, 2);
     assert_eq!(gender, "Neut");
     assert!(gender_src.contains("wiktionary"));
     assert!(class_src.contains("wiktionary"));
     assert!(etym_text_src.is_none());
     assert!(etym_text_rev.is_none());
-    assert_eq!(res1.report.suffix_only_wiktionary_cells.len(), 1);
+    assert!(res1.report.suffix_only_wiktionary_cells.is_empty());
 
     // Verify JSONL metadata + entry structure matches pack counts and includes fact provenance wrappers & wiktionary_forms.
     let jsonl_text = fs::read_to_string(&res1.jsonl_path).expect("read jsonl");
@@ -256,7 +276,8 @@ fn end_to_end_build_produces_byte_identical_outputs_and_complete_exports() {
     assert_eq!(entry1_line["gender"]["source"]["kind"], "wiktionary");
     assert_eq!(entry1_line["class"]["value"], "noun.a.n");
     assert!(entry1_line["overrides"].is_array());
-    assert_eq!(entry1_line["wiktionary_forms"][0]["form"], "-ą");
+    assert_eq!(entry1_line["wiktionary_forms"][0]["form"], "swerdą");
+    assert_eq!(entry1_line["wiktionary_forms"][1]["form"], "-ą");
 
     // Build v2 with reviewed curated gloss + override + retire hildiz-1 diffing against v1.
     let curated_swerda = r#"id: gem-pro/swerda-1
@@ -477,6 +498,11 @@ fn reports_wiktionary_only_slots_unmapped_tags_and_rule_trace_spelling_changes()
         out_v1.report.unmapped_wiktionary_tags.get("archaic"),
         Some(&1),
         "must report unmapped Wiktextract tags explicitly"
+    );
+    assert_eq!(
+        out_v1.report.diagnostic_counts.get("form_difference"),
+        Some(&out_v1.report.form_differences.len()),
+        "diagnostic_counts must include form_difference even when fail_on_unexplained_form_differences is false"
     );
     assert!(out_v1.report.to_markdown().contains("### `noun.a.n`"));
 
@@ -945,6 +971,84 @@ changes:
     assert!(cli_stderr.contains("report.json="));
     assert!(cli_stderr.contains("report.md="));
     assert!(!cli_stderr.contains("# Build Report"));
+
+    // 13. Untagged finite verb slot blocks Release AFTER step 6 (`uncompared_verb_slot`).
+    let sub_uncomp = tmp.path().join("uncomp-rel");
+    fs::create_dir_all(&sub_uncomp).expect("sub_uncomp");
+    let uncomp_verb = r#"{"word":"dōmijaną","lang_code":"gem-pro","pos":"verb","inflection_templates":[{"name":"gem-conj-wk1"}],"forms":[{"form":"dōmidē","tags":["indicative","singular","third-person"]}],"senses":[{"glosses":["judge"]}]}"#;
+    let (u_ext, ucsha, uuha) = write_extract_fixture(&sub_uncomp, &[uncomp_verb]);
+    let u_repo = write_repo_files(
+        &sub_uncomp.join("repo"),
+        &ucsha,
+        &uuha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let u_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &u_repo,
+        extract_path: &u_ext,
+        output_dir: &sub_uncomp.join("out"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("uncompared finite verb slot must block Release");
+    assert_eq!(u_err.code(), "uncompared_verb_slot");
+    if let wurda_lexicon_builder::BuildError::ReleaseBlocked(rep) = u_err {
+        assert_eq!(rep.error_counts.get("uncompared_verb_slot"), Some(&1));
+        assert_eq!(rep.diagnostic_counts.get("uncompared_verb_slot"), Some(&1));
+    } else {
+        panic!("expected ReleaseBlocked");
+    }
+
+    // 14. Sibling-less suffix-only cell blocks Release AFTER step 6 (`suffix_only_wiktionary_cell`).
+    let sub_suf = tmp.path().join("sufonly-rel");
+    fs::create_dir_all(&sub_suf).expect("sub_suf");
+    let suf_adj = r#"{"word":"abahandijaz","lang_code":"gem-pro","pos":"adj","head_templates":[{"name":"gem-adj","args":{"1":"ja"}}],"forms":[{"form":"ja-stem","tags":["class"]},{"form":"-atō","tags":["accusative","neuter","singular","strong"]}],"senses":[{"glosses":["one-handed"]}]}"#;
+    let (s_ext, scsha, suha) = write_extract_fixture(&sub_suf, &[suf_adj]);
+    let s_repo = write_repo_files(
+        &sub_suf.join("repo"),
+        &scsha,
+        &suha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let s_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &s_repo,
+        extract_path: &s_ext,
+        output_dir: &sub_suf.join("out"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("sibling-less suffix cell must block Release");
+    assert_eq!(s_err.code(), "suffix_only_wiktionary_cell");
+    if let wurda_lexicon_builder::BuildError::ReleaseBlocked(rep) = s_err {
+        assert_eq!(
+            rep.error_counts.get("suffix_only_wiktionary_cell"),
+            Some(&1)
+        );
+        assert_eq!(
+            rep.diagnostic_counts.get("suffix_only_wiktionary_cell"),
+            Some(&1)
+        );
+    } else {
+        panic!("expected ReleaseBlocked");
+    }
 }
 
 #[test]
@@ -1254,8 +1358,16 @@ fn verify_real_gem_pro_build_pipeline() {
     assert!(result.manifest_path.exists());
     assert!(result.report_json_path.exists());
     assert!(result.report_md_path.exists());
+    let wpk_bytes = fs::metadata(&result.pack_path).expect("wpk metadata").len();
+    let sqlite_zst_bytes = fs::metadata(&result.sqlite_zst_path)
+        .expect("sqlite.zst metadata")
+        .len();
+    let jsonl_zst_bytes = fs::metadata(&result.jsonl_zst_path)
+        .expect("jsonl.zst metadata")
+        .len();
+
     eprintln!(
-        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, unmapped={}, ambiguous={}, form_diffs={}, uncompared_verb_slots={}, suffix_only_cells={}, unmapped_tags={}, error_counts={:?}, diagnostic_counts={:?}",
+        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, unmapped={}, ambiguous={}, form_diffs={}, uncompared_verb_slots={}, suffix_only_cells={}, unmapped_tags={}, wpk_bytes={}, sqlite_zst_bytes={}, jsonl_zst_bytes={}, error_counts={:?}, diagnostic_counts={:?}",
         result.report.counts.entries,
         result.report.counts.senses,
         result.report.counts.forms,
@@ -1265,11 +1377,22 @@ fn verify_real_gem_pro_build_pipeline() {
         result.report.uncompared_verb_slots.len(),
         result.report.suffix_only_wiktionary_cells.len(),
         result.report.unmapped_wiktionary_tags.len(),
+        wpk_bytes,
+        sqlite_zst_bytes,
+        jsonl_zst_bytes,
         result.report.error_counts,
         result.report.diagnostic_counts,
     );
 
     assert!(result.report.uncompared_verb_slots.is_empty());
     assert!(result.report.suffix_only_wiktionary_cells.is_empty());
+    assert_eq!(
+        result.report.diagnostic_counts.get("unmatched_id"),
+        Some(&4)
+    );
+    assert_eq!(
+        result.report.diagnostic_counts.get("form_difference"),
+        Some(&result.report.form_differences.len())
+    );
     assert!(result.report.form_differences.len() < 5000);
 }

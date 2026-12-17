@@ -751,9 +751,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Returns `true` when `url` is a syntactically valid `https://` URL with a
-/// non-empty authority, no userinfo (`@`), and no whitespace or control characters.
-pub fn is_valid_https_url(url: &str) -> bool {
+fn is_valid_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };

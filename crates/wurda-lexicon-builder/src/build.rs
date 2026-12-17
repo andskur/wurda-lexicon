@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
     DataVersion, FormOrigin, Gender, ManifestError, OverrideKind, Pack, PackError, PackSource,
-    RedirectRecord, RedirectTarget, ReleaseManifest, manifest::is_valid_https_url, sha256_hex,
+    RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -29,7 +29,7 @@ use crate::curated::{
 use crate::export::{
     ExportError, compress_asset_zst, write_jsonl_export_file, write_sqlite_export_file,
 };
-use crate::extract::{BuildConfig, ExtractError, validate_language_tag};
+use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
 use crate::import::{ImportConfig, ImportError, ImportReport, import_jsonl};
 use crate::pack_writer::{
@@ -225,6 +225,16 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+fn is_valid_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Executes all nine steps of the Wurda Lexicon builder pipeline.
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
@@ -317,7 +327,8 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
         ambiguous_records: apply_report
             .ambiguous_records
             .iter()
-            .map(|r| format!("{} ({})", r.key.page, r.reason))
+            .enumerate()
+            .map(|(idx, r)| format!("{} [{} #{}]: {}", r.key.page, r.key.pos, idx + 1, r.reason))
             .collect(),
         unmapped_records: import_report.unmapped,
         without_class: import_report
@@ -384,13 +395,6 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
                 detail: "ambiguous duplicate import key unresolved in release build".to_owned(),
             });
         }
-        for (entry_id, raw_slot) in &report.uncompared_verb_slots {
-            report.errors.push(DiagnosticItem {
-                code: "uncompared_verb_slot".to_owned(),
-                entry_id: entry_id.clone(),
-                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
-            });
-        }
     }
 
     let redirects = collect_redirects(&working_id_map);
@@ -420,15 +424,34 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     validate_entry_sources(&entries, &works, &mut report);
 
     // Step 6: Generate forms with Morphology and compare against Wiktionary.
+    let suffix_rules = SuffixExpansionRules::from_language_config(req.language, lang_cfg);
     generate_and_compare_forms(
         &mut entries,
         morphology,
         &classes_by_id,
         accepted_diffs,
+        &suffix_rules,
         config.release.fail_on_unexplained_form_differences,
         req.mode,
         &mut report,
     );
+
+    if req.mode == BuildMode::Release {
+        for (entry_id, raw_slot) in &report.uncompared_verb_slots {
+            report.errors.push(DiagnosticItem {
+                code: "uncompared_verb_slot".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
+            });
+        }
+        for (entry_id, ud_slot, raw_suffix) in &report.suffix_only_wiktionary_cells {
+            report.errors.push(DiagnosticItem {
+                code: "suffix_only_wiktionary_cell".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("suffix form '{raw_suffix}' at {ud_slot} has no sibling full form"),
+            });
+        }
+    }
 
     // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
     let (orthography_majors, current_spellings) =
@@ -739,11 +762,13 @@ fn check_source(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_and_compare_forms(
     entries: &mut [EntryInput],
     morphology: &Morphology,
     classes_by_id: &BTreeMap<String, &ClassInfo>,
     accepted: &[AcceptedDifference],
+    suffix_rules: &SuffixExpansionRules,
     fail_on_diff: bool,
     mode: BuildMode,
     report: &mut BuildReport,
@@ -819,6 +844,7 @@ fn generate_and_compare_forms(
                     class_info,
                     &paradigm.rows,
                     accepted,
+                    suffix_rules,
                     fail_on_diff,
                     mode,
                     report,
@@ -930,19 +956,63 @@ struct RawCellForms {
     suffixes: Vec<String>,
 }
 
-fn expand_suffix_against_sibling(sibling: &str, raw_suffix: &str) -> Option<String> {
+struct SuffixExpansionRules {
+    pairs: Vec<(String, String)>,
+    endings: Vec<String>,
+}
+
+impl SuffixExpansionRules {
+    fn from_language_config(language: &str, cfg: &LanguageConfig) -> Self {
+        if !cfg.sibling_suffix_pairs.is_empty() || !cfg.sibling_suffix_endings.is_empty() {
+            return Self {
+                pairs: cfg
+                    .sibling_suffix_pairs
+                    .iter()
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+                endings: cfg.sibling_suffix_endings.clone(),
+            };
+        }
+        if language == "gem-pro" {
+            // Legacy fallback when `[language.gem-pro]` in `config/build.toml` omits
+            // `sibling_suffix_pairs` / `sibling_suffix_endings`.
+            return Self {
+                pairs: vec![("ijas".to_owned(), "īs".to_owned())],
+                endings: vec![
+                    "asuh".to_owned(),
+                    "as".to_owned(),
+                    "ą".to_owned(),
+                    "į".to_owned(),
+                    "ų".to_owned(),
+                ],
+            };
+        }
+        Self {
+            pairs: Vec::new(),
+            endings: Vec::new(),
+        }
+    }
+}
+
+fn expand_suffix_against_sibling(
+    sibling: &str,
+    raw_suffix: &str,
+    rules: &SuffixExpansionRules,
+) -> Option<String> {
     let suffix = raw_suffix.strip_prefix('-')?;
     if suffix.is_empty() {
         return None;
     }
     let clean_sib = sibling.trim().trim_start_matches('*');
-    if let Some(stem) = clean_sib.strip_suffix("ijas")
-        && suffix == "īs"
-    {
-        return Some(format!("{stem}{suffix}"));
+    for (sib_ending, target_suffix) in &rules.pairs {
+        if suffix == target_suffix
+            && let Some(stem) = clean_sib.strip_suffix(sib_ending.as_str())
+        {
+            return Some(format!("{stem}{suffix}"));
+        }
     }
-    for ending in ["asuh", "as", "ą", "į", "ų"] {
-        if let Some(stem) = clean_sib.strip_suffix(ending) {
+    for ending in &rules.endings {
+        if let Some(stem) = clean_sib.strip_suffix(ending.as_str()) {
             return Some(format!("{stem}{suffix}"));
         }
     }
@@ -955,11 +1025,13 @@ enum MappedSlot {
     Unmapped,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_with_wiktionary(
     entry: &EntryInput,
     class_info: &ClassInfo,
     generated_rows: &[MorphRow],
     accepted: &[AcceptedDifference],
+    suffix_rules: &SuffixExpansionRules,
     fail_on_diff: bool,
     mode: BuildMode,
     report: &mut BuildReport,
@@ -1002,7 +1074,9 @@ fn compare_with_wiktionary(
         if !raw_cell.suffixes.is_empty() {
             if let Some(sibling) = raw_cell.full_forms.first() {
                 for suf in &raw_cell.suffixes {
-                    if let Some(expanded) = expand_suffix_against_sibling(sibling, suf) {
+                    if let Some(expanded) =
+                        expand_suffix_against_sibling(sibling, suf, suffix_rules)
+                    {
                         let norm = expanded.trim_start_matches('*').nfc().collect::<String>();
                         if !norm.is_empty() {
                             forms_set.insert(norm);
