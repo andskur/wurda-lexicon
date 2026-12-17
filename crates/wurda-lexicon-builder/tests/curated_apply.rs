@@ -101,7 +101,7 @@ changes:
         &serde_json::to_value(&curated).expect("curated json"),
     );
 
-    // Invalid ID fails schema validation.
+    // Invalid ID fails schema validation; omitting `sources` on entry.add fails BOTH schema and Rust parser.
     let bad = serde_json::json!({ "id": "BAD_ID", "changes": [] });
     let raw = fs::read_to_string("../../schemas/curated.schema.json").expect("schema");
     let compiled = jsonschema::JSONSchema::options()
@@ -109,6 +109,29 @@ changes:
         .compile(&serde_json::from_str(&raw).expect("json"))
         .expect("compile");
     assert!(!compiled.is_valid(&bad));
+
+    let missing_sources_field = r#"
+id: gem-pro/custom-1
+changes:
+  - op: entry.add
+    lemma: customą
+    pos: noun
+    review: { status: reviewed, by: maintainer-1, date: 2027-01-10 }
+"#;
+    assert!(matches!(
+        CuratedFile::from_yaml_str(missing_sources_field, "missing-sources.yaml"),
+        Err(CuratedError::Yaml { .. })
+    ));
+    let missing_sources_json = serde_json::json!({
+        "id": "gem-pro/custom-1",
+        "changes": [{
+            "op": "entry.add",
+            "lemma": "customą",
+            "pos": "noun",
+            "review": { "status": "reviewed", "by": "maintainer-1", "date": "2027-01-10" }
+        }]
+    });
+    assert!(!compiled.is_valid(&missing_sources_json));
 }
 
 #[test]
@@ -208,24 +231,32 @@ changes:
         );
     }
 
-    // Reject inputs > MAX_CURATED_YAML_BYTES (both in-memory and from disk).
-    let oversized = format!(
-        "id: gem-pro/gastiz-1\nchanges:\n  - op: class.set\n    class: {}\n    source: {{ inscription: g }}\n    review: {{ status: imported }}\n",
-        "a".repeat(MAX_CURATED_YAML_BYTES)
+    // Reject inputs > MAX_CURATED_YAML_BYTES using valid YAML padded past 1 MiB (both in-memory and from disk).
+    let mut big_works = String::from("works:\n");
+    let mut idx = 0usize;
+    while big_works.len() <= MAX_CURATED_YAML_BYTES {
+        idx += 1;
+        big_works.push_str(&format!(
+            "  w{idx:05}:\n    author: Author\n    title: Title\n    year: 2000\n    publisher: Pub\n    kind: book\n"
+        ));
+    }
+    let mem_err = WorksFile::from_yaml_str(&big_works, "huge-works.yaml")
+        .expect_err("in-memory >1 MiB valid YAML must fail size guard");
+    assert!(
+        matches!(mem_err, CuratedError::Yaml { ref reason, .. } if reason.contains("1048576 byte limit")),
+        "unexpected error: {mem_err:?}"
     );
-    assert!(matches!(
-        CuratedFile::from_yaml_str(&oversized, "huge.yaml"),
-        Err(CuratedError::Yaml { .. })
-    ));
 
     let dir = std::env::temp_dir().join(format!("wurda-curated-size-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     let huge_works = dir.join("works.yaml");
-    fs::write(&huge_works, "x".repeat(MAX_CURATED_YAML_BYTES + 1)).expect("write huge");
-    assert!(matches!(
-        WorksFile::from_path(&huge_works),
-        Err(CuratedError::Yaml { .. })
-    ));
+    fs::write(&huge_works, &big_works).expect("write huge");
+    let disk_err = WorksFile::from_path(&huge_works)
+        .expect_err("on-disk >1 MiB valid YAML must fail size guard");
+    assert!(
+        matches!(disk_err, CuratedError::Yaml { ref reason, .. } if reason.contains("1048576 byte limit")),
+        "unexpected error: {disk_err:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -434,6 +465,7 @@ changes:
             ),
             "unexpected err: {err:?}"
         );
+        assert_eq!(err.code(), "curated_invalid");
     }
 
     // 4. Per-override `ov.review: { status: imported }` inside a `reviewed` change MUST fail Release!
@@ -1114,6 +1146,148 @@ changes:
     assert_eq!(name.positions, vec![Position::Second]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_move_rejects_upstream_split_collision_and_resolves_or_reports_pending_entries() {
+    let works = sample_works();
+    let reviewers = sample_reviewers();
+
+    // Split repro: dump v1 has G (gastiz) and H (hildiz).
+    // Dump v2 has H at the old page, H at a new page, and no G.
+    let dump_v1 = [
+        r#"{"word":"gastiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"m"}}],"senses":[{"glosses":["guest"]}],"forms":[]}"#,
+        r#"{"word":"hildiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"senses":[{"glosses":["battle"]}],"forms":[]}"#,
+    ]
+    .join("\n");
+
+    let mut id_map = IdMap::new();
+    let mut imp_v1 = import_jsonl(
+        dump_v1.as_bytes(),
+        &ImportConfig {
+            dump_date: "2026-10-01".to_owned(),
+            lang_code: "gem-pro".to_owned(),
+        },
+    )
+    .expect("v1")
+    .imported;
+    id_map
+        .assign_ids(&mut imp_v1, "gem-pro", "2026-10-30")
+        .expect("assign v1");
+
+    let dump_split = [
+        r#"{"word":"hildiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"senses":[{"glosses":["battle"]}],"forms":[]}"#,
+        r#"{"word":"hildiz","original_title":"Reconstruction:Proto-Germanic/hildiz_new","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"senses":[{"glosses":["combat"]}],"forms":[]}"#,
+    ]
+    .join("\n");
+    let mut imp_split = import_jsonl(
+        dump_split.as_bytes(),
+        &ImportConfig {
+            dump_date: "2026-11-01".to_owned(),
+            lang_code: "gem-pro".to_owned(),
+        },
+    )
+    .expect("split import")
+    .imported;
+    let assign_split = id_map
+        .assign_ids(&mut imp_split, "gem-pro", "2026-11-02")
+        .expect("assign split");
+    assert_eq!(assign_split.pending_new.len(), 1);
+    assert_eq!(imp_split[0].entry.id, "gem-pro/hildiz-1");
+
+    let move_hildiz = CuratedFile::from_yaml_str(
+        r#"
+id: gem-pro/hildiz-1
+changes:
+  - op: entry.move
+    new_page: Reconstruction:Proto-Germanic/hildiz_new
+    reason: upstream move
+    review: { status: reviewed, by: maintainer-1, date: 2027-01-10 }
+"#,
+        "hildiz-1.yaml",
+    )
+    .expect("yaml");
+
+    let split_err = apply_curated_on_import(
+        std::slice::from_ref(&move_hildiz),
+        &mut imp_split,
+        &mut id_map,
+        &works,
+        &reviewers,
+        "2027-01-15",
+        BuildMode::Release,
+    )
+    .expect_err("split collision must fail instead of emitting duplicate IDs");
+    assert!(matches!(
+        split_err,
+        CuratedError::InvalidOperation { ref id, ref op, .. }
+        if id == "gem-pro/hildiz-1" && op == "entry.move"
+    ));
+
+    // Scenario 2: dump_v2 has renamed hildiz AND brand-new word nyjaz, while G is missing.
+    // 2a) Without retiring G, nyjaz remains held in report.pending_new (and G in report.unmatched).
+    let dump_with_new = [
+        r#"{"word":"hildiz","original_title":"Reconstruction:Proto-Germanic/hildiz_new","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"senses":[{"glosses":["battle"]}],"forms":[]}"#,
+        r#"{"word":"nyjaz","lang_code":"gem-pro","pos":"adj","senses":[{"glosses":["new"]}],"forms":[]}"#,
+    ]
+    .join("\n");
+    let mut imp_new = import_jsonl(
+        dump_with_new.as_bytes(),
+        &ImportConfig {
+            dump_date: "2026-11-01".to_owned(),
+            lang_code: "gem-pro".to_owned(),
+        },
+    )
+    .expect("new import")
+    .imported;
+    id_map
+        .assign_ids(&mut imp_new, "gem-pro", "2026-11-02")
+        .expect("assign");
+
+    let (prev_entries, prev_rep) = apply_curated_on_import(
+        std::slice::from_ref(&move_hildiz),
+        &mut imp_new,
+        &mut id_map,
+        &works,
+        &reviewers,
+        "2027-01-15",
+        BuildMode::Preview,
+    )
+    .expect("preview with pending");
+    assert_eq!(prev_entries.len(), 1);
+    assert_eq!(prev_entries[0].id, "gem-pro/hildiz-1");
+    assert_eq!(prev_rep.unmatched.len(), 1);
+    assert_eq!(prev_rep.unmatched[0].id, "gem-pro/gastiz-1");
+    assert_eq!(prev_rep.pending_new.len(), 1);
+    assert_eq!(prev_rep.pending_new[0].key.page, "nyjaz");
+
+    // 2b) Retiring G unblocks nyjaz during the SAME build!
+    let retire_gastiz = CuratedFile::from_yaml_str(
+        r#"
+id: gem-pro/gastiz-1
+changes:
+  - op: entry.retire
+    reason: removed upstream
+    review: { status: reviewed, by: maintainer-1, date: 2027-01-10 }
+"#,
+        "gastiz-1.yaml",
+    )
+    .expect("yaml");
+    let (rel_entries, rel_rep) = apply_curated_on_import(
+        &[retire_gastiz, move_hildiz],
+        &mut imp_new,
+        &mut id_map,
+        &works,
+        &reviewers,
+        "2027-01-15",
+        BuildMode::Release,
+    )
+    .expect("release unblocks nyjaz");
+    assert!(rel_rep.unmatched.is_empty());
+    assert!(rel_rep.pending_new.is_empty());
+    assert_eq!(rel_rep.newly_assigned_ids, vec!["gem-pro/nyjaz-1"]);
+    let ids: BTreeSet<&str> = rel_entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, BTreeSet::from(["gem-pro/hildiz-1", "gem-pro/nyjaz-1"]));
 }
 
 fn build_pack(entries: &[wurda_lexicon_builder::EntryInput], id_map: &IdMap) -> Vec<u8> {

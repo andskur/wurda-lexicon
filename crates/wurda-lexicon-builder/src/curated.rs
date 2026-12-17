@@ -13,7 +13,9 @@ use wurda_lexicon::{
     AffixKind, EtymologyRelation, Gender, NameKind, OverrideKind, Pos, Position, ReviewStatus,
 };
 
-use crate::ids::{IdError, IdMap, IdState, parse_entry_id, validate_iso_date};
+use crate::ids::{
+    IdError, IdMap, IdMapEntry, IdState, UnassignedRecord, parse_entry_id, validate_iso_date,
+};
 use crate::import::{ImportKey, ImportedEntry};
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
@@ -141,9 +143,7 @@ impl CuratedError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::MissingSource { .. } | Self::UnknownWork { .. } => "unsourced_fact",
-            Self::UnreviewedChangeInRelease { .. } | Self::InvalidReview { .. } => {
-                "unreviewed_change"
-            }
+            Self::UnreviewedChangeInRelease { .. } => "unreviewed_change",
             Self::UnknownEntryId(_) | Self::EntryNotActive { .. } => "unmatched_id",
             Self::Io(_)
             | Self::Yaml { .. }
@@ -151,6 +151,7 @@ impl CuratedError {
             | Self::DuplicateTargetId(_)
             | Self::PathIdMismatch { .. }
             | Self::MissingReason { .. }
+            | Self::InvalidReview { .. }
             | Self::InvalidOperation { .. } => "curated_invalid",
         }
     }
@@ -563,8 +564,7 @@ pub enum CuratedChange {
         /// Initial senses for the added entry.
         #[serde(default)]
         senses: Vec<CuratedSense>,
-        /// Source citations justifying the new entry.
-        #[serde(default)]
+        /// Source citations justifying the new entry (required key, must be non-empty).
         sources: Vec<CuratedSource>,
         /// Review metadata for this entry.
         review: CuratedReview,
@@ -875,6 +875,12 @@ pub struct ApplyReport {
     pub moved_entries: Vec<String>,
     /// Entry IDs retired or redirected via `entry.retire`.
     pub retired_entries: Vec<String>,
+    /// New IDs assigned after resolving lifecycle changes during `apply_curated_on_import`.
+    pub newly_assigned_ids: Vec<String>,
+    /// Existing active rows left unmatched after lifecycle changes during `apply_curated_on_import`.
+    pub unmatched: Vec<IdMapEntry>,
+    /// Incoming records still held in `pending_new` because unmatched active rows remained.
+    pub pending_new: Vec<UnassignedRecord>,
 }
 
 /// Loads all `*.yaml` curated files from `lang_dir` in deterministic filename order.
@@ -973,39 +979,74 @@ pub fn apply_curated_on_import(
         }
     }
 
-    // Re-match any pending imported records whose page moved via `entry.move`.
-    let mut active_by_key: BTreeMap<ImportKey, String> = BTreeMap::new();
-    let mut duplicate_keys: BTreeSet<ImportKey> = BTreeSet::new();
-    for row in working_map.entries().values() {
-        if row.state == IdState::Active && !row.page.is_empty() {
-            let key = row.import_key();
-            if active_by_key.insert(key.clone(), row.id.clone()).is_some() {
-                duplicate_keys.insert(key);
+    // Reconcile pre-assigned IDs with Phase 1 lifecycle updates (`entry.move`, `entry.retire`).
+    let incoming_keys: BTreeSet<ImportKey> =
+        working_imported.iter().map(|i| i.key.clone()).collect();
+
+    for item in &mut working_imported {
+        if item.entry.id.is_empty() {
+            continue;
+        }
+        match working_map.get(&item.entry.id) {
+            Some(row) if row.state == IdState::Active => {
+                let moved_key = row.import_key();
+                if moved_key != item.key {
+                    if incoming_keys.contains(&moved_key) {
+                        return Err(CuratedError::InvalidOperation {
+                            id: row.id.clone(),
+                            op: "entry.move".to_owned(),
+                            reason: "split collision: upstream still contains a record at the pre-move key alongside the moved page".to_owned(),
+                        });
+                    }
+                    item.entry.id.clear();
+                }
+            }
+            _ => {
+                item.entry.id.clear();
             }
         }
     }
-    for dup in &duplicate_keys {
-        active_by_key.remove(dup);
-    }
 
-    let mut incoming_counts: BTreeMap<ImportKey, usize> = BTreeMap::new();
+    // Re-run ID assignment after lifecycle updates so moved entries resolve and any
+    // newly unblocked or still-held pending records are reflected accurately in ApplyReport.
+    let mut langs: BTreeSet<String> = BTreeSet::new();
     for item in &working_imported {
-        *incoming_counts.entry(item.key.clone()).or_insert(0) += 1;
+        langs.insert(item.entry.lang.clone());
+    }
+    for lang in langs {
+        let mut lang_items: Vec<ImportedEntry> = working_imported
+            .iter()
+            .filter(|item| item.entry.lang == lang)
+            .cloned()
+            .collect();
+        let assign_report = working_map.assign_ids(&mut lang_items, &lang, build_date)?;
+        report
+            .newly_assigned_ids
+            .extend(assign_report.newly_created);
+        report.unmatched.extend(assign_report.unmatched);
+        report.pending_new.extend(assign_report.pending_new);
+
+        let mut iter = lang_items.into_iter();
+        for item in &mut working_imported {
+            if item.entry.lang == lang
+                && let Some(updated) = iter.next()
+            {
+                *item = updated;
+            }
+        }
     }
 
     let mut working_entries: Vec<EntryInput> = Vec::new();
-    for item in &mut working_imported {
-        if item.entry.id.is_empty()
-            && incoming_counts.get(&item.key).copied() == Some(1)
-            && let Some(id) = active_by_key.get(&item.key)
-        {
-            item.entry.id = id.clone();
-        }
+    let mut seen_entry_ids: BTreeSet<String> = BTreeSet::new();
+    for item in &working_imported {
         if !item.entry.id.is_empty()
             && working_map
                 .get(&item.entry.id)
                 .is_some_and(|r| r.state == IdState::Active)
         {
+            if !seen_entry_ids.insert(item.entry.id.clone()) {
+                return Err(CuratedError::DuplicateTargetId(item.entry.id.clone()));
+            }
             working_entries.push(item.entry.clone());
         }
     }
