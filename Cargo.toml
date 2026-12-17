@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wurda-lexicon",
+    "crates/wurda-lexicon-builder",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/andskur/wurda-lexicon"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
