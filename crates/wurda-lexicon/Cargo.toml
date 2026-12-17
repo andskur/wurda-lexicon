@@ -8,9 +8,11 @@ description = "Lexicon pack format and pure Rust reader for Wurda"
 
 [dependencies]
 fst.workspace = true
+minisign-verify.workspace = true
 postcard.workspace = true
 rkyv.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true

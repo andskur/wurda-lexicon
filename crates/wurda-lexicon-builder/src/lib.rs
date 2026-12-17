@@ -8,6 +8,8 @@ pub mod extract;
 pub mod ids;
 pub mod import;
 pub mod pack_writer;
+#[cfg(feature = "test-signing")]
+pub mod signing;
 
 pub use curated::{
     ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
@@ -36,6 +38,32 @@ pub use pack_writer::{
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
     SenseInput, SourceInput, WiktionaryFormInput, WriterError,
 };
+#[cfg(feature = "test-signing")]
+pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
+
+/// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.
+pub fn build_manifest_pack(
+    name: impl Into<String>,
+    language: impl Into<String>,
+    url: impl Into<String>,
+    pack_bytes: &[u8],
+    signature_ref: impl Into<String>,
+) -> wurda_lexicon::ManifestPack {
+    wurda_lexicon::ManifestPack {
+        name: name.into(),
+        kind: "lexicon".to_owned(),
+        language: language.into(),
+        format: format!(
+            "{}.{}",
+            wurda_lexicon::FORMAT_MAJOR,
+            wurda_lexicon::FORMAT_MINOR
+        ),
+        url: url.into(),
+        size: pack_bytes.len() as u64,
+        sha256: wurda_lexicon::sha256_hex(pack_bytes),
+        signature: signature_ref.into(),
+    }
+}
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {
