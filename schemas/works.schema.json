@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wurda.dev/schemas/works.schema.json",
+  "title": "Wurda Lexicon Scholarly Works Catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["works"],
+  "properties": {
+    "works": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["author", "title", "year", "publisher", "kind"],
+        "properties": {
+          "author": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "year": { "type": "integer", "minimum": 1, "maximum": 9999 },
+          "publisher": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "minLength": 1 },
+          "url": { "type": ["string", "null"], "minLength": 1 }
+        }
+      }
+    }
+  }
+}

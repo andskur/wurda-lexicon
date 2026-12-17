@@ -1,0 +1,350 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wurda.dev/schemas/curated.schema.json",
+  "title": "Wurda Lexicon Per-Entry Curated Changes",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "changes"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*/[a-z0-9]+(-[a-z0-9]+)*-[1-9][0-9]*$"
+    },
+    "changes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/change"
+      }
+    }
+  },
+  "$defs": {
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["work", "locator"],
+          "properties": {
+            "work": { "type": "string", "minLength": 1 },
+            "locator": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["inscription"],
+          "properties": {
+            "inscription": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["imported", "reviewed", "verified"] },
+        "by": { "type": ["string", "null"], "minLength": 1 },
+        "date": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+      }
+    },
+    "pos": {
+      "type": "string",
+      "enum": ["noun", "propn", "verb", "adj", "adv", "pron", "det", "num", "adp", "cconj", "part", "intj", "x"]
+    },
+    "affix": {
+      "type": "string",
+      "enum": ["prefix", "suffix"]
+    },
+    "gender": {
+      "type": "string",
+      "enum": ["Masc", "Fem", "Neut"]
+    },
+    "name_kind": {
+      "type": "string",
+      "enum": ["name", "element"]
+    },
+    "position": {
+      "type": "string",
+      "enum": ["first", "second"]
+    },
+    "override_kind": {
+      "type": "string",
+      "enum": ["form", "addition", "defective", "full_table"]
+    },
+    "etymology_relation": {
+      "type": "string",
+      "enum": ["inherited", "derived", "borrowed", "cognate", "uncertain"]
+    },
+    "change": {
+      "type": "object",
+      "required": ["op", "review"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "entry.add",
+            "entry.move",
+            "entry.retire",
+            "gloss.add",
+            "gloss.replace",
+            "gloss.remove",
+            "class.set",
+            "gender.set",
+            "stems.set",
+            "overrides.set",
+            "etymology.add",
+            "etymology.remove",
+            "descendant.add",
+            "name.set",
+            "review.set"
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "lemma", "pos", "sources", "review"],
+          "properties": {
+            "op": { "const": "entry.add" },
+            "lemma": { "type": "string", "minLength": 1 },
+            "pos": { "$ref": "#/$defs/pos" },
+            "affix": { "oneOf": [{ "$ref": "#/$defs/affix" }, { "type": "null" }] },
+            "gender": { "oneOf": [{ "$ref": "#/$defs/gender" }, { "type": "null" }] },
+            "class": { "type": ["string", "null"], "minLength": 1 },
+            "stems": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+            "senses": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "glosses"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "glosses": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["text", "source", "review"],
+                      "properties": {
+                        "lang": { "type": "string", "minLength": 1 },
+                        "text": { "type": "string", "minLength": 1 },
+                        "source": { "$ref": "#/$defs/source" },
+                        "review": { "$ref": "#/$defs/review" }
+                      }
+                    }
+                  },
+                  "tags": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            },
+            "sources": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/source" } },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "new_page", "reason", "review"],
+          "properties": {
+            "op": { "const": "entry.move" },
+            "new_page": { "type": "string", "minLength": 1 },
+            "new_lemma": { "type": ["string", "null"], "minLength": 1 },
+            "new_pos": { "type": ["string", "null"], "minLength": 1 },
+            "new_etymology_number": { "type": ["string", "null"] },
+            "reason": { "type": "string", "minLength": 1 },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "reason", "review"],
+          "properties": {
+            "op": { "const": "entry.retire" },
+            "redirect_to": { "type": ["string", "null"], "minLength": 1 },
+            "reason": { "type": "string", "minLength": 1 },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "sense", "text", "source", "review"],
+          "properties": {
+            "op": { "const": "gloss.add" },
+            "sense": { "type": "string", "minLength": 1 },
+            "lang": { "type": "string", "minLength": 1 },
+            "text": { "type": "string", "minLength": 1 },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "new_sense": { "type": "boolean" },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "sense", "expect", "text", "source", "review"],
+          "properties": {
+            "op": { "const": "gloss.replace" },
+            "sense": { "type": "string", "minLength": 1 },
+            "lang": { "type": "string", "minLength": 1 },
+            "expect": { "type": "string", "minLength": 1 },
+            "text": { "type": "string", "minLength": 1 },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "sense", "expect", "reason", "review"],
+          "properties": {
+            "op": { "const": "gloss.remove" },
+            "sense": { "type": "string", "minLength": 1 },
+            "lang": { "type": "string", "minLength": 1 },
+            "expect": { "type": "string", "minLength": 1 },
+            "reason": { "type": "string", "minLength": 1 },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "class", "source", "review"],
+          "properties": {
+            "op": { "const": "class.set" },
+            "class": { "type": "string", "minLength": 1 },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "gender", "source", "review"],
+          "properties": {
+            "op": { "const": "gender.set" },
+            "gender": { "$ref": "#/$defs/gender" },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "stems", "source", "review"],
+          "properties": {
+            "op": { "const": "stems.set" },
+            "stems": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "overrides", "review"],
+          "properties": {
+            "op": { "const": "overrides.set" },
+            "overrides": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "slot", "source"],
+                "properties": {
+                  "kind": { "$ref": "#/$defs/override_kind" },
+                  "slot": { "type": "string", "minLength": 1 },
+                  "form": { "type": ["string", "null"] },
+                  "source": { "$ref": "#/$defs/source" },
+                  "review": { "oneOf": [{ "$ref": "#/$defs/review" }, { "type": "null" }] }
+                }
+              }
+            },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "relation", "lang", "source", "review"],
+          "properties": {
+            "op": { "const": "etymology.add" },
+            "relation": { "$ref": "#/$defs/etymology_relation" },
+            "lang": { "type": "string", "minLength": 1 },
+            "term": { "type": ["string", "null"] },
+            "gloss": { "type": ["string", "null"] },
+            "target_id": { "type": ["string", "null"] },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "relation", "lang", "term", "reason", "review"],
+          "properties": {
+            "op": { "const": "etymology.remove" },
+            "relation": { "$ref": "#/$defs/etymology_relation" },
+            "lang": { "type": "string", "minLength": 1 },
+            "term": { "type": "string", "minLength": 1 },
+            "reason": { "type": "string", "minLength": 1 },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "lang", "term", "source", "review"],
+          "properties": {
+            "op": { "const": "descendant.add" },
+            "lang": { "type": "string", "minLength": 1 },
+            "term": { "type": "string", "minLength": 1 },
+            "target_id": { "type": ["string", "null"] },
+            "uncertain": { "type": "boolean" },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "kind", "review"],
+          "properties": {
+            "op": { "const": "name.set" },
+            "kind": { "$ref": "#/$defs/name_kind" },
+            "positions": { "type": "array", "items": { "$ref": "#/$defs/position" } },
+            "compounding_stem": { "type": ["string", "null"] },
+            "gender": { "oneOf": [{ "$ref": "#/$defs/gender" }, { "type": "null" }] },
+            "source": { "oneOf": [{ "$ref": "#/$defs/source" }, { "type": "null" }] },
+            "sources": { "type": "array", "items": { "$ref": "#/$defs/source" } },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "target", "expect", "review"],
+          "properties": {
+            "op": { "const": "review.set" },
+            "target": { "type": "string", "minLength": 1 },
+            "expect": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+              ]
+            },
+            "review": { "$ref": "#/$defs/review" }
+          }
+        }
+      ]
+    }
+  }
+}
