@@ -3,8 +3,19 @@
 
 //! Wurda Lexicon builder, importer, validator, and pack writer crate.
 
+pub mod extract;
+pub mod import;
 pub mod pack_writer;
 
+pub use extract::{
+    BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,
+    MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, ZSTD_COMPRESSION_LEVEL, extract_gz_to_zst,
+    extract_gz_to_zst_streams, extract_language, extract_language_with_cap, open_extract_reader,
+    sha256_file, verify_file_sha256,
+};
+pub use import::{
+    ImportConfig, ImportError, ImportKey, ImportReport, ImportedEntry, UnmappedRecord, import_jsonl,
+};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,

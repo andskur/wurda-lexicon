@@ -189,8 +189,8 @@ pub struct EtymologyLinkInput {
     pub relation: EtymologyRelation,
     /// Language code to intern into `STRINGS`.
     pub lang: String,
-    /// Linked term text.
-    pub term: String,
+    /// Linked term text (`None` for bare or descriptive uncertainty markers).
+    pub term: Option<String>,
     /// Optional gloss of the linked term.
     pub gloss: Option<String>,
     /// Target Wurda entry ID when present in the pack.

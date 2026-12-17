@@ -139,15 +139,26 @@ fn sample_pack_input() -> PackInput {
                 ],
                 etymology: EtymologyInput {
                     text: Some("From PIE *swerdhom.".to_owned()),
-                    links: vec![EtymologyLinkInput {
-                        relation: EtymologyRelation::Inherited,
-                        lang: "ine-pro".to_owned(),
-                        term: "*swerdhom".to_owned(),
-                        gloss: Some("cutting tool".to_owned()),
-                        target_id: None,
-                        source: wiktionary_source("swerdą"),
-                        review: imported_review(),
-                    }],
+                    links: vec![
+                        EtymologyLinkInput {
+                            relation: EtymologyRelation::Inherited,
+                            lang: "ine-pro".to_owned(),
+                            term: Some("*swerdhom".to_owned()),
+                            gloss: Some("cutting tool".to_owned()),
+                            target_id: None,
+                            source: wiktionary_source("swerdą"),
+                            review: imported_review(),
+                        },
+                        EtymologyLinkInput {
+                            relation: EtymologyRelation::Uncertain,
+                            lang: "gem-pro".to_owned(),
+                            term: None,
+                            gloss: Some("disputed".to_owned()),
+                            target_id: None,
+                            source: wiktionary_source("swerdą"),
+                            review: imported_review(),
+                        },
+                    ],
                     descendants: vec![DescendantInput {
                         lang: "non".to_owned(),
                         term: "sverð".to_owned(),
@@ -430,7 +441,7 @@ struct ResolvedEntry {
 struct ResolvedEtymologyLink {
     relation: EtymologyRelation,
     lang: String,
-    term: String,
+    term: Option<String>,
     gloss: Option<String>,
     target_id: Option<String>,
     source: ResolvedSource,
@@ -799,7 +810,7 @@ fn round_trip_pack_is_deterministic_and_complete() {
             forms: 4,
             names: 2,
             redirects: 2,
-            etymology_links: 1,
+            etymology_links: 2,
             descendants: 2,
         },
     };
