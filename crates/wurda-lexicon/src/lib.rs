@@ -1,6 +1,27 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Wurda Lexicon pack format and reader crate.
+//! Wurda Lexicon pack format, entry model, and pure Rust reader.
+
+pub mod error;
+pub mod format;
+pub mod model;
+pub mod pack;
+
+pub use error::PackError;
+pub use format::{
+    FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,
+    SECTION_ALIGNMENT, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
+};
+pub use model::{
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
+    EtymologyRelation, Fact, FormHit, FormOrigin, FormOverride, FormRow, Gender, Gloss, HitKind,
+    InscriptionSource, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackMeta,
+    PackSource, Pos, Position, RedirectRecord, RedirectTarget, RedirectsSection, Resolution,
+    ReviewRecord, ReviewStatus, Sense, SourceRef, StringId, WiktionaryForm, WiktionarySource,
+    WorkSource,
+};
+pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {
@@ -9,10 +30,20 @@ pub const fn version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::version;
+    use super::{fold_term, version};
 
     #[test]
     fn version_is_non_empty() {
         assert!(!version().is_empty());
+    }
+
+    #[test]
+    fn fold_term_normalizes_proto_germanic() {
+        assert_eq!(fold_term("*swerdǫ̂"), "swerdo");
+        assert_eq!(fold_term("þurisaz"), "thurisaz");
+        assert_eq!(fold_term("Þurisaz"), "thurisaz");
+        assert_eq!(fold_term("ƕaz"), "hwaz");
+        assert_eq!(fold_term("ǣr"), "aer");
+        assert_eq!(fold_term("hlewaz-1₂"), "hlewaz1");
     }
 }
