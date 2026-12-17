@@ -285,7 +285,8 @@ fn import_maps_all_classes_etymology_forms_and_reports_edge_cases() {
         Some("sword")
     );
     assert_eq!(report.skipped_non_cognates, 1);
-    assert_eq!(swerda.entry.wiktionary_forms.len(), 2);
+    assert_eq!(swerda.entry.wiktionary_forms.len(), 1);
+    assert_eq!(swerda.entry.wiktionary_forms[0].form, "swerdą");
 
     // 2-4. Class mappings.
     let class_of = |w: &str| -> Option<&str> {

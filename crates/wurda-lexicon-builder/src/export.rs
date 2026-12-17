@@ -644,13 +644,6 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             }
 
             if let Some(text) = &entry.etymology.text {
-                let text_source_json = entry
-                    .sources
-                    .first()
-                    .map(|src| serde_json::to_string(&to_jsonl_source(src)))
-                    .transpose()?;
-                let text_review_json =
-                    Some(serde_json::to_string(&to_jsonl_review(&entry.review))?);
                 etym_stmt.execute(params![
                     entry.id,
                     -1i64,
@@ -660,8 +653,8 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
                     Option::<&str>::None,
                     Option::<&str>::None,
                     Option::<&str>::None,
-                    text_source_json,
-                    text_review_json,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
                 ])?;
             }
             for (l_idx, link) in entry.etymology.links.iter().enumerate() {

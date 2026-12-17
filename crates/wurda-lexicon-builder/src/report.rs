@@ -155,11 +155,19 @@ pub struct BuildReport {
     pub form_differences: Vec<FormDiffItem>,
     /// Number of form differences matched by `Morphology::accepted`.
     pub accepted_form_differences: usize,
+    /// Existing entry fields whose only change was the Wiktionary dump date in their source reference.
+    pub source_date_updates: Vec<String>,
+    /// Finite active Wiktionary verb slots omitted from comparison because Wiktextract lacked tense tags.
+    pub uncompared_verb_slots: Vec<(String, String)>,
+    /// Wiktionary hyphen-suffix forms that had no sibling full form in the same inflection cell.
+    pub suffix_only_wiktionary_cells: Vec<(String, String, String)>,
     /// Lemma spelling differences relative to the previous pack.
     pub spelling_changes: Vec<SpellingChangeItem>,
-    /// Per-code counts across all builder diagnostics (`diagnostics`).
+    /// Per-code counts strictly across blocking errors (`errors`).
     pub error_counts: BTreeMap<String, usize>,
-    /// Complete machine-readable list of all builder diagnostics (blocking and non-blocking).
+    /// Per-code counts across all deduplicated builder diagnostics (`diagnostics`).
+    pub diagnostic_counts: BTreeMap<String, usize>,
+    /// Complete deduplicated machine-readable list of all builder diagnostics (blocking and non-blocking).
     pub diagnostics: Vec<DiagnosticItem>,
     /// Blocking validation, form-comparison, spelling, or lifecycle errors that stop a Release build.
     pub errors: Vec<DiagnosticItem>,
@@ -190,9 +198,26 @@ impl From<&CuratedChangeRecord> for CuratedDiffRecord {
 }
 
 impl BuildReport {
-    /// Records non-blocking and blocking builder diagnostics into `self.diagnostics` and updates `self.error_counts`.
+    /// Records deduplicated non-blocking and blocking builder diagnostics into `self.diagnostics`,
+    /// populating `self.error_counts` strictly from `self.errors` and `self.diagnostic_counts`
+    /// across all deduplicated diagnostics.
     pub fn finalize_diagnostics(&mut self) {
         self.diagnostics.clear();
+        self.error_counts.clear();
+        self.diagnostic_counts.clear();
+
+        let mut seen_unmatched_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_unsourced: BTreeSet<(String, String)> = BTreeSet::new();
+        for err in &self.errors {
+            *self.error_counts.entry(err.code.clone()).or_default() += 1;
+            if err.code == "unmatched_id" {
+                seen_unmatched_ids.insert(err.entry_id.clone());
+            } else if err.code == "unsourced_fact" {
+                seen_unsourced.insert((err.entry_id.clone(), err.detail.clone()));
+            }
+            self.diagnostics.push(err.clone());
+        }
+
         for rec in &self.unmapped_records {
             self.diagnostics.push(DiagnosticItem {
                 code: "unmapped_record".to_owned(),
@@ -201,25 +226,31 @@ impl BuildReport {
             });
         }
         for id in &self.unmatched_ids {
-            self.diagnostics.push(DiagnosticItem {
-                code: "unmatched_id".to_owned(),
-                entry_id: id.clone(),
-                detail: "active ID map row unmatched by incoming extract".to_owned(),
-            });
+            if seen_unmatched_ids.insert(id.clone()) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "unmatched_id".to_owned(),
+                    entry_id: id.clone(),
+                    detail: "active ID map row unmatched by incoming extract".to_owned(),
+                });
+            }
         }
         for pending in &self.pending_records {
-            self.diagnostics.push(DiagnosticItem {
-                code: "unmatched_id".to_owned(),
-                entry_id: pending.clone(),
-                detail: "incoming record held pending due to unmatched active rows".to_owned(),
-            });
+            if seen_unmatched_ids.insert(pending.clone()) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "unmatched_id".to_owned(),
+                    entry_id: pending.clone(),
+                    detail: "incoming record held pending due to unmatched active rows".to_owned(),
+                });
+            }
         }
         for amb in &self.ambiguous_records {
-            self.diagnostics.push(DiagnosticItem {
-                code: "unmatched_id".to_owned(),
-                entry_id: amb.clone(),
-                detail: "ambiguous duplicate import key held for curation".to_owned(),
-            });
+            if seen_unmatched_ids.insert(amb.clone()) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: "unmatched_id".to_owned(),
+                    entry_id: amb.clone(),
+                    detail: "ambiguous duplicate import key held for curation".to_owned(),
+                });
+            }
         }
         for stale in &self.stale_changes {
             self.diagnostics.push(DiagnosticItem {
@@ -235,11 +266,32 @@ impl BuildReport {
                 detail: format!("{}: {}", unrev.op, unrev.detail),
             });
         }
-        self.diagnostics.extend(self.errors.iter().cloned());
+        for unsourced in &self.unsourced_changes {
+            if seen_unsourced.insert((unsourced.id.clone(), unsourced.detail.clone())) {
+                self.diagnostics.push(DiagnosticItem {
+                    code: unsourced.code.clone(),
+                    entry_id: unsourced.id.clone(),
+                    detail: format!("{}: {}", unsourced.op, unsourced.detail),
+                });
+            }
+        }
+        for (entry_id, raw_slot) in &self.uncompared_verb_slots {
+            self.diagnostics.push(DiagnosticItem {
+                code: "uncompared_verb_slot".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
+            });
+        }
+        for (entry_id, ud_slot, raw_suffix) in &self.suffix_only_wiktionary_cells {
+            self.diagnostics.push(DiagnosticItem {
+                code: "suffix_only_wiktionary_cell".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("suffix form '{raw_suffix}' at {ud_slot} has no sibling full form"),
+            });
+        }
 
-        self.error_counts.clear();
         for diag in &self.diagnostics {
-            *self.error_counts.entry(diag.code.clone()).or_default() += 1;
+            *self.diagnostic_counts.entry(diag.code.clone()).or_default() += 1;
         }
     }
 
@@ -316,6 +368,11 @@ impl BuildReport {
                 .as_ref()
                 .map(|g| vec![format_source_ref(&g.source, prev)])
                 .unwrap_or_default();
+            let gender_sources_cmp = record
+                .gender
+                .as_ref()
+                .map(|g| vec![format_source_ref_comparable(&g.source, prev)])
+                .unwrap_or_default();
             let class_val = record
                 .class
                 .as_ref()
@@ -326,11 +383,21 @@ impl BuildReport {
                 .as_ref()
                 .map(|c| vec![format_source_ref(&c.source, prev)])
                 .unwrap_or_default();
+            let class_sources_cmp = record
+                .class
+                .as_ref()
+                .map(|c| vec![format_source_ref_comparable(&c.source, prev)])
+                .unwrap_or_default();
             let stems_val = record.stems.as_ref().map(|s| s.value.join(", "));
             let stems_sources = record
                 .stems
                 .as_ref()
                 .map(|s| vec![format_source_ref(&s.source, prev)])
+                .unwrap_or_default();
+            let stems_sources_cmp = record
+                .stems
+                .as_ref()
+                .map(|s| vec![format_source_ref_comparable(&s.source, prev)])
                 .unwrap_or_default();
             let overrides_val: Vec<String> = record
                 .overrides
@@ -400,10 +467,13 @@ impl BuildReport {
                     pos: format!("{:?}", record.pos),
                     gender: gender_val,
                     gender_sources,
+                    gender_sources_cmp,
                     class: class_val,
                     class_sources,
+                    class_sources_cmp,
                     stems: stems_val,
                     stems_sources,
+                    stems_sources_cmp,
                     overrides: overrides_val,
                     override_sources,
                     glosses,
@@ -459,7 +529,14 @@ impl BuildReport {
                 .as_ref()
                 .map(|g| vec![format_source_input(&g.source)])
                 .unwrap_or_default();
-            if prev_sum.gender != cur_gender || prev_sum.gender_sources != cur_gender_sources {
+            let cur_gender_sources_cmp = entry
+                .gender
+                .as_ref()
+                .map(|g| vec![format_source_input_comparable(&g.source)])
+                .unwrap_or_default();
+            if prev_sum.gender != cur_gender
+                || prev_sum.gender_sources_cmp != cur_gender_sources_cmp
+            {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
@@ -469,6 +546,13 @@ impl BuildReport {
                     old_sources: prev_sum.gender_sources.clone(),
                     new_sources: cur_gender_sources,
                 });
+            } else if prev_sum.gender_sources != cur_gender_sources {
+                self.source_date_updates.push(format!(
+                    "{} (gender: [{}] -> [{}])",
+                    entry.id,
+                    prev_sum.gender_sources.join(", "),
+                    cur_gender_sources.join(", ")
+                ));
             }
             let cur_class = entry.class.as_ref().map(|c| c.value.clone());
             let cur_class_sources = entry
@@ -476,7 +560,12 @@ impl BuildReport {
                 .as_ref()
                 .map(|c| vec![format_source_input(&c.source)])
                 .unwrap_or_default();
-            if prev_sum.class != cur_class || prev_sum.class_sources != cur_class_sources {
+            let cur_class_sources_cmp = entry
+                .class
+                .as_ref()
+                .map(|c| vec![format_source_input_comparable(&c.source)])
+                .unwrap_or_default();
+            if prev_sum.class != cur_class || prev_sum.class_sources_cmp != cur_class_sources_cmp {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
@@ -486,6 +575,13 @@ impl BuildReport {
                     old_sources: prev_sum.class_sources.clone(),
                     new_sources: cur_class_sources,
                 });
+            } else if prev_sum.class_sources != cur_class_sources {
+                self.source_date_updates.push(format!(
+                    "{} (class: [{}] -> [{}])",
+                    entry.id,
+                    prev_sum.class_sources.join(", "),
+                    cur_class_sources.join(", ")
+                ));
             }
             let cur_stems = entry.stems.as_ref().map(|s| s.value.join(", "));
             let cur_stems_sources = entry
@@ -493,7 +589,12 @@ impl BuildReport {
                 .as_ref()
                 .map(|s| vec![format_source_input(&s.source)])
                 .unwrap_or_default();
-            if prev_sum.stems != cur_stems || prev_sum.stems_sources != cur_stems_sources {
+            let cur_stems_sources_cmp = entry
+                .stems
+                .as_ref()
+                .map(|s| vec![format_source_input_comparable(&s.source)])
+                .unwrap_or_default();
+            if prev_sum.stems != cur_stems || prev_sum.stems_sources_cmp != cur_stems_sources_cmp {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
@@ -503,6 +604,13 @@ impl BuildReport {
                     old_sources: prev_sum.stems_sources.clone(),
                     new_sources: cur_stems_sources,
                 });
+            } else if prev_sum.stems_sources != cur_stems_sources {
+                self.source_date_updates.push(format!(
+                    "{} (stems: [{}] -> [{}])",
+                    entry.id,
+                    prev_sum.stems_sources.join(", "),
+                    cur_stems_sources.join(", ")
+                ));
             }
 
             let cur_overrides: Vec<String> =
@@ -695,10 +803,15 @@ impl BuildReport {
                         };
                         (prev_render.text, note)
                     } else {
+                        let decoded_old = alphabet
+                            .and_then(|alph| {
+                                decode_old_runes_from_keys(alph, &sp.pairing, &prev_sum.rune_keys)
+                            })
+                            .unwrap_or_else(|| "(old runes unavailable: v1 pack)".to_owned());
                         (
-                            prev_sum.rune_keys.join(", "),
+                            decoded_old,
                             format!(
-                                "{rule_pack_note}; fired rules: [{}]",
+                                "{rule_pack_note}; fired rules in new trace: [{}] (v1 pack does not store prior per-lemma rule trace)",
                                 sp.fired_rules.join(", ")
                             ),
                         )
@@ -783,12 +896,33 @@ impl BuildReport {
             self.form_differences.len(),
             self.accepted_form_differences
         );
+        let _ = writeln!(
+            out,
+            "- Uncompared untagged-tense verb slots: {}",
+            self.uncompared_verb_slots.len()
+        );
+        let _ = writeln!(
+            out,
+            "- Suffix-only Wiktionary cells without sibling full form: {}",
+            self.suffix_only_wiktionary_cells.len()
+        );
+        let _ = writeln!(
+            out,
+            "- Source dump-date-only updates: {}",
+            self.source_date_updates.len()
+        );
         let _ = writeln!(out, "- Spelling changes: {}", self.spelling_changes.len());
         let _ = writeln!(out, "- Blocking errors: {}", self.errors.len());
 
         if !self.error_counts.is_empty() {
-            let _ = writeln!(out, "\n## Diagnostic Counts by Code");
+            let _ = writeln!(out, "\n## Blocking Error Counts by Code");
             for (code, count) in &self.error_counts {
+                let _ = writeln!(out, "- `{code}`: {count}");
+            }
+        }
+        if !self.diagnostic_counts.is_empty() {
+            let _ = writeln!(out, "\n## Diagnostic Counts by Code");
+            for (code, count) in &self.diagnostic_counts {
                 let _ = writeln!(out, "- `{code}`: {count}");
             }
         }
@@ -898,6 +1032,29 @@ impl BuildReport {
             }
         }
 
+        write_id_list(
+            &mut out,
+            "Source Dump-Date Updates",
+            &self.source_date_updates,
+        );
+
+        if !self.uncompared_verb_slots.is_empty() {
+            let _ = writeln!(out, "\n## Uncompared Untagged-Tense Verb Slots");
+            for (entry_id, slot) in &self.uncompared_verb_slots {
+                let _ = writeln!(out, "- `{entry_id}`: `{slot}`");
+            }
+        }
+
+        if !self.suffix_only_wiktionary_cells.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n## Suffix-Only Wiktionary Cells Without Sibling Full Form"
+            );
+            for (entry_id, slot, suffix) in &self.suffix_only_wiktionary_cells {
+                let _ = writeln!(out, "- `{entry_id}` ({slot}): `{suffix}`");
+            }
+        }
+
         if !self.errors.is_empty() {
             let _ = writeln!(out, "\n## Errors");
             for err in &self.errors {
@@ -939,10 +1096,13 @@ struct PrevEntrySummary {
     pos: String,
     gender: Option<String>,
     gender_sources: Vec<String>,
+    gender_sources_cmp: Vec<String>,
     class: Option<String>,
     class_sources: Vec<String>,
+    class_sources_cmp: Vec<String>,
     stems: Option<String>,
     stems_sources: Vec<String>,
+    stems_sources_cmp: Vec<String>,
     overrides: Vec<String>,
     override_sources: Vec<String>,
     glosses: Vec<String>,
@@ -1060,6 +1220,61 @@ fn format_source_input(src: &SourceInput) -> String {
         } => format!("enwiktionary:{dump_date}:{page}"),
         SourceInput::Work { work, locator } => format!("work:{work}:{locator}"),
         SourceInput::Inscription { inscription } => format!("inscription:{inscription}"),
+    }
+}
+
+fn format_source_input_comparable(src: &SourceInput) -> String {
+    match src {
+        SourceInput::Wiktionary { page, .. } => format!("enwiktionary:{page}"),
+        SourceInput::Work { work, locator } => format!("work:{work}:{locator}"),
+        SourceInput::Inscription { inscription } => format!("inscription:{inscription}"),
+    }
+}
+
+fn format_source_ref_comparable(src: &SourceRef, pack: &Pack) -> String {
+    match src {
+        SourceRef::Wiktionary(w) => format!("enwiktionary:{}", w.page),
+        SourceRef::Work(w) => {
+            let work = pack.string(w.work).unwrap_or("");
+            format!("work:{work}:{}", w.locator)
+        }
+        SourceRef::Inscription(i) => {
+            let id = pack.string(i.inscription).unwrap_or("");
+            format!("inscription:{id}")
+        }
+    }
+}
+
+fn decode_old_runes_from_keys(
+    alphabet: &Alphabet,
+    pairing_id: &str,
+    prev_rune_keys: &[String],
+) -> Option<String> {
+    let pairing = alphabet.pairings().iter().find(|p| p.id == pairing_id)?;
+    let ortho_prefix = format!("{}@", pairing.orthography.id);
+    let script = pairing
+        .orthography
+        .id
+        .split('.')
+        .next()
+        .unwrap_or(&pairing.orthography.id);
+
+    let mut decoded = Vec::new();
+    for key in prev_rune_keys {
+        let Some(rest) = key.strip_prefix(&ortho_prefix) else {
+            continue;
+        };
+        let Some((_major, translit)) = rest.split_once(':') else {
+            continue;
+        };
+        if let Ok(runes) = alphabet.from_transliteration_lenient(script, translit) {
+            decoded.push(runes);
+        }
+    }
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded.join(", "))
     }
 }
 

@@ -393,7 +393,7 @@ fn map_record(
         return Err("no English glosses in senses".to_owned());
     }
 
-    let wiktionary_forms = map_wiktionary_forms(rec);
+    let wiktionary_forms = map_wiktionary_forms(rec, pos);
     let (etymology, skipped_non_cognates) = map_etymology(rec, &config.lang_code, &source, &review);
 
     let entry = EntryInput {
@@ -774,14 +774,21 @@ fn map_senses(rec: &RawRecord, source: &SourceInput, review: &ReviewInput) -> Ve
     out
 }
 
-fn map_wiktionary_forms(rec: &RawRecord) -> Vec<WiktionaryFormInput> {
+fn map_wiktionary_forms(rec: &RawRecord, pos: Pos) -> Vec<WiktionaryFormInput> {
     let mut out = Vec::new();
+    let mut in_past_block = false;
+    let mut saw_pres_marker = false;
+
     for fm in &rec.forms {
+        if fm.tags.iter().any(|t| t == "table-tags") {
+            in_past_block = false;
+            saw_pres_marker = false;
+            continue;
+        }
         if fm.tags.iter().any(|t| {
             matches!(
                 t.as_str(),
-                "table-tags"
-                    | "inflection-template"
+                "inflection-template"
                     | "class"
                     | "alternative"
                     | "canonical"
@@ -790,11 +797,39 @@ fn map_wiktionary_forms(rec: &RawRecord) -> Vec<WiktionaryFormInput> {
         }) {
             continue;
         }
+
+        // Update verb tense block state BEFORE filtering bare `-`/`U+2014`/`?` markers so defective
+        // cells cannot shift the transition between Present and Past rows.
+        let mut tags = fm.tags.clone();
+        if pos == Pos::Verb {
+            let has_explicit_tense = tags.iter().any(|t| t == "present" || t == "past");
+            let is_imp = tags.iter().any(|t| t == "imperative");
+            let is_pass = tags.iter().any(|t| t == "passive");
+            let is_part_or_inf = tags.iter().any(|t| t == "participle" || t == "infinitive");
+            let is_ind_or_sub = tags.iter().any(|t| t == "indicative" || t == "subjunctive");
+            let is_active = tags.iter().any(|t| t == "active");
+
+            if is_imp || is_pass {
+                saw_pres_marker = true;
+                if !has_explicit_tense {
+                    tags.push("present".to_owned());
+                }
+            } else if !is_part_or_inf && !has_explicit_tense && is_ind_or_sub && is_active {
+                let is_first_sg_ind = tags.iter().any(|t| t == "first-person")
+                    && tags.iter().any(|t| t == "indicative")
+                    && tags.iter().any(|t| t == "singular");
+                if !in_past_block && saw_pres_marker && is_first_sg_ind {
+                    in_past_block = true;
+                }
+                tags.push(if in_past_block { "past" } else { "present" }.to_owned());
+            }
+        }
+
         let form = fm.form.trim();
-        if form.is_empty() {
+        if matches!(form, "" | "-" | "\u{2014}" | "\u{2013}" | "?") {
             continue;
         }
-        let mut tags = fm.tags.clone();
+
         tags.sort();
         tags.dedup();
         let slot = if tags.is_empty() {

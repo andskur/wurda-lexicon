@@ -223,20 +223,22 @@ fn end_to_end_build_produces_byte_identical_outputs_and_complete_exports() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("query swerda-1 provenance");
-    let etym_text_src: String = conn
+    let (etym_text_src, etym_text_rev): (Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT source_json FROM etymology WHERE entry_id = 'gem-pro/swerda-1' AND link_index = -1",
+            "SELECT source_json, review_json FROM etymology WHERE entry_id = 'gem-pro/swerda-1' AND link_index = -1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .expect("query etymology -1 source_json");
+        .expect("query etymology -1 provenance");
     assert_eq!(sqlite_entries as u32, v1_pack.meta().counts.entries);
     assert_eq!(sqlite_forms as u32, v1_pack.meta().counts.forms);
     assert_eq!(sqlite_wik_forms, 1);
     assert_eq!(gender, "Neut");
     assert!(gender_src.contains("wiktionary"));
     assert!(class_src.contains("wiktionary"));
-    assert!(etym_text_src.contains("wiktionary"));
+    assert!(etym_text_src.is_none());
+    assert!(etym_text_rev.is_none());
+    assert_eq!(res1.report.suffix_only_wiktionary_cells.len(), 1);
 
     // Verify JSONL metadata + entry structure matches pack counts and includes fact provenance wrappers & wiktionary_forms.
     let jsonl_text = fs::read_to_string(&res1.jsonl_path).expect("read jsonl");
@@ -821,6 +823,374 @@ changes:
         .clone();
     assert_eq!(link_target.as_deref(), Some("gem-pro/tiwaz-2"));
     let _ = Resolution::NotFound;
+
+    // 9. Corrupt .jsonl.zst extract fails with extract_hash (precedence over zstd/JSON errors).
+    let mut corrupted = fs::read(&extract_ok).expect("read extract_ok");
+    if let Some(first) = corrupted.first_mut() {
+        *first ^= 0xff;
+    }
+    let corrupt_dir = tmp.path().join("corrupt-zst");
+    fs::create_dir_all(&corrupt_dir).expect("corrupt_dir");
+    let corrupt_ext = corrupt_dir.join("gem-pro-2026-10-01.jsonl.zst");
+    fs::write(&corrupt_ext, &corrupted).expect("write corrupt zst");
+    let err_corrupt_zst = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_fname,
+        extract_path: &corrupt_ext,
+        output_dir: &corrupt_dir.join("out"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("corrupt zst must return extract_hash");
+    assert_eq!(err_corrupt_zst.code(), "extract_hash");
+
+    // 10. Invalid download_base_url rejected upfront before step 1 or creating output_dir.
+    for bad_url in [
+        "http://insecure.example/releases",
+        "https://user@evil.example/releases",
+        "https://evil.example/bad\npath",
+    ] {
+        let never_created = tmp.path().join("never-created-out");
+        let url_err = run_build(&BuildRequest {
+            language: "gem-pro",
+            data_version: "2027.01.15-1",
+            build_date: "2027-01-15",
+            mode: BuildMode::Release,
+            repo: &DataRepoLayout::from_root(&tmp.path().join("missing-repo"), "gem-pro"),
+            extract_path: &extract_ok,
+            output_dir: &never_created,
+            previous_pack_bytes: None,
+            download_base_url: Some(bad_url),
+            alphabet: None,
+            morphology: None,
+        })
+        .expect_err("bad download_base_url must fail upfront");
+        assert!(url_err.to_string().contains("download_base_url"));
+        assert!(!never_created.exists());
+    }
+
+    // 11. ReleaseBlocked writes report.json and report.md before failing, separates error_counts from diagnostic_counts, and deduplicates unmatched_id.
+    let sub_diag = tmp.path().join("diag-dedup");
+    fs::create_dir_all(&sub_diag).expect("sub_diag");
+    let unmapped_pos = r#"{"word":"badpos","lang_code":"gem-pro","pos":"not_a_real_pos","senses":[{"glosses":["x"]}]}"#;
+    let (diag_ext, dcsha, duha) = write_extract_fixture(&sub_diag, &[dup1, dup2, unmapped_pos]);
+    let repo_diag = write_repo_files(
+        &sub_diag.join("repo"),
+        &dcsha,
+        &duha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let diag_out_dir = sub_diag.join("out-diag");
+    let diag_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_diag,
+        extract_path: &diag_ext,
+        output_dir: &diag_out_dir,
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("ambiguous key stops release");
+    assert_eq!(diag_err.code(), "unmatched_id");
+    assert!(diag_out_dir.join("report.json").exists());
+    assert!(diag_out_dir.join("report.md").exists());
+    if let wurda_lexicon_builder::BuildError::ReleaseBlocked(rep) = diag_err {
+        assert_eq!(rep.error_counts.get("unmatched_id"), Some(&2));
+        assert_eq!(rep.error_counts.get("unmapped_record"), None);
+        assert_eq!(rep.diagnostic_counts.get("unmatched_id"), Some(&2));
+        assert_eq!(rep.diagnostic_counts.get("unmapped_record"), Some(&1));
+    } else {
+        panic!("expected ReleaseBlocked");
+    }
+
+    // 12. CLI requires --data-version and --build-date, exits 2 on ReleaseBlocked, and summarizes output cleanly.
+    let bin = env!("CARGO_BIN_EXE_wurda-lexicon-build");
+    let cli_missing = std::process::Command::new(bin)
+        .args(["--data-repo", sub_diag.join("repo").to_str().expect("utf8")])
+        .output()
+        .expect("run cli missing args");
+    assert!(!cli_missing.status.success());
+
+    let cli_blocked = std::process::Command::new(bin)
+        .args([
+            "--data-repo",
+            sub_diag.join("repo").to_str().expect("utf8"),
+            "--extract",
+            diag_ext.to_str().expect("utf8"),
+            "--output-dir",
+            sub_diag.join("cli-out").to_str().expect("utf8"),
+            "--mode",
+            "release",
+            "--data-version",
+            "2027.01.15-1",
+            "--build-date",
+            "2027-01-15",
+        ])
+        .output()
+        .expect("run cli blocked");
+    assert_eq!(cli_blocked.status.code(), Some(2));
+    let cli_stderr = String::from_utf8_lossy(&cli_blocked.stderr);
+    assert!(cli_stderr.contains("report.json="));
+    assert!(cli_stderr.contains("report.md="));
+    assert!(!cli_stderr.contains("# Build Report"));
+}
+
+#[test]
+fn verb_tense_sibling_suffix_dump_date_diff_and_old_runes_decode() {
+    use wurda_alphabet::Alphabet;
+    use wurda_lexicon_builder::BuildReport;
+
+    let tmp = TempDirGuard::new("second-pass-fixes");
+
+    // 1. Verb tense block order, participle spurious tags, bare `-` omission, and untagged finite verb slot.
+    let verb_line = r#"{"word":"dōmijaną","lang_code":"gem-pro","pos":"verb","inflection_templates":[{"name":"gem-conj-wk1"}],"forms":[{"form":"table","tags":["table-tags"]},{"form":"dōmijō","tags":["active","first-person","indicative","singular"]},{"form":"dōmī","tags":["active","imperative","second-person","singular"]},{"form":"dōmijadai","tags":["indicative","passive","singular","third-person"]},{"form":"-","tags":["imperative","passive","second-person","singular"]},{"form":"dōmidǭ","tags":["active","first-person","indicative","singular"]},{"form":"dōmijaną","tags":["active","infinitive"]},{"form":"dōmijandz","tags":["active","participle","present","subjunctive"]},{"form":"dōmidaz","tags":["active","participle","past","subjunctive"]},{"form":"dōmidē","tags":["indicative","singular","third-person"]}],"senses":[{"glosses":["judge"]}]}"#;
+    let adj_line = r#"{"word":"abahandijaz","lang_code":"gem-pro","pos":"adj","head_templates":[{"name":"gem-adj","args":{"1":"ja"}}],"forms":[{"form":"ja-stem","tags":["class"]},{"form":"abahandijas","tags":["genitive","masculine","singular","strong"]},{"form":"-īs","tags":["genitive","masculine","singular","strong"]},{"form":"-atō","tags":["accusative","neuter","singular","strong"]}],"senses":[{"glosses":["one-handed"]}]}"#;
+
+    let (ext_v1, csha, uha) = write_extract_fixture(tmp.path(), &[verb_line, adj_line]);
+    let repo_dir = tmp.path().join("repo");
+    let repo = write_repo_files(
+        &repo_dir,
+        &csha,
+        &uha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let out_v1 = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.09.01-1",
+        build_date: "2026-09-01",
+        mode: BuildMode::Preview,
+        repo: &repo,
+        extract_path: &ext_v1,
+        output_dir: &tmp.path().join("out-v1"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("preview build succeeds");
+
+    // Verify bare `-` is omitted from exported wiktionary_forms, sibling `-īs` expands to `abahandīs`
+    // without a form_difference on Case=Gen|Gender=Masc|Number=Sing|Strength=Strong, suffix-only `-atō`
+    // is flagged cleanly, and the untagged finite verb slot `indicative.singular.third-person` goes to
+    // uncompared_verb_slots instead of form_differences.
+    assert!(
+        !out_v1
+            .report
+            .form_differences
+            .iter()
+            .any(|d| d.entry_id == "gem-pro/abahandijaz-1" && d.slot.contains("Case=Gen")),
+        "-is must expand against sibling abahandijas to match Wurda abahandis"
+    );
+    assert!(
+        out_v1
+            .report
+            .suffix_only_wiktionary_cells
+            .iter()
+            .any(|(id, _, suf)| id == "gem-pro/abahandijaz-1" && suf == "-atō"),
+        "suffix-only cell with no sibling must be reported explicitly"
+    );
+    assert!(
+        out_v1
+            .report
+            .uncompared_verb_slots
+            .iter()
+            .any(|(id, slot)| id == "gem-pro/domijana-1"
+                && slot == "indicative.singular.third-person"),
+        "finite verb missing tense must go to uncompared_verb_slots: {:?}",
+        out_v1.report.uncompared_verb_slots
+    );
+    assert!(
+        !out_v1
+            .report
+            .form_differences
+            .iter()
+            .any(|d| d.entry_id == "gem-pro/domijana-1"
+                && d.wiktionary_forms.iter().any(|f| f == "-")),
+        "bare `-` marker must never appear in form_differences"
+    );
+    let jsonl = fs::read_to_string(&out_v1.jsonl_path).expect("jsonl");
+    assert!(
+        !jsonl.contains("\"form\":\"-\""),
+        "bare `-` marker must never appear in exported wiktionary_forms"
+    );
+
+    // 2. Changing only dump_date across releases produces changed_entries == 0 and source_date_updates.
+    let mut cfg_v2_date = fs::read_to_string(&repo.config_path).expect("read config");
+    cfg_v2_date = cfg_v2_date.replace("dump_date = \"2026-10-01\"", "dump_date = \"2026-11-01\"");
+    fs::write(&repo.config_path, cfg_v2_date).expect("write config with bumped dump_date");
+    let v1_bytes = fs::read(&out_v1.pack_path).expect("read v1 pack");
+    let out_v2 = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.11.01-1",
+        build_date: "2026-11-01",
+        mode: BuildMode::Preview,
+        repo: &repo,
+        extract_path: &ext_v1,
+        output_dir: &tmp.path().join("out-v2"),
+        previous_pack_bytes: Some(&v1_bytes),
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("v2 date-only build succeeds");
+    assert_eq!(out_v2.report.counts.changed_entries, 0);
+    assert!(out_v2.report.changed_fields.is_empty());
+    assert!(!out_v2.report.source_date_updates.is_empty());
+
+    // 3. When alphabet_rule_pack changes between v1 and v2, old_runes holds actual old Unicode runes
+    // decoded from prev rune_keys via Alphabet::from_transliteration_lenient (never raw rune_keys).
+    let sub_sp = tmp.path().join("sp-upgrade");
+    fs::create_dir_all(&sub_sp).expect("sub_sp");
+    let sw_v1 = r#"{"word":"swerdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]}],"senses":[{"glosses":["sword"]}]}"#;
+    let sw_v2 = r#"{"word":"swirdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]}],"senses":[{"glosses":["sword"]}]}"#;
+    let e1_dir = sub_sp.join("e1");
+    let e2_dir = sub_sp.join("e2");
+    fs::create_dir_all(&e1_dir).expect("e1_dir");
+    fs::create_dir_all(&e2_dir).expect("e2_dir");
+    let (se1, sc1, su1) = write_extract_fixture(&e1_dir, &[sw_v1]);
+    let srepo = write_repo_files(
+        &sub_sp.join("repo"),
+        &sc1,
+        &su1,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let sout1 = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.09.01-1",
+        build_date: "2026-09-01",
+        mode: BuildMode::Release,
+        repo: &srepo,
+        extract_path: &se1,
+        output_dir: &sub_sp.join("o1"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("sp v1");
+    sout1
+        .updated_id_map
+        .as_ref()
+        .expect("id map")
+        .write_path(&srepo.id_map_path)
+        .expect("write id map");
+    let (se2, sc2, su2) = write_extract_fixture(&e2_dir, &[sw_v2]);
+    let srepo2 = write_repo_files(
+        &sub_sp.join("repo"),
+        &sc2,
+        &su2,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let mut sv1_bytes = fs::read(&sout1.pack_path).expect("read sout1");
+    // Simulate a rule-pack mismatch via compute_diff against a pack carrying a different rule pack string
+    // OR directly run v2 and verify old_runes uses actual runes when rule packs differ.
+    let mut mod_report = BuildReport {
+        data_version: "2026.10.01-1".to_owned(),
+        alphabet_rule_pack: Some("99.0.0".to_owned()),
+        ..BuildReport::default()
+    };
+    let sout2 = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.10.01-1",
+        build_date: "2026-10-01",
+        mode: BuildMode::Release,
+        repo: &srepo2,
+        extract_path: &se2,
+        output_dir: &sub_sp.join("o2"),
+        previous_pack_bytes: Some(&sv1_bytes),
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("sp v2");
+    assert_eq!(sout2.report.spelling_changes.len(), 1);
+    let prev_p = Pack::open(Arc::from(std::mem::take(&mut sv1_bytes))).expect("open sv1");
+    let alph = Alphabet::builtin();
+    let v2_pack =
+        Pack::open(Arc::from(fs::read(&sout2.pack_path).expect("read sout2"))).expect("open sv2");
+    let v2_rec = v2_pack
+        .entry("gem-pro/swerda-1")
+        .expect("rec")
+        .to_owned()
+        .expect("owned");
+    let cur_spellings = std::collections::BTreeMap::from([(
+        "gem-pro/swerda-1".to_owned(),
+        vec![wurda_lexicon_builder::EntrySpellingInfo {
+            pairing: "gem-pro.elder-futhark".to_owned(),
+            runes: "new".to_owned(),
+            fired_rules: vec!["r1".to_owned()],
+        }],
+    )]);
+    let dummy_entry = wurda_lexicon_builder::EntryInput {
+        id: v2_rec.id.clone(),
+        lang: "gem-pro".to_owned(),
+        lemma: v2_rec.lemma.clone(),
+        pos: v2_rec.pos,
+        affix: None,
+        gender: None,
+        class: None,
+        stems: None,
+        overrides: Vec::new(),
+        senses: Vec::new(),
+        forms: Vec::new(),
+        etymology: wurda_lexicon_builder::EtymologyInput {
+            text: None,
+            links: Vec::new(),
+            descendants: Vec::new(),
+        },
+        name: None,
+        review: wurda_lexicon_builder::ReviewInput {
+            status: wurda_lexicon::ReviewStatus::Imported,
+            by: None,
+            date: None,
+        },
+        sources: Vec::new(),
+        wiktionary_forms: Vec::new(),
+        rune_keys: v2_rec.rune_keys.clone(),
+    };
+    mod_report
+        .compute_diff(
+            &[dummy_entry],
+            &cur_spellings,
+            &[],
+            Some(&prev_p),
+            Some(alph),
+        )
+        .expect("compute_diff");
+    assert_eq!(mod_report.spelling_changes.len(), 1);
+    assert!(
+        !mod_report.spelling_changes[0].old_runes.contains(':'),
+        "old_runes must hold decoded Unicode runes, never raw rune_keys: {:?}",
+        mod_report.spelling_changes[0].old_runes
+    );
+    assert!(
+        mod_report.spelling_changes[0]
+            .old_runes
+            .chars()
+            .any(|c| ('\u{16A0}'..='\u{16FF}').contains(&c)),
+        "old_runes must contain actual Elder Futhark runes"
+    );
 }
 
 #[test]
@@ -884,16 +1254,22 @@ fn verify_real_gem_pro_build_pipeline() {
     assert!(result.manifest_path.exists());
     assert!(result.report_json_path.exists());
     assert!(result.report_md_path.exists());
-
     eprintln!(
-        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, unmapped={}, ambiguous={}, form_diffs={}, unmapped_tags={}, error_counts={:?}",
+        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, unmapped={}, ambiguous={}, form_diffs={}, uncompared_verb_slots={}, suffix_only_cells={}, unmapped_tags={}, error_counts={:?}, diagnostic_counts={:?}",
         result.report.counts.entries,
         result.report.counts.senses,
         result.report.counts.forms,
         result.report.unmapped_records.len(),
         result.report.ambiguous_records.len(),
         result.report.form_differences.len(),
+        result.report.uncompared_verb_slots.len(),
+        result.report.suffix_only_wiktionary_cells.len(),
         result.report.unmapped_wiktionary_tags.len(),
         result.report.error_counts,
+        result.report.diagnostic_counts,
     );
+
+    assert!(result.report.uncompared_verb_slots.is_empty());
+    assert!(result.report.suffix_only_wiktionary_cells.is_empty());
+    assert!(result.report.form_differences.len() < 5000);
 }

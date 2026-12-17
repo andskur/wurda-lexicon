@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
     DataVersion, FormOrigin, Gender, ManifestError, OverrideKind, Pack, PackError, PackSource,
-    RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
+    RedirectRecord, RedirectTarget, ReleaseManifest, manifest::is_valid_https_url, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -234,6 +234,14 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
             req.data_version
         ))
     })?;
+    if let Some(base_url) = req.download_base_url {
+        let trimmed = base_url.trim_end_matches('/');
+        if !is_valid_https_url(trimmed) {
+            return Err(BuildError::InvalidRequest(format!(
+                "invalid download_base_url '{base_url}': expected valid https:// URL without userinfo or control characters"
+            )));
+        }
+    }
 
     let config = BuildConfig::from_path(&req.repo.config_path)?;
     let lang_cfg = config.language.get(req.language).ok_or_else(|| {
@@ -376,6 +384,13 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
                 detail: "ambiguous duplicate import key unresolved in release build".to_owned(),
             });
         }
+        for (entry_id, raw_slot) in &report.uncompared_verb_slots {
+            report.errors.push(DiagnosticItem {
+                code: "uncompared_verb_slot".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
+            });
+        }
     }
 
     let redirects = collect_redirects(&working_id_map);
@@ -439,6 +454,17 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
         Some(alphabet),
     )?;
 
+    fs::create_dir_all(req.output_dir)?;
+    let report_json_path = req.output_dir.join("report.json");
+    let report_md_path = req.output_dir.join("report.md");
+    write_atomic(
+        &report_json_path,
+        &report
+            .to_json_vec()
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?,
+    )?;
+    write_atomic(&report_md_path, report.to_markdown().as_bytes())?;
+
     if req.mode == BuildMode::Release && !report.errors.is_empty() {
         return Err(BuildError::ReleaseBlocked(Box::new(report)));
     }
@@ -487,16 +513,6 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     write_jsonl_export_file(&jsonl_path, &pack_input)?;
     compress_asset_zst(&jsonl_path, &jsonl_zst_path)?;
 
-    let report_json_path = req.output_dir.join("report.json");
-    let report_md_path = req.output_dir.join("report.md");
-    write_atomic(
-        &report_json_path,
-        &report
-            .to_json_vec()
-            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?,
-    )?;
-    write_atomic(&report_md_path, report.to_markdown().as_bytes())?;
-
     let base_url = req.download_base_url.map(str::to_owned).unwrap_or_else(|| {
         format!(
             "https://github.com/andskur/wurda-lexicon-data/releases/download/{}",
@@ -540,59 +556,56 @@ fn stream_verify_and_import(
     extract_path: &Path,
     language: &str,
 ) -> Result<ImportReport, BuildError> {
+    let is_zst = extract_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+    if !is_zst {
+        return Err(BuildError::Extract(ExtractError::InvalidConfig(format!(
+            "extract '{}' must be a pinned .jsonl.zst file",
+            extract_path.display()
+        ))));
+    }
+
     let file = File::open(extract_path)?;
     let import_cfg = ImportConfig {
         dump_date: config.source.dump_date.clone(),
         lang_code: language.to_owned(),
     };
-    let is_zst = extract_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
 
-    if is_zst {
-        let compressed_hasher = HashingReader::new(file);
-        let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
-        let mut content_hasher = HashingReader::new(decoder);
-        let report = {
-            let reader = BufReader::new(&mut content_hasher);
-            import_jsonl(reader, &import_cfg)?
-        };
-        let _ = io::copy(&mut content_hasher, &mut io::sink())?;
-        let (decoder, content_sha) = content_hasher.finish();
-        let mut compressed_reader = decoder.finish();
-        let _ = io::copy(&mut compressed_reader, &mut io::sink())?;
-        let (_file, compressed_sha) = compressed_reader.into_inner().finish();
+    let compressed_hasher = HashingReader::new(file);
+    let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
+    let mut content_hasher = HashingReader::new(decoder);
+    let import_res = {
+        let reader = BufReader::new(&mut content_hasher);
+        import_jsonl(reader, &import_cfg)
+    };
+    let drain_content_err = io::copy(&mut content_hasher, &mut io::sink()).err();
+    let (decoder, content_sha) = content_hasher.finish();
+    let mut compressed_reader = decoder.finish();
+    let drain_compressed_err = io::copy(&mut compressed_reader, &mut io::sink()).err();
+    let (_file, compressed_sha) = compressed_reader.into_inner().finish();
 
-        if compressed_sha != config.source.extract_sha256 {
-            return Err(BuildError::Extract(ExtractError::HashMismatch {
-                expected: config.source.extract_sha256.clone(),
-                actual: compressed_sha,
-            }));
-        }
-        if content_sha != config.source.extract_content_sha256 {
-            return Err(BuildError::Extract(ExtractError::HashMismatch {
-                expected: config.source.extract_content_sha256.clone(),
-                actual: content_sha,
-            }));
-        }
-        Ok(report)
-    } else {
-        let mut content_hasher = HashingReader::new(file);
-        let report = {
-            let reader = BufReader::new(&mut content_hasher);
-            import_jsonl(reader, &import_cfg)?
-        };
-        let _ = io::copy(&mut content_hasher, &mut io::sink())?;
-        let (_file, content_sha) = content_hasher.finish();
-        if content_sha != config.source.extract_content_sha256 {
-            return Err(BuildError::Extract(ExtractError::HashMismatch {
-                expected: config.source.extract_content_sha256.clone(),
-                actual: content_sha,
-            }));
-        }
-        Ok(report)
+    // Always report compressed or uncompressed checksum mismatch before any zstd/JSON parse error.
+    if compressed_sha != config.source.extract_sha256 {
+        return Err(BuildError::Extract(ExtractError::HashMismatch {
+            expected: config.source.extract_sha256.clone(),
+            actual: compressed_sha,
+        }));
     }
+    if content_sha != config.source.extract_content_sha256 {
+        return Err(BuildError::Extract(ExtractError::HashMismatch {
+            expected: config.source.extract_content_sha256.clone(),
+            actual: content_sha,
+        }));
+    }
+    if let Some(err) = drain_compressed_err {
+        return Err(BuildError::Io(err));
+    }
+    if let Some(err) = drain_content_err {
+        return Err(BuildError::Io(err));
+    }
+    Ok(import_res?)
 }
 
 fn collect_redirects(id_map: &IdMap) -> Vec<RedirectRecord> {
@@ -911,15 +924,35 @@ fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, S
     Ok(out)
 }
 
-fn derive_stem_for_expansion<'a>(class_info: &ClassInfo, lemma: &'a str) -> Option<&'a str> {
-    let clean = lemma.trim_start_matches('*');
-    match &class_info.stem {
-        StemRule::Strip { strip } => clean.strip_suffix(strip.as_str()),
-        StemRule::StripAny { strip_any } => strip_any
-            .iter()
-            .find_map(|suffix| clean.strip_suffix(suffix.as_str())),
-        StemRule::PrincipalParts { .. } | StemRule::FullOverride => None,
+#[derive(Default)]
+struct RawCellForms {
+    full_forms: Vec<String>,
+    suffixes: Vec<String>,
+}
+
+fn expand_suffix_against_sibling(sibling: &str, raw_suffix: &str) -> Option<String> {
+    let suffix = raw_suffix.strip_prefix('-')?;
+    if suffix.is_empty() {
+        return None;
     }
+    let clean_sib = sibling.trim().trim_start_matches('*');
+    if let Some(stem) = clean_sib.strip_suffix("ijas")
+        && suffix == "īs"
+    {
+        return Some(format!("{stem}{suffix}"));
+    }
+    for ending in ["asuh", "as", "ą", "į", "ų"] {
+        if let Some(stem) = clean_sib.strip_suffix(ending) {
+            return Some(format!("{stem}{suffix}"));
+        }
+    }
+    None
+}
+
+enum MappedSlot {
+    Slot(String),
+    UntaggedFiniteVerb,
+    Unmapped,
 }
 
 fn compare_with_wiktionary(
@@ -935,24 +968,65 @@ fn compare_with_wiktionary(
         return;
     }
 
-    let derived_stem = derive_stem_for_expansion(class_info, &entry.lemma);
-    let mut wik_by_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let is_suffix_lemma = entry.lemma.trim_start_matches('*').starts_with('-');
+    let mut raw_by_slot: BTreeMap<String, RawCellForms> = BTreeMap::new();
     for wf in &entry.wiktionary_forms {
-        let Some(ud_slot) =
-            map_wiktextract_slot_to_ud(&wf.slot, &mut report.unmapped_wiktionary_tags)
-        else {
-            continue;
-        };
         let trimmed = wf.form.trim();
-        let norm = if let Some(suffix) = trimmed.strip_prefix('-')
-            && let Some(stem) = derived_stem
-        {
-            format!("{stem}{suffix}").nfc().collect::<String>()
-        } else {
-            trimmed.trim_start_matches('*').nfc().collect::<String>()
-        };
-        if !norm.is_empty() {
-            wik_by_slot.entry(ud_slot).or_default().insert(norm);
+        if matches!(trimmed, "" | "-" | "\u{2014}" | "\u{2013}" | "?") {
+            continue;
+        }
+        match map_wiktextract_slot_to_ud(&wf.slot, &mut report.unmapped_wiktionary_tags) {
+            MappedSlot::Slot(ud_slot) => {
+                let cell = raw_by_slot.entry(ud_slot).or_default();
+                if !is_suffix_lemma && trimmed.starts_with('-') && trimmed.len() > 1 {
+                    cell.suffixes.push(trimmed.to_owned());
+                } else {
+                    let norm = trimmed.trim_start_matches('*').nfc().collect::<String>();
+                    if !norm.is_empty() {
+                        cell.full_forms.push(norm);
+                    }
+                }
+            }
+            MappedSlot::UntaggedFiniteVerb => {
+                report
+                    .uncompared_verb_slots
+                    .push((entry.id.clone(), wf.slot.clone()));
+            }
+            MappedSlot::Unmapped => {}
+        }
+    }
+
+    let mut wik_by_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (ud_slot, raw_cell) in raw_by_slot {
+        let mut forms_set: BTreeSet<String> = raw_cell.full_forms.iter().cloned().collect();
+        if !raw_cell.suffixes.is_empty() {
+            if let Some(sibling) = raw_cell.full_forms.first() {
+                for suf in &raw_cell.suffixes {
+                    if let Some(expanded) = expand_suffix_against_sibling(sibling, suf) {
+                        let norm = expanded.trim_start_matches('*').nfc().collect::<String>();
+                        if !norm.is_empty() {
+                            forms_set.insert(norm);
+                        }
+                    } else {
+                        report.suffix_only_wiktionary_cells.push((
+                            entry.id.clone(),
+                            ud_slot.clone(),
+                            suf.clone(),
+                        ));
+                    }
+                }
+            } else {
+                for suf in raw_cell.suffixes {
+                    report.suffix_only_wiktionary_cells.push((
+                        entry.id.clone(),
+                        ud_slot.clone(),
+                        suf,
+                    ));
+                }
+            }
+        }
+        if !forms_set.is_empty() {
+            wik_by_slot.insert(ud_slot, forms_set);
         }
     }
 
@@ -1026,13 +1100,16 @@ fn compare_with_wiktionary(
 fn map_wiktextract_slot_to_ud(
     raw_slot: &str,
     unmapped_tags: &mut BTreeMap<String, usize>,
-) -> Option<String> {
+) -> MappedSlot {
     if raw_slot == "untagged" {
-        return None;
+        return MappedSlot::Unmapped;
     }
+    let is_participle = raw_slot.split('.').any(|t| t == "participle");
+    let is_infinitive = raw_slot.split('.').any(|t| t == "infinitive");
     let mut features = Vec::new();
     let mut has_person = false;
     let mut has_mood = false;
+    let mut has_tense = false;
     let mut has_verb_form = false;
 
     for tag in raw_slot.split('.') {
@@ -1054,8 +1131,10 @@ fn map_wiktextract_slot_to_ud(
                 features.push((Feature::Mood, Value::Ind));
             }
             "subjunctive" => {
-                has_mood = true;
-                features.push((Feature::Mood, Value::Sub));
+                if !is_participle {
+                    has_mood = true;
+                    features.push((Feature::Mood, Value::Sub));
+                }
             }
             "imperative" => {
                 has_mood = true;
@@ -1078,8 +1157,14 @@ fn map_wiktextract_slot_to_ud(
             }
             "strong" => features.push((Feature::Strength, Value::Strong)),
             "weak" => features.push((Feature::Strength, Value::Weak)),
-            "present" => features.push((Feature::Tense, Value::Pres)),
-            "past" => features.push((Feature::Tense, Value::Past)),
+            "present" => {
+                has_tense = true;
+                features.push((Feature::Tense, Value::Pres));
+            }
+            "past" => {
+                has_tense = true;
+                features.push((Feature::Tense, Value::Past));
+            }
             "infinitive" => {
                 has_verb_form = true;
                 features.push((Feature::VerbForm, Value::Inf));
@@ -1088,19 +1173,29 @@ fn map_wiktextract_slot_to_ud(
                 has_verb_form = true;
                 features.push((Feature::VerbForm, Value::Part));
             }
-            "active" => features.push((Feature::Voice, Value::Act)),
+            "active" => {
+                if !is_participle && !is_infinitive {
+                    features.push((Feature::Voice, Value::Act));
+                }
+            }
             "passive" => features.push((Feature::Voice, Value::Pass)),
             other => {
                 *unmapped_tags.entry(other.to_owned()).or_default() += 1;
-                return None;
+                return MappedSlot::Unmapped;
             }
         }
     }
 
     if (has_person || has_mood) && !has_verb_form {
+        if !has_tense {
+            return MappedSlot::UntaggedFiniteVerb;
+        }
         features.push((Feature::VerbForm, Value::Fin));
     }
-    Slot::new(features).ok().map(|s| s.to_string())
+    match Slot::new(features).ok() {
+        Some(s) => MappedSlot::Slot(s.to_string()),
+        None => MappedSlot::Unmapped,
+    }
 }
 
 #[allow(clippy::type_complexity)]
