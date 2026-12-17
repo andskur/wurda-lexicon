@@ -146,3 +146,15 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Reason:** Eliminates C-transpiled `unsafe-libyaml`, prevents silent drift on reviewed/replaced facts, protects `IdMap` from Preview mutations and split-page ID collisions, keeps schemas aligned with Rust deserialization, and explicitly documents all spec divergences on `SF-426`.
 - **Spec section:** `docs/spec.md` (Curated layer, Builder, Security, Errors, Repositories, Testing and acceptance), SF-380, SF-381, SF-426
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/8 (and https://github.com/andskur/wurda-lexicon-data/pull/6)
+
+## 2026-12-17: Signed release manifests and pure-Rust minisign Ed25519 verification
+
+- **Question:** Which pure-Rust crates and minisign algorithm policies `wurda-lexicon` and `wurda-lexicon-builder` use for `manifest.json` verification and offline/test signing.
+- **Options:** Custom Ed25519/minisign parser vs `minisign-verify` (`0.3`, MIT, zero deps) in reader + `ed25519-dalek` (`3.0`) + `blake2` (`0.11`) + `base64` (`0.22`) in builder; permitting legacy unhashed `Ed` signatures vs enforcing pre-hashed Ed25519 (`ED`) only.
+- **Choice:**
+  1. **Reader verification (`wurda-lexicon`, wasm32-compatible)**: Use `minisign-verify = "0.3"` (`#!forbid(unsafe_code)`-compatible, zero external deps) and `serde_json` to parse `ReleaseManifest` (`manifest_format = 1`, `data_version`, `min_sdk`, `packs`, `next_key`) with `#[serde(deny_unknown_fields)]`, bounded sizes (`MAX_MANIFEST_BYTES = 256 KiB`, `MAX_SIGNATURE_BYTES = 8 KiB`), semver `min_sdk` enforcement, and `Pack::verify` chaining.
+  2. **Ed25519 pre-hashed (`ED`) only**: `ReleasePublicKey::parse` enforces Ed25519 (`"RW"` / `b"Ed"`) keys and rejects legacy unhashed `Ed` or non-Ed25519 (`SL`) signatures (`allow_legacy = false`).
+  3. **Builder signing (`wurda-lexicon-builder`)**: Use `ed25519-dalek = "3.0"` (`fast`, `zeroize`), `blake2 = "0.11"`, and `base64 = "0.22"` for `MinisignKeyPair` and `sign_manifest`. Tests generate ephemeral throwaway keys at runtime via `getrandom` (dev-only) and never commit or access production private keys.
+- **Reason:** Keeps the runtime reader small, zero-unsafe, and `wasm32`-clean with Frank Denis's reference `minisign-verify` crate, avoids weak unhashed legacy signatures, and aligns `blake2 = "0.11"` with `sha2 = "0.11"`.
+- **Spec section:** `docs/spec.md` (Release manifest, Security, Limits), `wurda/docs/signing.md`, SF-383, SF-388
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/9

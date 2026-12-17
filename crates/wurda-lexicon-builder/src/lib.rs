@@ -8,6 +8,7 @@ pub mod extract;
 pub mod ids;
 pub mod import;
 pub mod pack_writer;
+pub mod signing;
 
 pub use curated::{
     ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
@@ -36,6 +37,7 @@ pub use pack_writer::{
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
     SenseInput, SourceInput, WiktionaryFormInput, WriterError,
 };
+pub use signing::{MinisignKeyPair, SigningError, build_manifest_pack, sign_manifest};
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {

@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod format;
+pub mod manifest;
 pub mod model;
 pub mod pack;
 
@@ -12,6 +13,10 @@ pub use error::PackError;
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,
     SECTION_ALIGNMENT, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
+};
+pub use manifest::{
+    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ManifestError, ManifestPack,
+    ReleaseManifest, ReleasePublicKey, sha256_hex,
 };
 pub use model::{
     AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
