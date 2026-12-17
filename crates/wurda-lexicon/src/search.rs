@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fst::{IntoStreamer, Streamer};
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
 
 use crate::error::PackError;
 use crate::format::{MAX_QUERY_CHARS, Posting, fold_term};
@@ -18,6 +17,7 @@ pub const DEFAULT_SEARCH_LIMIT: u16 = 20;
 pub const MAX_SEARCH_LIMIT: u16 = 100;
 
 const MAX_PREFIX_SCAN: usize = 2048;
+const MAX_TYPO_KEY_SCAN: usize = 16_384;
 const MAX_GLOSS_CANDIDATES: usize = 2048;
 
 const STOP_WORDS: &[&str] = &[
@@ -59,8 +59,8 @@ pub struct SearchQuery<'a> {
     /// Maximum hits to return (`0` uses [`DEFAULT_SEARCH_LIMIT`] = 20; values above
     /// [`MAX_SEARCH_LIMIT`] = 100 are clamped to 100).
     pub limit: u16,
-    /// Enables bounded typo tolerance on headwords (`4..=7` pre-expansion chars:
-    /// 1 edit; `>= 8` pre-expansion chars: 2 edits).
+    /// Enables bounded typo tolerance on headwords (`4..=7` folded chars: 1 edit;
+    /// `>= 8` folded chars: 2 edits, with single-edit digraph substitution for `th`, `hw`, `ae`).
     pub typos: bool,
 }
 
@@ -274,12 +274,6 @@ fn has_pgmc_signal(query: &str) -> bool {
         .any(|c| matches!(c, '\u{0304}' | '\u{0328}' | '\u{0323}'))
 }
 
-fn pre_expansion_char_count(raw: &str) -> usize {
-    raw.nfd()
-        .filter(|&c| !is_combining_mark(c) && !matches!(c, '₀'..='₉' | '*' | '-'))
-        .count()
-}
-
 fn record_candidate(
     best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
     entry_idx: u32,
@@ -309,7 +303,6 @@ fn search_headwords(
     if folded.is_empty() {
         return false;
     }
-    let pre_chars = pre_expansion_char_count(raw_query);
     let folded_chars: Vec<char> = folded.chars().collect();
     let query_folded_len = folded_chars.len();
 
@@ -363,20 +356,28 @@ fn search_headwords(
         }
     }
 
-    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys (reusing two DP rows).
-    if typos && pre_chars >= 4 {
-        let max_edits: usize = if pre_chars >= 8 { 2 } else { 1 };
-        let mut prev = vec![0usize; query_folded_len + 1];
+    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys (reusing three DP rows
+    // so digraph substitutions `th`/`hw`/`ae` <-> 1 char also cost 1 edit).
+    let mut typo_truncated = false;
+    if typos && query_folded_len >= 4 {
+        let max_edits: usize = if query_folded_len >= 8 { 2 } else { 1 };
+        let mut row_m2 = vec![0usize; query_folded_len + 1];
+        let mut row_m1 = vec![0usize; query_folded_len + 1];
         let mut curr = vec![0usize; query_folded_len + 1];
         let mut key_chars = Vec::with_capacity(64);
         let mut stream = pack.fst_lemma().stream();
+        let mut typo_scanned = 0usize;
         while let Some((key_bytes, offset)) = stream.next() {
+            typo_scanned += 1;
+            if typo_scanned > MAX_TYPO_KEY_SCAN {
+                typo_truncated = true;
+                break;
+            }
             let Ok(key_str) = std::str::from_utf8(key_bytes) else {
                 continue;
             };
-            // Cheap byte-length lower bound: each char is at most 4 UTF-8 bytes, and for ASCII
-            // folded keys byte length equals char count.
-            if key_bytes.len().saturating_mul(1) + max_edits < query_folded_len {
+            // Cheap byte-length lower bound: each char is at least 1 UTF-8 byte.
+            if key_bytes.len() + max_edits < query_folded_len {
                 continue;
             }
             if key_str == folded {
@@ -387,9 +388,14 @@ fn search_headwords(
             if key_chars.len().abs_diff(query_folded_len) > max_edits {
                 continue;
             }
-            let Some(dist) =
-                bounded_levenshtein(&key_chars, &folded_chars, max_edits, &mut prev, &mut curr)
-            else {
+            let Some(dist) = bounded_levenshtein(
+                &key_chars,
+                &folded_chars,
+                max_edits,
+                &mut row_m2,
+                &mut row_m1,
+                &mut curr,
+            ) else {
                 continue;
             };
             if dist == 0 || dist > max_edits {
@@ -412,7 +418,7 @@ fn search_headwords(
         }
     }
 
-    prefix_truncated
+    prefix_truncated || typo_truncated
 }
 
 fn search_forms(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, CandidateMatch>) {
@@ -628,23 +634,38 @@ fn default_gloss_preview(view: &crate::pack::EntryView<'_>) -> String {
         .unwrap_or_default()
 }
 
+const fn is_folded_digraph(c0: char, c1: char) -> bool {
+    matches!((c0, c1), ('t', 'h') | ('h', 'w') | ('a', 'e'))
+}
+
 fn bounded_levenshtein(
     a: &[char],
     b: &[char],
     max_edits: usize,
-    prev: &mut [usize],
+    row_m2: &mut [usize],
+    row_m1: &mut [usize],
     curr: &mut [usize],
 ) -> Option<usize> {
     let m = b.len();
-    for (j, slot) in prev[..=m].iter_mut().enumerate() {
+    for (j, slot) in row_m1[..=m].iter_mut().enumerate() {
         *slot = j;
     }
+    row_m2[..=m].copy_from_slice(&row_m1[..=m]);
+
     for (i, &ac) in a.iter().enumerate() {
         curr[0] = i + 1;
         let mut row_min = curr[0];
+        let a_digraph = i >= 1 && is_folded_digraph(a[i - 1], ac);
+
         for (j, &bc) in b.iter().enumerate() {
             let cost = usize::from(ac != bc);
-            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            let mut val = (row_m1[j + 1] + 1).min(curr[j] + 1).min(row_m1[j] + cost);
+            if a_digraph {
+                val = val.min(row_m2[j] + 1);
+            }
+            if j >= 1 && is_folded_digraph(b[j - 1], bc) {
+                val = val.min(row_m1[j - 1] + 1);
+            }
             curr[j + 1] = val;
             if val < row_min {
                 row_min = val;
@@ -653,9 +674,10 @@ fn bounded_levenshtein(
         if row_min > max_edits {
             return None;
         }
-        prev[..=m].copy_from_slice(&curr[..=m]);
+        row_m2[..=m].copy_from_slice(&row_m1[..=m]);
+        row_m1[..=m].copy_from_slice(&curr[..=m]);
     }
-    (prev[m] <= max_edits).then_some(prev[m])
+    (row_m1[m] <= max_edits).then_some(row_m1[m])
 }
 
 impl Pack {

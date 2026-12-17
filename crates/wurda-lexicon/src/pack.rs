@@ -30,6 +30,14 @@ pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
 const MAX_REDIRECT_HOPS: usize = 8;
 
 #[derive(Debug, Clone)]
+pub(crate) enum RedirectLookupError {
+    NotFound,
+    Retired,
+    Cycle(String),
+    DepthExceeded,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ArcSpan {
     bytes: Arc<[u8]>,
     start: usize,
@@ -477,32 +485,39 @@ impl Pack {
         Ok(out)
     }
 
-    pub(crate) fn resolve_lookup_index(&self, id: &str) -> Result<u32, PackError> {
+    pub(crate) fn resolve_lookup_outcome(&self, id: &str) -> Result<u32, RedirectLookupError> {
         let mut current = id.to_owned();
         let mut visited: BTreeSet<String> = BTreeSet::new();
         for _ in 0..MAX_REDIRECT_HOPS {
             if !visited.insert(current.clone()) {
-                return Err(PackError::Archive(format!(
-                    "redirect cycle detected at '{current}'"
-                )));
+                return Err(RedirectLookupError::Cycle(current));
             }
             match self.resolve(&current) {
                 Resolution::Found { entry_index } => return Ok(entry_index),
                 Resolution::Redirected { to } => {
                     if visited.contains(&to) {
-                        return Err(PackError::Archive(format!(
-                            "redirect cycle detected at '{to}'"
-                        )));
+                        return Err(RedirectLookupError::Cycle(to));
                     }
                     current = to;
                 }
-                Resolution::Retired => return Err(PackError::Retired),
-                Resolution::NotFound => return Err(PackError::NotFound),
+                Resolution::Retired => return Err(RedirectLookupError::Retired),
+                Resolution::NotFound => return Err(RedirectLookupError::NotFound),
             }
         }
-        Err(PackError::Archive(
-            "redirect chain exceeded maximum hop depth".to_owned(),
-        ))
+        Err(RedirectLookupError::DepthExceeded)
+    }
+
+    pub(crate) fn resolve_lookup_index(&self, id: &str) -> Result<u32, PackError> {
+        self.resolve_lookup_outcome(id).map_err(|err| match err {
+            RedirectLookupError::NotFound => PackError::NotFound,
+            RedirectLookupError::Retired => PackError::Retired,
+            RedirectLookupError::Cycle(at) => {
+                PackError::Archive(format!("redirect cycle detected at '{at}'"))
+            }
+            RedirectLookupError::DepthExceeded => {
+                PackError::Archive("redirect chain exceeded maximum hop depth".to_owned())
+            }
+        })
     }
 
     pub(crate) const fn fst_lemma(&self) -> &fst::Map<ArcSpan> {

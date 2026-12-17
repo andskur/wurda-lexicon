@@ -1,6 +1,6 @@
 //! Attribution-preserving etymology, cognate, and descendant tree walks over [`Pack`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::error::PackError;
@@ -8,7 +8,7 @@ use crate::model::{
     ArchivedDescendantNode, ArchivedEtymologyLink, EntryRef, EtymologyLink, EtymologyRelation,
     ReviewRecord, ReviewStatus, SourceRef, StringId,
 };
-use crate::pack::{EtymologyView, Pack, deserialize_archived};
+use crate::pack::{EtymologyView, Pack, RedirectLookupError, deserialize_archived};
 
 /// Hard maximum traversal depth for [`Pack::walk_etymology`].
 pub const MAX_ETYMOLOGY_WALK_DEPTH: u8 = 16;
@@ -18,6 +18,9 @@ pub const MAX_ETYMOLOGY_WALK_NODES: usize = 256;
 
 /// Hard maximum total descendant reflex nodes expanded across one [`Pack::walk_etymology`].
 pub const MAX_ETYMOLOGY_WALK_DESCENDANTS: usize = 256;
+
+/// Hard maximum descendant reflex nodes expanded for a single [`EtymologyStep`] in [`Pack::walk_etymology`].
+pub const MAX_STEP_DESCENDANTS: usize = 64;
 
 /// Hard maximum nesting depth permitted when reconstructing a descendant reflex tree.
 pub const MAX_DESCENDANT_TREE_DEPTH: usize = 64;
@@ -185,20 +188,22 @@ impl Pack {
 
     /// Walks etymology links, cognates, and descendant trees starting at `id`.
     ///
-    /// Follows ID redirects cleanly, detects cycles on the active traversal path without
-    /// misclassifying DAG diamonds, bounds depth to `max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH)`,
-    /// visited entries to [`MAX_ETYMOLOGY_WALK_NODES`], and expanded descendant reflex nodes to
-    /// [`MAX_ETYMOLOGY_WALK_DESCENDANTS`], and preserves full source/review attribution.
+    /// Follows ID redirects cleanly, runs 3-color DFS cycle detection across the visited
+    /// subgraph so cross-branch cycles set `cycle_detected = true` without misclassifying DAG
+    /// diamonds, bounds depth to `max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH)`, visited entries to
+    /// [`MAX_ETYMOLOGY_WALK_NODES`], per-step descendants to [`MAX_STEP_DESCENDANTS`], and total
+    /// expanded descendants to [`MAX_ETYMOLOGY_WALK_DESCENDANTS`].
     pub fn walk_etymology(&self, id: &str, max_depth: u8) -> Result<EtymologyWalk, PackError> {
         let root_idx = self.resolve_lookup_index(id)?;
         let effective_max_depth = max_depth.min(MAX_ETYMOLOGY_WALK_DEPTH);
 
         let mut enqueued: BTreeSet<u32> = BTreeSet::new();
         enqueued.insert(root_idx);
-        let mut queue: VecDeque<(u32, u8, Option<EtymologyRelation>, Vec<u32>)> = VecDeque::new();
-        queue.push_back((root_idx, 0, None, vec![root_idx]));
+        let mut queue: VecDeque<(u32, u8, Option<EtymologyRelation>)> = VecDeque::new();
+        queue.push_back((root_idx, 0, None));
 
         let mut steps = Vec::new();
+        let mut edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut cognates = Vec::new();
         type CognateKey = (String, Option<String>, Option<String>, Option<String>);
         let mut seen_cognates: BTreeSet<CognateKey> = BTreeSet::new();
@@ -206,7 +211,7 @@ impl Pack {
         let mut truncated = false;
         let mut cycle_detected = false;
 
-        while let Some((entry_idx, depth, via_relation, path)) = queue.pop_front() {
+        while let Some((entry_idx, depth, via_relation)) = queue.pop_front() {
             if steps.len() >= MAX_ETYMOLOGY_WALK_NODES {
                 truncated = true;
                 break;
@@ -221,15 +226,19 @@ impl Pack {
             let archived_etym = etym_view.archived();
             let text = archived_etym.text.as_ref().map(|s| s.as_str().to_owned());
             let links = self.resolve_archived_links(archived_etym.links.as_slice())?;
+            let mut step_budget = remaining_descendants.min(MAX_STEP_DESCENDANTS);
+            let before_step = step_budget;
             let (descendants_vec, desc_truncated) = self.build_archived_descendants_tree_bounded(
                 archived_etym.descendants.as_slice(),
-                &mut remaining_descendants,
+                &mut step_budget,
             )?;
+            remaining_descendants -= before_step - step_budget;
             if desc_truncated {
                 truncated = true;
             }
             let descendants: Arc<[ResolvedDescendant]> = Arc::from(descendants_vec);
 
+            let out_targets = edges.entry(entry_idx).or_default();
             for link in &links {
                 if link.relation == EtymologyRelation::Cognate {
                     let dedup_key = (
@@ -243,23 +252,19 @@ impl Pack {
                     }
                 }
                 if let Some(target_id) = &link.target_id {
-                    match self.resolve_lookup_index(target_id) {
+                    match self.resolve_lookup_outcome(target_id) {
                         Ok(target_idx) => {
-                            if path.contains(&target_idx) {
-                                cycle_detected = true;
-                            } else if !enqueued.contains(&target_idx) {
+                            out_targets.push(target_idx);
+                            if !enqueued.contains(&target_idx) {
                                 if depth < effective_max_depth {
                                     if enqueued.len() >= MAX_ETYMOLOGY_WALK_NODES {
                                         truncated = true;
                                     } else {
                                         enqueued.insert(target_idx);
-                                        let mut next_path = path.clone();
-                                        next_path.push(target_idx);
                                         queue.push_back((
                                             target_idx,
                                             depth + 1,
                                             Some(link.relation),
-                                            next_path,
                                         ));
                                     }
                                 } else {
@@ -267,11 +272,10 @@ impl Pack {
                                 }
                             }
                         }
-                        Err(PackError::NotFound | PackError::Retired) => {}
-                        Err(PackError::Archive(msg)) if msg.contains("redirect") => {
+                        Err(RedirectLookupError::NotFound | RedirectLookupError::Retired) => {}
+                        Err(RedirectLookupError::Cycle(_) | RedirectLookupError::DepthExceeded) => {
                             cycle_detected = true;
                         }
-                        Err(other) => return Err(other),
                     }
                 }
             }
@@ -284,6 +288,10 @@ impl Pack {
                 links,
                 descendants,
             });
+        }
+
+        if !cycle_detected && has_directed_cycle(root_idx, &edges) {
+            cycle_detected = true;
         }
 
         let root = steps
@@ -430,13 +438,58 @@ impl<'a> EtymologyView<'a> {
             .resolve_archived_links(self.archived().links.as_slice())
     }
 
-    /// Reconstructs the nested descendant reflex tree with resolved source and review strings.
+    /// Reconstructs up to [`MAX_ETYMOLOGY_WALK_DESCENDANTS`] nested descendant reflex nodes
+    /// with resolved source and review strings. Use [`EtymologyView::descendants_tree_bounded`]
+    /// to detect truncation or specify a custom node cap.
     pub fn descendants_tree(&self) -> Result<Vec<ResolvedDescendant>, PackError> {
-        let mut unlimited = usize::MAX;
-        let (roots, _) = self.pack().build_archived_descendants_tree_bounded(
-            self.archived().descendants.as_slice(),
-            &mut unlimited,
-        )?;
+        let (roots, _) = self.descendants_tree_bounded(MAX_ETYMOLOGY_WALK_DESCENDANTS)?;
         Ok(roots)
     }
+
+    /// Reconstructs nested descendant reflex nodes up to `max_nodes`, returning `(tree, truncated)`.
+    pub fn descendants_tree_bounded(
+        &self,
+        max_nodes: usize,
+    ) -> Result<(Vec<ResolvedDescendant>, bool), PackError> {
+        let mut budget = max_nodes;
+        self.pack().build_archived_descendants_tree_bounded(
+            self.archived().descendants.as_slice(),
+            &mut budget,
+        )
+    }
+}
+
+fn has_directed_cycle(root: u32, edges: &BTreeMap<u32, Vec<u32>>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        Gray,
+        Black,
+    }
+
+    let mut colors: BTreeMap<u32, Color> = BTreeMap::new();
+    let mut stack: Vec<(u32, usize)> = vec![(root, 0)];
+    colors.insert(root, Color::Gray);
+
+    while let Some((node, next_idx)) = stack.pop() {
+        let neighbors = edges.get(&node).map(Vec::as_slice).unwrap_or(&[]);
+        if next_idx < neighbors.len() {
+            stack.push((node, next_idx + 1));
+            let target = neighbors[next_idx];
+            match colors.get(&target) {
+                Some(Color::Gray) => return true,
+                Some(Color::Black) => {}
+                None => {
+                    if edges.contains_key(&target) {
+                        colors.insert(target, Color::Gray);
+                        stack.push((target, 0));
+                    } else {
+                        colors.insert(target, Color::Black);
+                    }
+                }
+            }
+        } else {
+            colors.insert(node, Color::Black);
+        }
+    }
+    false
 }

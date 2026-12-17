@@ -10,9 +10,10 @@ use std::time::Instant;
 
 use wurda_lexicon::{
     AffixKind, EntryRef, EtymologyRelation, FormOrigin, Gender, HitKind, MAX_DESCENDANT_TREE_DEPTH,
-    MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MatchKind, Pack, PackError,
-    PackSource, Pos, Position, RedirectRecord, RedirectTarget, Resolution, ResolvedSource,
-    ReviewStatus, SearchMode, SearchQuery, fold_term,
+    MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MAX_STEP_DESCENDANTS,
+    MatchKind, Pack, PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget,
+    Resolution, ResolvedDescendant, ResolvedSource, ReviewStatus, SearchMode, SearchQuery,
+    fold_term,
 };
 use wurda_lexicon_builder::{
     BuildMode, BuildRequest, DataRepoLayout, DescendantInput, EntryInput, EtymologyInput,
@@ -310,6 +311,87 @@ fn build_fixture_pack() -> Pack {
         vec![],
         None,
     );
+    let hwat = make_entry(
+        "gem-pro/hwat-1",
+        "ƕat",
+        Pos::Pron,
+        vec![("s1", vec!["what"])],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        None,
+    );
+
+    // Cross-branch 2-cycle: cb_a -> {cb_b, cb_c}, cb_b -> cb_c, cb_c -> cb_b.
+    let cb_b = make_entry(
+        "gem-pro/cb-b-1",
+        "cbb",
+        Pos::Noun,
+        vec![("s1", vec!["b"])],
+        vec![],
+        vec![],
+        vec![EtymologyLinkInput {
+            relation: EtymologyRelation::Derived,
+            lang: "gem-pro".to_owned(),
+            term: Some("cbc".to_owned()),
+            gloss: None,
+            target_id: Some("gem-pro/cb-c-1".to_owned()),
+            source: src_work("antonsen-2002", "p. 3"),
+            review: rev_reviewed(),
+        }],
+        vec![],
+        None,
+    );
+    let cb_c = make_entry(
+        "gem-pro/cb-c-1",
+        "cbc",
+        Pos::Noun,
+        vec![("s1", vec!["c"])],
+        vec![],
+        vec![],
+        vec![EtymologyLinkInput {
+            relation: EtymologyRelation::Derived,
+            lang: "gem-pro".to_owned(),
+            term: Some("cbb".to_owned()),
+            gloss: None,
+            target_id: Some("gem-pro/cb-b-1".to_owned()),
+            source: src_work("antonsen-2002", "p. 3"),
+            review: rev_reviewed(),
+        }],
+        vec![],
+        None,
+    );
+    let cb_a = make_entry(
+        "gem-pro/cb-a-1",
+        "cba",
+        Pos::Noun,
+        vec![("s1", vec!["a"])],
+        vec![],
+        vec![],
+        vec![
+            EtymologyLinkInput {
+                relation: EtymologyRelation::Derived,
+                lang: "gem-pro".to_owned(),
+                term: Some("cbb".to_owned()),
+                gloss: None,
+                target_id: Some("gem-pro/cb-b-1".to_owned()),
+                source: src_work("antonsen-2002", "p. 3"),
+                review: rev_reviewed(),
+            },
+            EtymologyLinkInput {
+                relation: EtymologyRelation::Derived,
+                lang: "gem-pro".to_owned(),
+                term: Some("cbc".to_owned()),
+                gloss: None,
+                target_id: Some("gem-pro/cb-c-1".to_owned()),
+                source: src_work("antonsen-2002", "p. 3"),
+                review: rev_reviewed(),
+            },
+        ],
+        vec![],
+        None,
+    );
 
     let d_join = make_entry(
         "gem-pro/diamond-join-1",
@@ -411,6 +493,9 @@ fn build_fixture_pack() -> Pack {
         },
         entries: vec![
             berry,
+            cb_a,
+            cb_b,
+            cb_c,
             d_join,
             d_left,
             d_right,
@@ -418,6 +503,7 @@ fn build_fixture_pack() -> Pack {
             horse,
             house,
             hlewa,
+            hwat,
             cafe,
             king,
             mekijaz,
@@ -572,15 +658,39 @@ fn search_headword_gloss_form_typos_and_ranking() {
     assert_eq!(typo1.hits[0].score, 500);
     assert_eq!(typo1.hits[0].matched, MatchKind::HeadwordTypo(1));
 
-    // Pre-expansion character count threshold:
-    // - 3-char "þur" folds to 4-char "thur" (prefix only, 0 edits -> "þuz" does NOT match "þur")
-    let pre3 = pack.search(&SearchQuery::new("þuz")).expect("3 pre-chars");
-    assert!(pre3.hits.is_empty());
-    // - 7-char "þuresoz" allows 1 edit (NOT 2 edits), so 2-edit "þurisaz" must not match!
-    let pre7 = pack
+    // Same-space folded length threshold & digraph substitution:
+    // - Both "þurisaz" and "thurisaz" have folded length 8 (2 edits) and score 1000 on exact;
+    // - "durisaz" (7 folded chars -> 1 edit) matches "þurisaz" via cost-1 digraph substitution ("th" <-> "d");
+    // - Both "ƕat" and "hwat" have folded length 4 (1 edit), so "hwax" / "ƕax" both match "ƕat" at 1 edit!
+    for q in ["þurisaz", "thurisaz"] {
+        let res = pack.search(&SearchQuery::new(q)).expect("exact thurisaz");
+        assert_eq!(res.hits[0].entry.id, "gem-pro/thurisaz-1");
+        assert_eq!(res.hits[0].score, 1000);
+    }
+    let durisaz = pack
+        .search(&SearchQuery::new("durisaz"))
+        .expect("1-edit digraph durisaz");
+    assert_eq!(durisaz.hits[0].entry.id, "gem-pro/thurisaz-1");
+    assert_eq!(durisaz.hits[0].score, 500);
+    assert_eq!(durisaz.hits[0].matched, MatchKind::HeadwordTypo(1));
+    for q in ["ƕat", "hwat"] {
+        let res = pack.search(&SearchQuery::new(q)).expect("exact hwat");
+        assert_eq!(res.hits[0].entry.id, "gem-pro/hwat-1");
+        assert_eq!(res.hits[0].score, 1000);
+    }
+    for q in ["ƕax", "hwax"] {
+        let res = pack.search(&SearchQuery::new(q)).expect("1-edit hwat");
+        assert_eq!(res.hits[0].entry.id, "gem-pro/hwat-1");
+        assert_eq!(res.hits[0].score, 500);
+        assert_eq!(res.hits[0].matched, MatchKind::HeadwordTypo(1));
+    }
+
+    // 7-char "swerxaz" gets 1 edit (NOT 2), whereas 8-char "þuresoz" / "thuresoz" / "thurasiz" get 2 edits!
+    let typo2_thorn = pack
         .search(&SearchQuery::new("þuresoz"))
-        .expect("7 pre-chars");
-    assert!(pre7.hits.is_empty());
+        .expect("8 folded chars allows 2 edits");
+    assert_eq!(typo2_thorn.hits[0].entry.id, "gem-pro/thurisaz-1");
+    assert_eq!(typo2_thorn.hits[0].matched, MatchKind::HeadwordTypo(2));
 
     // < 4 chars disables typos ("hle" does not typo-match "hlewaz" when 3 chars, only prefix).
     let short_no_typo = pack
@@ -771,6 +881,15 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
     assert!(!diamond.cycle_detected, "DAG diamond must not report cycle");
     assert_eq!(diamond.steps.len(), 4);
 
+    // Cross-branch 2-cycle (cb_a -> {cb_b, cb_c}, cb_b <-> cb_c) MUST detect cycle!
+    let cross_cycle = pack
+        .walk_etymology("gem-pro/cb-a-1", 4)
+        .expect("cross-branch cycle walk");
+    assert!(
+        cross_cycle.cycle_detected,
+        "cross-branch cycle cb_b <-> cb_c must be detected"
+    );
+
     // Verify bounded descendant cap (MAX_ETYMOLOGY_WALK_DESCENDANTS = 256) and max depth guard (64).
     let mut wide_desc = Vec::new();
     for i in 0..300 {
@@ -847,7 +966,17 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
         .walk_etymology("gem-pro/wide-1", 4)
         .expect("wide walk");
     assert!(wide_walk.truncated);
-    assert_eq!(wide_walk.descendants.len(), MAX_ETYMOLOGY_WALK_DESCENDANTS);
+    assert_eq!(
+        count_descendants(&wide_walk.descendants),
+        MAX_STEP_DESCENDANTS
+    );
+    let (tree_256, tree_trunc) = wd_pack
+        .etymology("gem-pro/wide-1")
+        .expect("wide etym")
+        .descendants_tree_bounded(MAX_ETYMOLOGY_WALK_DESCENDANTS)
+        .expect("bounded descendants_tree");
+    assert!(tree_trunc);
+    assert_eq!(count_descendants(&tree_256), MAX_ETYMOLOGY_WALK_DESCENDANTS);
     let deep_err = wd_pack
         .etymology("gem-pro/deep-1")
         .expect("deep etym")
@@ -856,8 +985,15 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
     assert_eq!(deep_err.code(), "pack_archive");
 }
 
+fn count_descendants(nodes: &[ResolvedDescendant]) -> usize {
+    nodes
+        .iter()
+        .map(|n| 1 + count_descendants(&n.children))
+        .sum()
+}
+
 #[test]
-#[ignore = "set WURDA_GEM_PRO_EXTRACT and WURDA_DATA_DIR to verify SF-382 queries and latencies on the real PGmc pack"]
+#[ignore = "run with `--release`: set WURDA_GEM_PRO_EXTRACT and WURDA_DATA_DIR to verify SF-382 queries and latencies on the real PGmc pack"]
 fn real_gem_pro_pack_reader_and_speed_budgets() {
     let Some(extract_os) = std::env::var_os("WURDA_GEM_PRO_EXTRACT") else {
         eprintln!("skipping: WURDA_GEM_PRO_EXTRACT not set");
@@ -995,17 +1131,14 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
             .is_empty()
     );
 
-    // Adversarial worst-case query latency tests (64 x þ, 64-char ASCII) within 10 ms budget.
+    // Adversarial worst-case query latency tests (64 x þ, 64-char ASCII) within 10 ms budget,
+    // plus same-space folded typo / digraph checks ("þurisaz", "thurisaz", "durisaz", "ƕat", "hwat").
     let thorn_64 = "þ".repeat(64);
     let t_thorn = Instant::now();
     let _ = pack
         .search(&SearchQuery::new(&thorn_64))
         .expect("64 x þ search");
     let thorn_elapsed = t_thorn.elapsed();
-    assert!(
-        thorn_elapsed.as_millis() <= 10,
-        "64 x þ search took {thorn_elapsed:?}"
-    );
 
     let ascii_64 = "a".repeat(64);
     let t_ascii = Instant::now();
@@ -1013,10 +1146,45 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
         .search(&SearchQuery::new(&ascii_64))
         .expect("64-char ASCII search");
     let ascii_elapsed = t_ascii.elapsed();
-    assert!(
-        ascii_elapsed.as_millis() <= 10,
-        "64-char ASCII search took {ascii_elapsed:?}"
+
+    assert_eq!(
+        pack.search(&SearchQuery::new("durisaz"))
+            .expect("durisaz")
+            .hits[0]
+            .entry
+            .lemma,
+        "þurisaz"
     );
+    assert_eq!(
+        pack.search(&SearchQuery::new("þurisaz"))
+            .expect("þurisaz")
+            .hits[0]
+            .entry
+            .lemma,
+        "þurisaz"
+    );
+    assert_eq!(
+        pack.search(&SearchQuery::new("thurisaz"))
+            .expect("thurisaz")
+            .hits[0]
+            .entry
+            .lemma,
+        "þurisaz"
+    );
+    let hwat_by_lig = pack.search(&SearchQuery::new("ƕat")).expect("ƕat");
+    let hwat_by_asc = pack.search(&SearchQuery::new("hwat")).expect("hwat");
+    assert_eq!(hwat_by_lig.hits[0].entry.lemma, "hwat");
+    assert_eq!(hwat_by_asc.hits[0].entry.lemma, "hwat");
+    assert_eq!(hwat_by_lig.hits[0].entry.id, hwat_by_asc.hits[0].entry.id);
+    // 1-edit typo consistency: both "ƕax" and "hwax" have 4 folded chars (1 edit) and match "hwat".
+    let hvax = pack.search(&SearchQuery::new("ƕax")).expect("ƕax");
+    let hwax = pack.search(&SearchQuery::new("hwax")).expect("hwax");
+    assert!(
+        hvax.hits
+            .iter()
+            .any(|h| h.entry.lemma == "hwat" && h.matched == MatchKind::HeadwordTypo(1))
+    );
+    assert_eq!(hvax.hits[0].entry.id, hwax.hits[0].entry.id);
 
     // Done-when 4: etymology walk on real *swerdą and high-descendant *erþō (`ertho-2`),
     // plus DAG diamonds vs cyclic graphs.
@@ -1034,24 +1202,55 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
         .expect("walk ertho-2");
     let ertho_elapsed = t_ertho.elapsed();
     assert!(ertho.truncated);
-    assert!(ertho.descendants.len() <= MAX_ETYMOLOGY_WALK_DESCENDANTS);
+    let ertho_total_desc = count_descendants(&ertho.descendants);
+    assert!(ertho_total_desc <= MAX_ETYMOLOGY_WALK_DESCENDANTS);
+    assert!(ertho_total_desc <= MAX_STEP_DESCENDANTS);
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(sword_elapsed.as_millis() <= 10);
+        assert!(q_plain_elapsed.as_millis() <= 10);
+        assert!(typo1_elapsed.as_millis() <= 10);
+        assert!(typo2_elapsed.as_millis() <= 10);
+        assert!(
+            thorn_elapsed.as_millis() <= 10,
+            "64 x þ search took {thorn_elapsed:?}"
+        );
+        assert!(
+            ascii_elapsed.as_millis() <= 10,
+            "64-char ASCII search took {ascii_elapsed:?}"
+        );
+        assert!(
+            ertho_elapsed.as_millis() <= 10,
+            "ertho-2 bounded walk took {ertho_elapsed:?}"
+        );
+    }
+
+    let guto = pack.walk_etymology("gem-pro/guto-1", 8).expect("guto-1");
+    let steuraz = pack
+        .walk_etymology("gem-pro/steuraz-1", 8)
+        .expect("steuraz-1");
+    let fanja = pack.walk_etymology("gem-pro/fanja-1", 8).expect("fanja-1");
+    let funhtijaz = pack
+        .walk_etymology("gem-pro/funhtijaz-1", 8)
+        .expect("funhtijaz-1");
+    assert!(!guto.cycle_detected, "guto-1 DAG diamond must not cycle");
     assert!(
-        ertho_elapsed.as_millis() <= 10,
-        "ertho-2 bounded walk took {ertho_elapsed:?}"
+        !steuraz.cycle_detected,
+        "steuraz-1 DAG diamond must not cycle"
+    );
+    assert!(fanja.cycle_detected, "fanja-1 real cycle must be detected");
+    assert!(
+        funhtijaz.cycle_detected,
+        "funhtijaz-1 real cycle must be detected"
+    );
+    assert!(
+        guto.steps.iter().skip(1).any(|s| !s.descendants.is_empty()),
+        "per-step descendant cap must preserve ancestor descendants on guto-1"
     );
 
-    assert!(sword_elapsed.as_millis() <= 10);
-    assert!(q_plain_elapsed.as_millis() <= 10);
-    assert!(typo1_elapsed.as_millis() <= 10);
-    assert!(typo2_elapsed.as_millis() <= 10);
-
-    let guto = pack.walk_etymology("gem-pro/guto-1", 8).ok();
-    let steuraz = pack.walk_etymology("gem-pro/steuraz-1", 8).ok();
-    let fanja = pack.walk_etymology("gem-pro/fanja-1", 8).ok();
-    let funhtijaz = pack.walk_etymology("gem-pro/funhtijaz-1", 8).ok();
-
     eprintln!(
-        "REAL READER BENCHMARK: open={:?}, verify={:?}, search_sword={:?} (hits={}), search_swerda={:?}, typo1_swerdx={:?}, typo2_thurasiz={:?}, thorn64={:?}, ascii64={:?}, walk_swerda={:?}, walk_ertho2={:?} (desc={}), guto_cycle={:?}, steuraz_cycle={:?}, fanja_cycle={:?}, funhtijaz_cycle={:?}",
+        "REAL READER BENCHMARK: open={:?}, verify={:?}, search_sword={:?} (hits={}), search_swerda={:?}, typo1_swerdx={:?}, typo2_thurasiz={:?}, thorn64={:?}, ascii64={:?}, walk_swerda={:?}, walk_ertho2={:?} (desc_nodes={}), guto_cycle={}, steuraz_cycle={}, fanja_cycle={}, funhtijaz_cycle={}",
         open_elapsed,
         verify_elapsed,
         sword_elapsed,
@@ -1063,10 +1262,10 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
         ascii_elapsed,
         walk_elapsed,
         ertho_elapsed,
-        ertho.descendants.len(),
-        guto.map(|w| w.cycle_detected),
-        steuraz.map(|w| w.cycle_detected),
-        fanja.map(|w| w.cycle_detected),
-        funhtijaz.map(|w| w.cycle_detected),
+        ertho_total_desc,
+        guto.cycle_detected,
+        steuraz.cycle_detected,
+        fanja.cycle_detected,
+        funhtijaz.cycle_detected,
     );
 }
