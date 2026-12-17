@@ -4,12 +4,18 @@
 //! Wurda Lexicon pack format, entry model, and pure Rust reader.
 
 pub mod error;
+pub mod etymology;
 pub mod format;
 pub mod manifest;
 pub mod model;
 pub mod pack;
+pub mod search;
 
 pub use error::PackError;
+pub use etymology::{
+    EtymologyStep, EtymologyWalk, MAX_ETYMOLOGY_WALK_DEPTH, MAX_ETYMOLOGY_WALK_NODES,
+    ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
+};
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,
     SECTION_ALIGNMENT, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -27,6 +33,10 @@ pub use model::{
     WorkSource,
 };
 pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
+pub use search::{
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MatchKind, SearchHit, SearchMode, SearchQuery,
+    SearchResults,
+};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {
