@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Lexicon pack format and pure Rust reader for Wurda"
 
 [dependencies]
-fst = { workspace = true, features = ["levenshtein"] }
+fst.workspace = true
 postcard.workspace = true
 rkyv.workspace = true
 serde.workspace = true

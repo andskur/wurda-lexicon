@@ -11,11 +11,12 @@ use wurda_lexicon::format::{
     fold_term,
 };
 use wurda_lexicon::{
-    AffixKind, DescendantLink, EntryEtymology, EntryForms, EntryRecord, EtymologyLink,
-    EtymologyRelation, FormOrigin, FormOverride, FormRow, Gender, Gloss, LEMMA_POSTING_SLOT,
-    NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta,
-    PackSource, Pos, Position, RedirectRecord, RedirectsSection, ReviewRecord, ReviewStatus, Sense,
-    SourceRef, StringId, WiktionaryForm,
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymologyLink,
+    EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, InscriptionSource,
+    LEMMA_POSTING_SLOT, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackError,
+    PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord, RedirectsSection,
+    ReviewRecord, ReviewStatus, Sense, SourceRef, StringId, WiktionaryForm, WiktionarySource,
+    WorkSource,
 };
 
 /// Errors produced when validating and writing a lexicon pack.
@@ -31,7 +32,12 @@ pub enum WriterError {
 
     /// Empty entry identifier or lemma where a non-empty value is required.
     #[error("invalid entry {id}: {reason}")]
-    InvalidEntry { id: String, reason: String },
+    InvalidEntry {
+        /// Identifier of the offending entry, or empty if pack-level.
+        id: String,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
 
     /// Failed to serialize a record with rkyv.
     #[error("rkyv serialization failed: {0}")]
@@ -53,16 +59,25 @@ pub enum WriterError {
 /// High-level source citation input using plain strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceInput {
+    /// Fact imported from an English Wiktionary page dump.
     Wiktionary {
+        /// Wiktionary page title.
         page: String,
+        /// Canonical Wiktionary page URL.
         url: String,
+        /// Wiktionary dump date string.
         dump_date: String,
     },
+    /// Fact cited from a scholarly work listed in `works.yaml`.
     Work {
+        /// Work key to intern into `STRINGS`.
         work: String,
+        /// Page, section, or entry locator inside the work.
         locator: String,
     },
+    /// Fact attested in an inscription from the corpus.
     Inscription {
+        /// Inscription identifier to intern into `STRINGS`.
         inscription: String,
     },
 }
@@ -70,134 +85,222 @@ pub enum SourceInput {
 /// High-level review metadata input using plain strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewInput {
+    /// Review status of the fact or entry.
     pub status: ReviewStatus,
+    /// Optional reviewer key to intern into `STRINGS`.
     pub by: Option<String>,
+    /// Optional ISO-8601 review date string.
     pub date: Option<String>,
+}
+
+/// High-level fact input pairing a value with its source and review state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactInput<T> {
+    /// Underlying fact value.
+    pub value: T,
+    /// Source citation justifying this fact.
+    pub source: SourceInput,
+    /// Review metadata for this fact.
+    pub review: ReviewInput,
 }
 
 /// High-level gloss input using plain strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlossInput {
+    /// Language code to intern into `STRINGS`.
     pub lang: String,
+    /// Gloss text in that language.
     pub text: String,
+    /// Source citation for this gloss.
     pub source: SourceInput,
+    /// Review metadata for this gloss.
     pub review: ReviewInput,
 }
 
 /// High-level sense input using plain strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SenseInput {
+    /// Stable sense identifier within the entry.
     pub id: String,
+    /// Ordered glosses attached to this sense.
     pub glosses: Vec<GlossInput>,
+    /// Usage or semantic tags to intern into `STRINGS`.
     pub tags: Vec<String>,
 }
 
 /// High-level morphological override input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormOverrideInput {
+    /// Override behavior kind.
     pub kind: OverrideKind,
+    /// Morphological slot identifier to intern into `STRINGS`.
     pub slot: String,
+    /// Override form text, or `None` for defective slots.
     pub form: Option<String>,
+    /// Source citation justifying this override.
+    pub source: SourceInput,
+    /// Review metadata for this override.
+    pub review: ReviewInput,
 }
 
 /// High-level name and name-element input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameInput {
+    /// Whether this entry is a full name or a name element.
     pub kind: NameKind,
+    /// Attested compounding positions for name elements.
     pub positions: Vec<Position>,
+    /// Compounding stem form used when combining elements.
     pub compounding_stem: Option<String>,
+    /// Grammatical gender imposed by this name element.
     pub gender: Option<Gender>,
+    /// Source citations attesting this name data.
     pub sources: Vec<SourceInput>,
+    /// Review metadata for this name data.
+    pub review: ReviewInput,
 }
 
 /// High-level Wiktionary form input kept for builder comparisons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WiktionaryFormInput {
+    /// Morphological slot identifier to intern into `STRINGS`.
     pub slot: String,
+    /// Inflected form text from Wiktionary.
     pub form: String,
 }
 
 /// High-level inflected form row input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormInput {
+    /// Morphological slot identifier to intern into `STRINGS`.
     pub slot: String,
+    /// Inflected form text.
     pub form: String,
+    /// Provenance of this form row.
     pub origin: FormOrigin,
+    /// Rune keys spelling this form across configured pairings.
     pub rune_keys: Vec<String>,
 }
 
 /// High-level etymology link input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EtymologyLinkInput {
+    /// Etymological relationship kind.
     pub relation: EtymologyRelation,
+    /// Language code to intern into `STRINGS`.
     pub lang: String,
+    /// Linked term text.
     pub term: String,
+    /// Optional gloss of the linked term.
     pub gloss: Option<String>,
+    /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
+    /// Optional source citation for this link.
     pub source: Option<SourceInput>,
+    /// Optional review metadata for this link.
     pub review: Option<ReviewInput>,
 }
 
-/// High-level descendant link input.
+/// High-level tree node for descendant reflexes of an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescendantInput {
+    /// Language code to intern into `STRINGS`.
     pub lang: String,
+    /// Reflex term in the descendant language.
     pub term: String,
+    /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
+    /// Whether this descendant link is marked uncertain.
     pub uncertain: bool,
+    /// Optional source citation for this descendant node.
     pub source: Option<SourceInput>,
+    /// Optional review metadata for this descendant node.
     pub review: Option<ReviewInput>,
+    /// Nested child reflexes derived from this descendant node.
+    pub children: Vec<DescendantInput>,
 }
 
 /// High-level etymology section input for one entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EtymologyInput {
+    /// Optional prose etymology summary.
     pub text: Option<String>,
+    /// Ancestor, donor, and cognate etymology links.
     pub links: Vec<EtymologyLinkInput>,
+    /// Root nodes of the descendant tree.
     pub descendants: Vec<DescendantInput>,
 }
 
 /// Full entry payload supplied to [`PackWriter::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryInput {
+    /// Stable entry identifier.
     pub id: String,
+    /// Language code to intern into `STRINGS`.
     pub lang: String,
+    /// Headword lemma in Wiktionary notation without the leading asterisk, NFC.
     pub lemma: String,
+    /// Universal Dependencies part of speech.
     pub pos: Pos,
+    /// Optional affix kind when `pos` is [`Pos::X`].
     pub affix: Option<AffixKind>,
-    pub gender: Option<Gender>,
-    pub class: Option<String>,
-    pub stems: Vec<String>,
+    /// Optional grammatical gender fact.
+    pub gender: Option<FactInput<Gender>>,
+    /// Optional Morphology inflection class ID fact.
+    pub class: Option<FactInput<String>>,
+    /// Optional principal-part stems fact.
+    pub stems: Option<FactInput<Vec<String>>>,
+    /// Per-slot morphological overrides.
     pub overrides: Vec<FormOverrideInput>,
+    /// Ordered senses for this entry.
     pub senses: Vec<SenseInput>,
+    /// Optional name or name-element metadata.
     pub name: Option<NameInput>,
+    /// Wiktionary table forms retained for builder comparison.
     pub wiktionary_forms: Vec<WiktionaryFormInput>,
+    /// Rune keys spelling the entry lemma across configured script pairings.
     pub rune_keys: Vec<String>,
+    /// Entry-level source citations.
     pub sources: Vec<SourceInput>,
+    /// Entry-level review state.
     pub review: ReviewInput,
+    /// Packed inflected form rows.
     pub forms: Vec<FormInput>,
+    /// Entry etymology prose, links, and descendant tree.
     pub etymology: EtymologyInput,
 }
 
 /// Metadata input supplied to [`PackWriter::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackMetaInput {
+    /// Release data version string (for example `"2027.01.15-1"`).
     pub data_version: String,
+    /// Language codes included in this pack.
     pub languages: Vec<String>,
+    /// Upstream and curated sources carried by this pack.
     pub sources: Vec<PackSource>,
+    /// Combined data licence string.
     pub licence: String,
+    /// Combined attribution text shipped with the pack.
     pub attribution: String,
+    /// Builder crate version string used to produce the pack.
     pub builder_version: String,
+    /// Optional Alphabet rule pack identifier/version.
     pub alphabet_rule_pack: Option<String>,
+    /// Optional Morphology table pack identifier/version.
     pub morphology_table_pack: Option<String>,
+    /// Orthography major versions used to build rune keys, keyed by pairing ID.
     pub orthography_majors: BTreeMap<String, u16>,
 }
 
 /// Complete input needed to build a deterministic `.wpk` lexicon pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackInput {
+    /// Pack metadata (counts are computed automatically by [`PackWriter::write`]).
     pub meta: PackMetaInput,
+    /// Active entries to pack (sorted deterministically by `id`).
     pub entries: Vec<EntryInput>,
+    /// Historical ID redirects and retirements (sorted deterministically by `old_id`).
     pub redirects: Vec<RedirectRecord>,
 }
 
@@ -229,18 +332,18 @@ impl StringInterner {
                 page,
                 url,
                 dump_date,
-            } => SourceRef::Wiktionary {
+            } => SourceRef::Wiktionary(WiktionarySource {
                 page: page.clone(),
                 url: url.clone(),
                 dump_date: dump_date.clone(),
-            },
-            SourceInput::Work { work, locator } => SourceRef::Work {
+            }),
+            SourceInput::Work { work, locator } => SourceRef::Work(WorkSource {
                 work: self.intern(work)?,
                 locator: locator.clone(),
-            },
-            SourceInput::Inscription { inscription } => SourceRef::Inscription {
+            }),
+            SourceInput::Inscription { inscription } => SourceRef::Inscription(InscriptionSource {
                 inscription: self.intern(inscription)?,
-            },
+            }),
         })
     }
 
@@ -348,9 +451,6 @@ impl PackWriter {
             counts.etymology_links = counts
                 .etymology_links
                 .saturating_add(entry.etymology.links.len() as u32);
-            counts.descendants = counts
-                .descendants
-                .saturating_add(entry.etymology.descendants.len() as u32);
 
             for (sense_idx, sense) in entry.senses.iter().enumerate() {
                 let first_sense_flag = u32::from(sense_idx == 0);
@@ -388,6 +488,9 @@ impl PackWriter {
             form_blobs.push(serialize_rkyv(&forms)?);
 
             let etym = convert_etymology(&mut interner, &entry.etymology)?;
+            counts.descendants = counts
+                .descendants
+                .saturating_add(etym.descendants.len() as u32);
             etym_blobs.push(serialize_rkyv(&etym)?);
         }
 
@@ -493,10 +596,38 @@ fn convert_entry(
     input: &EntryInput,
 ) -> Result<EntryRecord, WriterError> {
     let lang = interner.intern(&input.lang)?;
+    let gender = input
+        .gender
+        .as_ref()
+        .map(|fact| {
+            Ok::<Fact<Gender>, WriterError>(Fact {
+                value: fact.value,
+                source: interner.intern_source(&fact.source)?,
+                review: interner.intern_review(&fact.review)?,
+            })
+        })
+        .transpose()?;
     let class = input
         .class
-        .as_deref()
-        .map(|c| interner.intern(c))
+        .as_ref()
+        .map(|fact| {
+            Ok::<Fact<StringId>, WriterError>(Fact {
+                value: interner.intern(&fact.value)?,
+                source: interner.intern_source(&fact.source)?,
+                review: interner.intern_review(&fact.review)?,
+            })
+        })
+        .transpose()?;
+    let stems = input
+        .stems
+        .as_ref()
+        .map(|fact| {
+            Ok::<Fact<Vec<String>>, WriterError>(Fact {
+                value: fact.value.clone(),
+                source: interner.intern_source(&fact.source)?,
+                review: interner.intern_review(&fact.review)?,
+            })
+        })
         .transpose()?;
 
     let mut overrides = Vec::with_capacity(input.overrides.len());
@@ -505,6 +636,8 @@ fn convert_entry(
             kind: ov.kind,
             slot: interner.intern(&ov.slot)?,
             form: ov.form.clone(),
+            source: interner.intern_source(&ov.source)?,
+            review: interner.intern_review(&ov.review)?,
         });
     }
 
@@ -541,6 +674,7 @@ fn convert_entry(
             compounding_stem: n.compounding_stem.clone(),
             gender: n.gender,
             sources,
+            review: interner.intern_review(&n.review)?,
         })
     } else {
         None
@@ -567,9 +701,9 @@ fn convert_entry(
         lemma: input.lemma.clone(),
         pos: input.pos,
         affix: input.affix,
-        gender: input.gender,
+        gender,
         class,
-        stems: input.stems.clone(),
+        stems,
         overrides,
         senses,
         name,
@@ -651,24 +785,9 @@ fn convert_etymology(
         });
     }
 
-    let mut descendants = Vec::with_capacity(input.descendants.len());
-    for d in &input.descendants {
-        descendants.push(DescendantLink {
-            lang: interner.intern(&d.lang)?,
-            term: d.term.clone(),
-            target_id: d.target_id.clone(),
-            uncertain: d.uncertain,
-            source: d
-                .source
-                .as_ref()
-                .map(|s| interner.intern_source(s))
-                .transpose()?,
-            review: d
-                .review
-                .as_ref()
-                .map(|r| interner.intern_review(r))
-                .transpose()?,
-        });
+    let mut descendants = Vec::new();
+    for root in &input.descendants {
+        flatten_descendant(interner, root, None, &mut descendants)?;
     }
 
     Ok(EntryEtymology {
@@ -676,6 +795,39 @@ fn convert_etymology(
         links,
         descendants,
     })
+}
+
+fn flatten_descendant(
+    interner: &mut StringInterner,
+    node: &DescendantInput,
+    parent_index: Option<u32>,
+    out: &mut Vec<DescendantNode>,
+) -> Result<(), WriterError> {
+    let self_index = u32::try_from(out.len()).map_err(|_| WriterError::InvalidEntry {
+        id: String::new(),
+        reason: "descendant tree exceeded u32 capacity".to_owned(),
+    })?;
+    out.push(DescendantNode {
+        parent_index,
+        lang: interner.intern(&node.lang)?,
+        term: node.term.clone(),
+        target_id: node.target_id.clone(),
+        uncertain: node.uncertain,
+        source: node
+            .source
+            .as_ref()
+            .map(|s| interner.intern_source(s))
+            .transpose()?,
+        review: node
+            .review
+            .as_ref()
+            .map(|r| interner.intern_review(r))
+            .transpose()?,
+    });
+    for child in &node.children {
+        flatten_descendant(interner, child, Some(self_index), out)?;
+    }
+    Ok(())
 }
 
 fn serialize_rkyv<T>(value: &T) -> Result<Vec<u8>, WriterError>

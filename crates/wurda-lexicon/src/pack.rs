@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use fst::Streamer;
 use rkyv::Portable;
 use rkyv::api::high::{HighDeserializer, HighValidator};
 use rkyv::bytecheck::CheckBytes;
@@ -12,13 +13,15 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PackError;
 use crate::format::{
-    PackHeader, Posting, SectionEntry, SectionKind, decode_postings, fold_term, indexed_blob_slice,
-    string_table_get, validate_indexed_blobs, validate_postings_section, validate_string_table,
+    HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind,
+    decode_postings, fold_term, indexed_blob_slice, string_table_get, validate_indexed_blobs,
+    validate_postings_section, validate_string_table,
 };
 use crate::model::{
     ArchivedEntryEtymology, ArchivedEntryForms, ArchivedEntryRecord, ArchivedNamesSection,
-    ArchivedPos, ArchivedRedirectTarget, ArchivedRedirectsSection, EntryEtymology, EntryForms,
-    EntryRecord, EntryRef, FormHit, FormOrigin, PackMeta, Pos, Position, Resolution, StringId,
+    ArchivedPos, ArchivedRedirectsSection, EntryEtymology, EntryForms, EntryRecord, EntryRef,
+    FormHit, FormOrigin, HitKind, NamesSection, PackMeta, Pos, Position, RedirectRecord,
+    RedirectTarget, RedirectsSection, Resolution, StringId,
 };
 
 /// Sentinel `secondary` posting value indicating a lemma-level rune key.
@@ -55,16 +58,16 @@ pub struct Pack {
     bytes: Arc<[u8]>,
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    meta_range: Range<usize>,
     strings_range: Range<usize>,
     entries_range: Range<usize>,
     forms_range: Range<usize>,
     postings_range: Range<usize>,
-    names_range: Range<usize>,
     etym_range: Range<usize>,
-    redirects_range: Range<usize>,
     meta: PackMeta,
     entry_count: u32,
+    names_first: Vec<u32>,
+    names_second: Vec<u32>,
+    redirects: Vec<RedirectRecord>,
     fst_id: fst::Map<ArcSpan>,
     fst_lemma: fst::Map<ArcSpan>,
     fst_form: fst::Map<ArcSpan>,
@@ -75,22 +78,23 @@ pub struct Pack {
 impl Pack {
     /// Opens and validates a lexicon pack from an immutable shared byte buffer.
     ///
-    /// Validates header magic, format major version, section alignment and
-    /// bounds, metadata, string table, archived records, and FST headers.
-    /// Unknown section kinds are preserved for [`Pack::verify`] and otherwise
-    /// ignored so minor format additions stay backwards-compatible.
+    /// Validates header magic, format major version, header and section flags,
+    /// reserved header bytes, section alignment and bounds, metadata, string
+    /// table, archived records (including acyclic descendant trees), sorted
+    /// redirects, postings, and FST checksums and index bounds. Unknown section
+    /// kinds are preserved for [`Pack::verify`] and otherwise ignored so minor
+    /// format additions stay backwards-compatible.
     pub fn open(bytes: Arc<[u8]>) -> Result<Self, PackError> {
         let header = PackHeader::decode(&bytes)?;
-        let table_end = crate::format::HEADER_SIZE
-            + (header.section_count as usize) * crate::format::SECTION_ENTRY_SIZE;
+        let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
         let mut sections = Vec::with_capacity(header.section_count as usize);
         let mut known_ranges: [Option<Range<usize>>; 13] = Default::default();
 
         for i in 0..header.section_count as usize {
-            let off = crate::format::HEADER_SIZE + i * crate::format::SECTION_ENTRY_SIZE;
+            let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
             let entry = SectionEntry::decode(
-                &bytes[off..off + crate::format::SECTION_ENTRY_SIZE],
+                &bytes[off..off + SECTION_ENTRY_SIZE],
                 table_end,
                 bytes.len(),
             )?;
@@ -131,10 +135,10 @@ impl Pack {
         let etym_range = take_range(SectionKind::Etym)?;
         let redirects_range = take_range(SectionKind::Redirects)?;
 
-        let meta: PackMeta = postcard::from_bytes(&bytes[meta_range.clone()])
-            .map_err(|err| PackError::Archive(format!("META decode failed: {err}")))?;
+        let meta: PackMeta = postcard::from_bytes(&bytes[meta_range])
+            .map_err(|_| PackError::Archive("META postcard decode failed".to_owned()))?;
 
-        let _string_count = validate_string_table(&bytes[strings_range.clone()])?;
+        validate_string_table(&bytes[strings_range.clone()])?;
 
         let entry_count = validate_indexed_blobs(&bytes[entries_range.clone()], |slice| {
             access_archived::<ArchivedEntryRecord>(slice).map(|_| ())
@@ -143,7 +147,17 @@ impl Pack {
             access_archived::<ArchivedEntryForms>(slice).map(|_| ())
         })?;
         let etym_count = validate_indexed_blobs(&bytes[etym_range.clone()], |slice| {
-            access_archived::<ArchivedEntryEtymology>(slice).map(|_| ())
+            let etym = access_archived::<ArchivedEntryEtymology>(slice)?;
+            for (idx, node) in etym.descendants.iter().enumerate() {
+                if let Some(parent) = node.parent_index.as_ref()
+                    && parent.to_native() >= idx as u32
+                {
+                    return Err(PackError::Archive(
+                        "ETYM descendant parent_index is not strictly pre-order".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
         })?;
         if forms_count != entry_count || etym_count != entry_count {
             return Err(PackError::Archive(
@@ -151,48 +165,69 @@ impl Pack {
             ));
         }
 
-        let names = access_archived::<ArchivedNamesSection>(&bytes[names_range.clone()])?;
-        for idx in names
+        let archived_names = access_archived::<ArchivedNamesSection>(&bytes[names_range])?;
+        let names: NamesSection = deserialize_archived::<NamesSection>(archived_names)?;
+        for &idx in names
             .first_position
             .iter()
             .chain(names.second_position.iter())
         {
-            if idx.to_native() >= entry_count {
+            if idx >= entry_count {
                 return Err(PackError::Archive(
                     "NAMES section contains out-of-range entry index".to_owned(),
                 ));
             }
         }
 
-        let _redirects =
-            access_archived::<ArchivedRedirectsSection>(&bytes[redirects_range.clone()])?;
-        validate_postings_section(&bytes[postings_range.clone()])?;
+        let archived_redirects =
+            access_archived::<ArchivedRedirectsSection>(&bytes[redirects_range])?;
+        let redirects_section: RedirectsSection =
+            deserialize_archived::<RedirectsSection>(archived_redirects)?;
+        for pair in redirects_section.records.windows(2) {
+            if pair[0].old_id >= pair[1].old_id {
+                return Err(PackError::Archive(
+                    "REDIRECTS section is not strictly sorted".to_owned(),
+                ));
+            }
+        }
+
+        let postings_slice = &bytes[postings_range.clone()];
+        validate_postings_section(postings_slice, entry_count)?;
 
         let open_fst = |range: Range<usize>| -> Result<fst::Map<ArcSpan>, PackError> {
-            fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
-                .map_err(|err| PackError::Archive(format!("invalid FST section: {err}")))
+            let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
+                .map_err(|_| PackError::Archive("invalid FST header or footer".to_owned()))?;
+            map.as_fst()
+                .verify()
+                .map_err(|_| PackError::Archive("FST checksum verification failed".to_owned()))?;
+            Ok(map)
         };
 
         let fst_id = open_fst(fst_id_range)?;
+        validate_fst_id(&fst_id, entry_count)?;
+
         let fst_lemma = open_fst(fst_lemma_range)?;
         let fst_form = open_fst(fst_form_range)?;
         let fst_gloss = open_fst(fst_gloss_range)?;
         let fst_runekey = open_fst(fst_runekey_range)?;
+        for fst_map in [&fst_lemma, &fst_form, &fst_gloss, &fst_runekey] {
+            validate_posting_fst(fst_map, postings_slice)?;
+        }
 
         Ok(Self {
             bytes,
             header,
             sections,
-            meta_range,
             strings_range,
             entries_range,
             forms_range,
             postings_range,
-            names_range,
             etym_range,
-            redirects_range,
             meta,
             entry_count,
+            names_first: names.first_position,
+            names_second: names.second_position,
+            redirects: redirects_section.records,
             fst_id,
             fst_lemma,
             fst_form,
@@ -203,13 +238,10 @@ impl Pack {
 
     /// Verifies the SHA-256 digest of every section in the section directory.
     pub fn verify(&self) -> Result<(), PackError> {
-        let mut meta_digest = [0u8; 32];
-        let _ = &self.meta_range;
         for section in &self.sections {
             let range = section.byte_range()?;
             let digest = Sha256::digest(&self.bytes[range]);
-            meta_digest.copy_from_slice(&digest);
-            if meta_digest != section.sha256 {
+            if digest.as_slice() != section.sha256 {
                 return Err(PackError::HashMismatch {
                     section_kind: section.kind_raw,
                 });
@@ -252,17 +284,13 @@ impl Pack {
             return Resolution::Found { entry_index };
         }
 
-        if let Ok(redirects) =
-            access_archived::<ArchivedRedirectsSection>(&self.bytes[self.redirects_range.clone()])
-            && let Ok(pos) = redirects
-                .records
-                .binary_search_by(|rec| rec.old_id.as_str().cmp(id))
+        if let Ok(pos) = self
+            .redirects
+            .binary_search_by(|rec| rec.old_id.as_str().cmp(id))
         {
-            return match &redirects.records[pos].target {
-                ArchivedRedirectTarget::Redirect(to) => Resolution::Redirected {
-                    to: to.as_str().to_owned(),
-                },
-                ArchivedRedirectTarget::Retired => Resolution::Retired,
+            return match &self.redirects[pos].target {
+                RedirectTarget::Redirect(to) => Resolution::Redirected { to: to.clone() },
+                RedirectTarget::Retired => Resolution::Retired,
             };
         }
 
@@ -309,19 +337,16 @@ impl Pack {
     }
 
     /// Lists all name element entries attested for the given compounding position.
+    ///
+    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn name_elements(&self, position: Position) -> Vec<EntryRef> {
-        let Ok(names) =
-            access_archived::<ArchivedNamesSection>(&self.bytes[self.names_range.clone()])
-        else {
-            return Vec::new();
-        };
         let indices = match position {
-            Position::First => &names.first_position,
-            Position::Second => &names.second_position,
+            Position::First => &self.names_first,
+            Position::Second => &self.names_second,
         };
         let mut out = Vec::with_capacity(indices.len());
-        for idx in indices.iter() {
-            if let Some(view) = self.entry_by_index(idx.to_native()) {
+        for &idx in indices {
+            if let Some(view) = self.entry_by_index(idx) {
                 out.push(view.to_ref());
             }
         }
@@ -329,6 +354,8 @@ impl Pack {
     }
 
     /// Finds entries whose folded lemma matches `lemma` deterministically.
+    ///
+    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
         let Some(offset) = self.fst_lemma.get(&folded) else {
@@ -346,14 +373,17 @@ impl Pack {
         }
         out.sort_by(|a, b| {
             a.lemma
-                .len()
-                .cmp(&b.lemma.len())
+                .chars()
+                .count()
+                .cmp(&b.lemma.chars().count())
                 .then_with(|| a.id.cmp(&b.id))
         });
         out
     }
 
     /// Finds entries that inflect to `form` (matched after folding).
+    ///
+    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_form(&self, form: &str) -> Vec<FormHit> {
         let folded = fold_term(form);
         let Some(offset) = self.fst_form.get(&folded) else {
@@ -363,6 +393,8 @@ impl Pack {
     }
 
     /// Finds entries or inflected forms matching the exact `key` in `FST_RUNEKEY`.
+    ///
+    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn by_rune_key(&self, key: &str) -> Vec<FormHit> {
         let Some(offset) = self.fst_runekey.get(key) else {
             return Vec::new();
@@ -371,12 +403,58 @@ impl Pack {
     }
 
     /// Returns raw postings for a lowercased English gloss word from `FST_GLOSS`.
+    ///
+    /// Note: final public reader search and lookup semantics will be finalized in SF-382.
     pub fn gloss_postings(&self, word: &str) -> Vec<Posting> {
         let lowered = word.to_lowercase();
         let Some(offset) = self.fst_gloss.get(&lowered) else {
             return Vec::new();
         };
         self.read_postings(offset)
+    }
+
+    /// Returns all `(id, entry_index)` pairs stored in `FST_ID` in sorted key order.
+    pub fn id_index_entries(&self) -> Result<Vec<(String, u32)>, PackError> {
+        let mut out = Vec::new();
+        let mut stream = self.fst_id.stream();
+        while let Some((key, val)) = stream.next() {
+            let key_str = std::str::from_utf8(key)
+                .map_err(|_| PackError::Archive("invalid UTF-8 key in FST_ID".to_owned()))?;
+            let idx = u32::try_from(val)
+                .map_err(|_| PackError::Archive("FST_ID entry index exceeds u32".to_owned()))?;
+            out.push((key_str.to_owned(), idx));
+        }
+        Ok(out)
+    }
+
+    /// Returns all `(key, postings)` entries stored in a posting-backed FST section.
+    pub fn index_postings(
+        &self,
+        kind: SectionKind,
+    ) -> Result<Vec<(String, Vec<Posting>)>, PackError> {
+        let fst_map = match kind {
+            SectionKind::FstLemma => &self.fst_lemma,
+            SectionKind::FstForm => &self.fst_form,
+            SectionKind::FstGloss => &self.fst_gloss,
+            SectionKind::FstRunekey => &self.fst_runekey,
+            _ => {
+                return Err(PackError::Bounds(format!(
+                    "section {} is not a posting-backed FST",
+                    kind.as_u32()
+                )));
+            }
+        };
+        let mut out = Vec::new();
+        let mut stream = fst_map.stream();
+        while let Some((key, offset)) = stream.next() {
+            let key_str = std::str::from_utf8(key)
+                .map_err(|_| PackError::Archive("invalid UTF-8 key in FST".to_owned()))?;
+            let off = usize::try_from(offset)
+                .map_err(|_| PackError::Archive("posting offset exceeds usize".to_owned()))?;
+            let postings = decode_postings(&self.bytes[self.postings_range.clone()], off)?;
+            out.push((key_str.to_owned(), postings));
+        }
+        Ok(out)
     }
 
     fn resolve_final_index(&self, id: &str) -> Option<u32> {
@@ -406,11 +484,11 @@ impl Pack {
             };
             let entry_ref = entry_view.to_ref();
             if p.secondary == LEMMA_POSTING_SLOT {
+                let lemma = entry_ref.lemma.clone();
                 out.push(FormHit {
-                    form: entry_ref.lemma.clone(),
-                    slot: "lemma".to_owned(),
-                    origin: FormOrigin::Generated,
                     entry: entry_ref,
+                    form: lemma,
+                    kind: HitKind::Lemma,
                 });
                 continue;
             }
@@ -420,27 +498,36 @@ impl Pack {
             let Some(row) = forms_view.archived().rows.get(p.secondary as usize) else {
                 continue;
             };
-            let slot = self
-                .string(StringId(row.slot.0.to_native()))
-                .unwrap_or_default()
-                .to_owned();
-            let origin =
-                deserialize_archived::<FormOrigin>(&row.origin).unwrap_or(FormOrigin::Generated);
+            let Some(slot) = self.string(StringId(row.slot.0.to_native())) else {
+                continue;
+            };
+            let Ok(origin) = deserialize_archived::<FormOrigin>(&row.origin) else {
+                continue;
+            };
             out.push(FormHit {
                 entry: entry_ref,
                 form: row.form.as_str().to_owned(),
-                slot,
-                origin,
+                kind: HitKind::Form {
+                    slot: slot.to_owned(),
+                    origin,
+                },
             });
         }
         out.sort_by(|a, b| {
             a.entry
                 .id
                 .cmp(&b.entry.id)
-                .then_with(|| a.slot.cmp(&b.slot))
+                .then_with(|| hit_kind_key(&a.kind).cmp(&hit_kind_key(&b.kind)))
                 .then_with(|| a.form.cmp(&b.form))
         });
         out
+    }
+}
+
+fn hit_kind_key(kind: &HitKind) -> (u8, &str) {
+    match kind {
+        HitKind::Lemma => (0, ""),
+        HitKind::Form { slot, .. } => (1, slot.as_str()),
     }
 }
 
@@ -482,7 +569,7 @@ impl<'a> EntryView<'a> {
         self.record
             .class
             .as_ref()
-            .and_then(|id| self.pack.string(StringId(id.0.to_native())))
+            .and_then(|fact| self.pack.string(StringId(fact.value.0.to_native())))
     }
 
     /// Deserializes this entry view into an owned [`EntryRecord`].
@@ -564,11 +651,53 @@ fn check_non_overlapping(sections: &[SectionEntry]) -> Result<(), PackError> {
     Ok(())
 }
 
+fn validate_fst_id(fst_id: &fst::Map<ArcSpan>, entry_count: u32) -> Result<(), PackError> {
+    let mut stream = fst_id.stream();
+    while let Some((key, val)) = stream.next() {
+        if std::str::from_utf8(key).is_err() {
+            return Err(PackError::Archive("invalid UTF-8 key in FST_ID".to_owned()));
+        }
+        let Ok(idx) = u32::try_from(val) else {
+            return Err(PackError::Archive(
+                "FST_ID entry index exceeds u32".to_owned(),
+            ));
+        };
+        if idx >= entry_count {
+            return Err(PackError::Archive(
+                "FST_ID entry index out of range".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_posting_fst(fst_map: &fst::Map<ArcSpan>, postings: &[u8]) -> Result<(), PackError> {
+    let mut stream = fst_map.stream();
+    while let Some((key, offset)) = stream.next() {
+        if std::str::from_utf8(key).is_err() {
+            return Err(PackError::Archive("invalid UTF-8 key in FST".to_owned()));
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Err(PackError::Archive(
+                "posting offset exceeds usize".to_owned(),
+            ));
+        };
+        if off >= postings.len() {
+            return Err(PackError::Archive(
+                "FST posting offset out of range".to_owned(),
+            ));
+        }
+        let _ = decode_postings(postings, off)?;
+    }
+    Ok(())
+}
+
 fn access_archived<A>(bytes: &[u8]) -> Result<&A, PackError>
 where
     A: Portable + for<'a> CheckBytes<HighValidator<'a, RkyvError>>,
 {
-    rkyv::access::<A, RkyvError>(bytes).map_err(|err| PackError::Archive(err.to_string()))
+    rkyv::access::<A, RkyvError>(bytes)
+        .map_err(|_| PackError::Archive("rkyv archive failed validation".to_owned()))
 }
 
 fn deserialize_archived<T>(archived: &T::Archived) -> Result<T, PackError>
@@ -576,7 +705,8 @@ where
     T: rkyv::Archive,
     T::Archived: rkyv::Deserialize<T, HighDeserializer<RkyvError>>,
 {
-    rkyv::deserialize::<T, RkyvError>(archived).map_err(|err| PackError::Archive(err.to_string()))
+    rkyv::deserialize::<T, RkyvError>(archived)
+        .map_err(|_| PackError::Archive("rkyv archive deserialization failed".to_owned()))
 }
 
 const fn pos_from_archived(pos: &ArchivedPos) -> Pos {
@@ -591,7 +721,6 @@ const fn pos_from_archived(pos: &ArchivedPos) -> Pos {
         ArchivedPos::Num => Pos::Num,
         ArchivedPos::Adp => Pos::Adp,
         ArchivedPos::Cconj => Pos::Cconj,
-        ArchivedPos::Sconj => Pos::Sconj,
         ArchivedPos::Part => Pos::Part,
         ArchivedPos::Intj => Pos::Intj,
         ArchivedPos::X => Pos::X,

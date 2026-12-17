@@ -4,15 +4,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+use wurda_lexicon::format::{Posting, align_up_16, fold_term};
 use wurda_lexicon::{
-    AffixKind, EtymologyRelation, FormOrigin, Gender, HEADER_SIZE, NameKind, OverrideKind, Pack,
-    PackError, PackHeader, PackSource, Pos, Position, RedirectRecord, RedirectTarget, Resolution,
-    ReviewStatus, SECTION_ENTRY_SIZE, SectionEntry, SectionKind,
+    AffixKind, EntryEtymology, EntryRecord, EtymologyRelation, FormOrigin, Gender, HEADER_SIZE,
+    HitKind, LEMMA_POSTING_SLOT, NameKind, OverrideKind, Pack, PackError, PackHeader, PackSource,
+    Pos, Position, RedirectRecord, RedirectTarget, Resolution, ReviewRecord, ReviewStatus,
+    SECTION_ENTRY_SIZE, SectionEntry, SectionKind, SourceRef,
 };
 use wurda_lexicon_builder::{
-    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FormInput, FormOverrideInput,
-    GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput, SenseInput,
-    SourceInput, WiktionaryFormInput, WriterError,
+    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
+    FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
+    SenseInput, SourceInput, WiktionaryFormInput, WriterError,
 };
 
 fn wiktionary_source(page: &str) -> SourceInput {
@@ -20,6 +22,14 @@ fn wiktionary_source(page: &str) -> SourceInput {
         page: page.to_owned(),
         url: format!("https://en.wiktionary.org/wiki/Reconstruction:Proto-Germanic/{page}"),
         dump_date: "2026-10-01".to_owned(),
+    }
+}
+
+fn imported_review() -> ReviewInput {
+    ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
     }
 }
 
@@ -52,9 +62,21 @@ fn sample_pack_input() -> PackInput {
                 lemma: "swerdą".to_owned(),
                 pos: Pos::Noun,
                 affix: None,
-                gender: Some(Gender::Neut),
-                class: Some("a-stem".to_owned()),
-                stems: vec![],
+                gender: Some(FactInput {
+                    value: Gender::Neut,
+                    source: wiktionary_source("swerdą"),
+                    review: ReviewInput {
+                        status: ReviewStatus::Verified,
+                        by: Some("expert-1".to_owned()),
+                        date: Some("2027-01-12".to_owned()),
+                    },
+                }),
+                class: Some(FactInput {
+                    value: "a-stem".to_owned(),
+                    source: wiktionary_source("swerdą"),
+                    review: imported_review(),
+                }),
+                stems: None,
                 overrides: vec![],
                 senses: vec![
                     SenseInput {
@@ -75,7 +97,7 @@ fn sample_pack_input() -> PackInput {
                         id: "s2".to_owned(),
                         glosses: vec![GlossInput {
                             lang: "en".to_owned(),
-                            text: "blade".to_owned(),
+                            text: "cutting blade".to_owned(),
                             source: SourceInput::Work {
                                 work: "kroonen-2013".to_owned(),
                                 locator: "p. 499".to_owned(),
@@ -124,15 +146,24 @@ fn sample_pack_input() -> PackInput {
                         gloss: Some("cutting tool".to_owned()),
                         target_id: None,
                         source: Some(wiktionary_source("swerdą")),
-                        review: None,
+                        review: Some(imported_review()),
                     }],
                     descendants: vec![DescendantInput {
                         lang: "non".to_owned(),
                         term: "sverð".to_owned(),
                         target_id: None,
                         uncertain: false,
-                        source: None,
-                        review: None,
+                        source: Some(wiktionary_source("swerdą")),
+                        review: Some(imported_review()),
+                        children: vec![DescendantInput {
+                            lang: "is".to_owned(),
+                            term: "sverð".to_owned(),
+                            target_id: None,
+                            uncertain: false,
+                            source: None,
+                            review: None,
+                            children: vec![],
+                        }],
                     }],
                 },
             },
@@ -142,9 +173,17 @@ fn sample_pack_input() -> PackInput {
                 lemma: "hildiz".to_owned(),
                 pos: Pos::Noun,
                 affix: None,
-                gender: Some(Gender::Fem),
-                class: Some("i-stem".to_owned()),
-                stems: vec![],
+                gender: Some(FactInput {
+                    value: Gender::Fem,
+                    source: wiktionary_source("hildiz"),
+                    review: imported_review(),
+                }),
+                class: Some(FactInput {
+                    value: "i-stem".to_owned(),
+                    source: wiktionary_source("hildiz"),
+                    review: imported_review(),
+                }),
+                stems: None,
                 overrides: vec![],
                 senses: vec![SenseInput {
                     id: "s1".to_owned(),
@@ -152,11 +191,7 @@ fn sample_pack_input() -> PackInput {
                         lang: "en".to_owned(),
                         text: "battle".to_owned(),
                         source: wiktionary_source("hildiz"),
-                        review: ReviewInput {
-                            status: ReviewStatus::Imported,
-                            by: None,
-                            date: None,
-                        },
+                        review: imported_review(),
                     }],
                     tags: vec![],
                 }],
@@ -168,6 +203,11 @@ fn sample_pack_input() -> PackInput {
                     sources: vec![SourceInput::Inscription {
                         inscription: "gallehus-horn".to_owned(),
                     }],
+                    review: ReviewInput {
+                        status: ReviewStatus::Reviewed,
+                        by: Some("andskur".to_owned()),
+                        date: Some("2027-01-10".to_owned()),
+                    },
                 }),
                 wiktionary_forms: vec![],
                 rune_keys: vec!["elder.h.i.l.d.i.z".to_owned()],
@@ -191,9 +231,17 @@ fn sample_pack_input() -> PackInput {
                 lemma: "gastiz".to_owned(),
                 pos: Pos::Noun,
                 affix: None,
-                gender: Some(Gender::Masc),
-                class: Some("i-stem".to_owned()),
-                stems: vec![],
+                gender: Some(FactInput {
+                    value: Gender::Masc,
+                    source: wiktionary_source("gastiz"),
+                    review: imported_review(),
+                }),
+                class: Some(FactInput {
+                    value: "i-stem".to_owned(),
+                    source: wiktionary_source("gastiz"),
+                    review: imported_review(),
+                }),
+                stems: None,
                 overrides: vec![],
                 senses: vec![SenseInput {
                     id: "s1".to_owned(),
@@ -201,11 +249,7 @@ fn sample_pack_input() -> PackInput {
                         lang: "en".to_owned(),
                         text: "guest".to_owned(),
                         source: wiktionary_source("gastiz"),
-                        review: ReviewInput {
-                            status: ReviewStatus::Imported,
-                            by: None,
-                            date: None,
-                        },
+                        review: imported_review(),
                     }],
                     tags: vec![],
                 }],
@@ -217,6 +261,11 @@ fn sample_pack_input() -> PackInput {
                     sources: vec![SourceInput::Inscription {
                         inscription: "gallehus-horn".to_owned(),
                     }],
+                    review: ReviewInput {
+                        status: ReviewStatus::Reviewed,
+                        by: Some("andskur".to_owned()),
+                        date: Some("2027-01-10".to_owned()),
+                    },
                 }),
                 wiktionary_forms: vec![],
                 rune_keys: vec![],
@@ -234,36 +283,68 @@ fn sample_pack_input() -> PackInput {
                 lang: "gem-pro".to_owned(),
                 lemma: "beraną".to_owned(),
                 pos: Pos::Verb,
-                affix: Some(AffixKind::Infix),
+                affix: None,
                 gender: None,
-                class: Some("strong-4".to_owned()),
-                stems: vec![
-                    "ber".to_owned(),
-                    "bar".to_owned(),
-                    "bēr".to_owned(),
-                    "bur".to_owned(),
-                ],
+                class: Some(FactInput {
+                    value: "strong-4".to_owned(),
+                    source: wiktionary_source("beraną"),
+                    review: imported_review(),
+                }),
+                stems: Some(FactInput {
+                    value: vec![
+                        "ber".to_owned(),
+                        "bar".to_owned(),
+                        "bēr".to_owned(),
+                        "bur".to_owned(),
+                    ],
+                    source: wiktionary_source("beraną"),
+                    review: imported_review(),
+                }),
                 overrides: vec![FormOverrideInput {
                     kind: OverrideKind::Form,
                     slot: "Pres.Ind.1Sg".to_owned(),
                     form: Some("berō".to_owned()),
+                    source: SourceInput::Work {
+                        work: "ringe-2006".to_owned(),
+                        locator: "p. 241".to_owned(),
+                    },
+                    review: ReviewInput {
+                        status: ReviewStatus::Reviewed,
+                        by: Some("andskur".to_owned()),
+                        date: Some("2027-01-11".to_owned()),
+                    },
                 }],
                 senses: vec![],
                 name: None,
                 wiktionary_forms: vec![],
                 rune_keys: vec![],
                 sources: vec![wiktionary_source("beraną")],
-                review: ReviewInput {
-                    status: ReviewStatus::Imported,
-                    by: None,
-                    date: None,
-                },
+                review: imported_review(),
                 forms: vec![FormInput {
                     slot: "Pres.Ind.1Sg".to_owned(),
                     form: "berō".to_owned(),
                     origin: FormOrigin::Overridden,
                     rune_keys: vec!["elder.b.e.r.o".to_owned()],
                 }],
+                etymology: EtymologyInput::default(),
+            },
+            EntryInput {
+                id: "gem-pro/ga-1".to_owned(),
+                lang: "gem-pro".to_owned(),
+                lemma: "ga-".to_owned(),
+                pos: Pos::X,
+                affix: Some(AffixKind::Prefix),
+                gender: None,
+                class: None,
+                stems: None,
+                overrides: vec![],
+                senses: vec![],
+                name: None,
+                wiktionary_forms: vec![],
+                rune_keys: vec![],
+                sources: vec![wiktionary_source("ga-")],
+                review: imported_review(),
+                forms: vec![],
                 etymology: EtymologyInput::default(),
             },
         ],
@@ -280,66 +361,600 @@ fn sample_pack_input() -> PackInput {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedSource {
+    Wiktionary {
+        page: String,
+        url: String,
+        dump_date: String,
+    },
+    Work {
+        work: String,
+        locator: String,
+    },
+    Inscription {
+        inscription: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedReview {
+    status: ReviewStatus,
+    by: Option<String>,
+    date: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedSense {
+    id: String,
+    glosses: Vec<(String, String, ResolvedSource, ResolvedReview)>,
+    tags: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedName {
+    kind: NameKind,
+    positions: Vec<Position>,
+    compounding_stem: Option<String>,
+    gender: Option<Gender>,
+    sources: Vec<ResolvedSource>,
+    review: ResolvedReview,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedEntry {
+    id: String,
+    lang: String,
+    lemma: String,
+    pos: Pos,
+    affix: Option<AffixKind>,
+    gender: Option<(Gender, ResolvedSource, ResolvedReview)>,
+    class: Option<(String, ResolvedSource, ResolvedReview)>,
+    stems: Option<(Vec<String>, ResolvedSource, ResolvedReview)>,
+    overrides: Vec<(
+        OverrideKind,
+        String,
+        Option<String>,
+        ResolvedSource,
+        ResolvedReview,
+    )>,
+    senses: Vec<ResolvedSense>,
+    name: Option<ResolvedName>,
+    wiktionary_forms: Vec<(String, String)>,
+    rune_keys: Vec<String>,
+    sources: Vec<ResolvedSource>,
+    review: ResolvedReview,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedEtymologyLink {
+    relation: EtymologyRelation,
+    lang: String,
+    term: String,
+    gloss: Option<String>,
+    target_id: Option<String>,
+    source: Option<ResolvedSource>,
+    review: Option<ResolvedReview>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedDescendant {
+    parent_index: Option<u32>,
+    lang: String,
+    term: String,
+    target_id: Option<String>,
+    uncertain: bool,
+    source: Option<ResolvedSource>,
+    review: Option<ResolvedReview>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedEtymology {
+    text: Option<String>,
+    links: Vec<ResolvedEtymologyLink>,
+    descendants: Vec<ResolvedDescendant>,
+}
+
+fn resolve_src_from_input(src: &SourceInput) -> ResolvedSource {
+    match src {
+        SourceInput::Wiktionary {
+            page,
+            url,
+            dump_date,
+        } => ResolvedSource::Wiktionary {
+            page: page.clone(),
+            url: url.clone(),
+            dump_date: dump_date.clone(),
+        },
+        SourceInput::Work { work, locator } => ResolvedSource::Work {
+            work: work.clone(),
+            locator: locator.clone(),
+        },
+        SourceInput::Inscription { inscription } => ResolvedSource::Inscription {
+            inscription: inscription.clone(),
+        },
+    }
+}
+
+fn resolve_rev_from_input(rev: &ReviewInput) -> ResolvedReview {
+    ResolvedReview {
+        status: rev.status,
+        by: rev.by.clone(),
+        date: rev.date.clone(),
+    }
+}
+
+fn resolve_src_from_pack(pack: &Pack, src: &SourceRef) -> ResolvedSource {
+    match src {
+        SourceRef::Wiktionary(w) => ResolvedSource::Wiktionary {
+            page: w.page.clone(),
+            url: w.url.clone(),
+            dump_date: w.dump_date.clone(),
+        },
+        SourceRef::Work(w) => ResolvedSource::Work {
+            work: pack.string(w.work).unwrap().to_owned(),
+            locator: w.locator.clone(),
+        },
+        SourceRef::Inscription(i) => ResolvedSource::Inscription {
+            inscription: pack.string(i.inscription).unwrap().to_owned(),
+        },
+    }
+}
+
+fn resolve_rev_from_pack(pack: &Pack, rev: &ReviewRecord) -> ResolvedReview {
+    ResolvedReview {
+        status: rev.status,
+        by: rev.by.map(|id| pack.string(id).unwrap().to_owned()),
+        date: rev.date.clone(),
+    }
+}
+
+fn expected_entry(input: &EntryInput) -> ResolvedEntry {
+    ResolvedEntry {
+        id: input.id.clone(),
+        lang: input.lang.clone(),
+        lemma: input.lemma.clone(),
+        pos: input.pos,
+        affix: input.affix,
+        gender: input.gender.as_ref().map(|f| {
+            (
+                f.value,
+                resolve_src_from_input(&f.source),
+                resolve_rev_from_input(&f.review),
+            )
+        }),
+        class: input.class.as_ref().map(|f| {
+            (
+                f.value.clone(),
+                resolve_src_from_input(&f.source),
+                resolve_rev_from_input(&f.review),
+            )
+        }),
+        stems: input.stems.as_ref().map(|f| {
+            (
+                f.value.clone(),
+                resolve_src_from_input(&f.source),
+                resolve_rev_from_input(&f.review),
+            )
+        }),
+        overrides: input
+            .overrides
+            .iter()
+            .map(|o| {
+                (
+                    o.kind,
+                    o.slot.clone(),
+                    o.form.clone(),
+                    resolve_src_from_input(&o.source),
+                    resolve_rev_from_input(&o.review),
+                )
+            })
+            .collect(),
+        senses: input
+            .senses
+            .iter()
+            .map(|s| ResolvedSense {
+                id: s.id.clone(),
+                glosses: s
+                    .glosses
+                    .iter()
+                    .map(|g| {
+                        (
+                            g.lang.clone(),
+                            g.text.clone(),
+                            resolve_src_from_input(&g.source),
+                            resolve_rev_from_input(&g.review),
+                        )
+                    })
+                    .collect(),
+                tags: s.tags.clone(),
+            })
+            .collect(),
+        name: input.name.as_ref().map(|n| ResolvedName {
+            kind: n.kind,
+            positions: n.positions.clone(),
+            compounding_stem: n.compounding_stem.clone(),
+            gender: n.gender,
+            sources: n.sources.iter().map(resolve_src_from_input).collect(),
+            review: resolve_rev_from_input(&n.review),
+        }),
+        wiktionary_forms: input
+            .wiktionary_forms
+            .iter()
+            .map(|w| (w.slot.clone(), w.form.clone()))
+            .collect(),
+        rune_keys: input.rune_keys.clone(),
+        sources: input.sources.iter().map(resolve_src_from_input).collect(),
+        review: resolve_rev_from_input(&input.review),
+    }
+}
+
+fn actual_entry(pack: &Pack, rec: &EntryRecord) -> ResolvedEntry {
+    ResolvedEntry {
+        id: rec.id.clone(),
+        lang: pack.string(rec.lang).unwrap().to_owned(),
+        lemma: rec.lemma.clone(),
+        pos: rec.pos,
+        affix: rec.affix,
+        gender: rec.gender.as_ref().map(|f| {
+            (
+                f.value,
+                resolve_src_from_pack(pack, &f.source),
+                resolve_rev_from_pack(pack, &f.review),
+            )
+        }),
+        class: rec.class.as_ref().map(|f| {
+            (
+                pack.string(f.value).unwrap().to_owned(),
+                resolve_src_from_pack(pack, &f.source),
+                resolve_rev_from_pack(pack, &f.review),
+            )
+        }),
+        stems: rec.stems.as_ref().map(|f| {
+            (
+                f.value.clone(),
+                resolve_src_from_pack(pack, &f.source),
+                resolve_rev_from_pack(pack, &f.review),
+            )
+        }),
+        overrides: rec
+            .overrides
+            .iter()
+            .map(|o| {
+                (
+                    o.kind,
+                    pack.string(o.slot).unwrap().to_owned(),
+                    o.form.clone(),
+                    resolve_src_from_pack(pack, &o.source),
+                    resolve_rev_from_pack(pack, &o.review),
+                )
+            })
+            .collect(),
+        senses: rec
+            .senses
+            .iter()
+            .map(|s| ResolvedSense {
+                id: s.id.clone(),
+                glosses: s
+                    .glosses
+                    .iter()
+                    .map(|g| {
+                        (
+                            pack.string(g.lang).unwrap().to_owned(),
+                            g.text.clone(),
+                            resolve_src_from_pack(pack, &g.source),
+                            resolve_rev_from_pack(pack, &g.review),
+                        )
+                    })
+                    .collect(),
+                tags: s
+                    .tags
+                    .iter()
+                    .map(|t| pack.string(*t).unwrap().to_owned())
+                    .collect(),
+            })
+            .collect(),
+        name: rec.name.as_ref().map(|n| ResolvedName {
+            kind: n.kind,
+            positions: n.positions.clone(),
+            compounding_stem: n.compounding_stem.clone(),
+            gender: n.gender,
+            sources: n
+                .sources
+                .iter()
+                .map(|s| resolve_src_from_pack(pack, s))
+                .collect(),
+            review: resolve_rev_from_pack(pack, &n.review),
+        }),
+        wiktionary_forms: rec
+            .wiktionary_forms
+            .iter()
+            .map(|w| (pack.string(w.slot).unwrap().to_owned(), w.form.clone()))
+            .collect(),
+        rune_keys: rec.rune_keys.clone(),
+        sources: rec
+            .sources
+            .iter()
+            .map(|s| resolve_src_from_pack(pack, s))
+            .collect(),
+        review: resolve_rev_from_pack(pack, &rec.review),
+    }
+}
+
+fn flatten_expected_descendants(
+    node: &DescendantInput,
+    parent_index: Option<u32>,
+    out: &mut Vec<ResolvedDescendant>,
+) {
+    let idx = out.len() as u32;
+    out.push(ResolvedDescendant {
+        parent_index,
+        lang: node.lang.clone(),
+        term: node.term.clone(),
+        target_id: node.target_id.clone(),
+        uncertain: node.uncertain,
+        source: node.source.as_ref().map(resolve_src_from_input),
+        review: node.review.as_ref().map(resolve_rev_from_input),
+    });
+    for child in &node.children {
+        flatten_expected_descendants(child, Some(idx), out);
+    }
+}
+
+fn expected_etymology(input: &EtymologyInput) -> ResolvedEtymology {
+    let mut descendants = Vec::new();
+    for root in &input.descendants {
+        flatten_expected_descendants(root, None, &mut descendants);
+    }
+    ResolvedEtymology {
+        text: input.text.clone(),
+        links: input
+            .links
+            .iter()
+            .map(|l| ResolvedEtymologyLink {
+                relation: l.relation,
+                lang: l.lang.clone(),
+                term: l.term.clone(),
+                gloss: l.gloss.clone(),
+                target_id: l.target_id.clone(),
+                source: l.source.as_ref().map(resolve_src_from_input),
+                review: l.review.as_ref().map(resolve_rev_from_input),
+            })
+            .collect(),
+        descendants,
+    }
+}
+
+fn actual_etymology(pack: &Pack, etym: &EntryEtymology) -> ResolvedEtymology {
+    ResolvedEtymology {
+        text: etym.text.clone(),
+        links: etym
+            .links
+            .iter()
+            .map(|l| ResolvedEtymologyLink {
+                relation: l.relation,
+                lang: pack.string(l.lang).unwrap().to_owned(),
+                term: l.term.clone(),
+                gloss: l.gloss.clone(),
+                target_id: l.target_id.clone(),
+                source: l.source.as_ref().map(|s| resolve_src_from_pack(pack, s)),
+                review: l.review.as_ref().map(|r| resolve_rev_from_pack(pack, r)),
+            })
+            .collect(),
+        descendants: etym
+            .descendants
+            .iter()
+            .map(|d| ResolvedDescendant {
+                parent_index: d.parent_index,
+                lang: pack.string(d.lang).unwrap().to_owned(),
+                term: d.term.clone(),
+                target_id: d.target_id.clone(),
+                uncertain: d.uncertain,
+                source: d.source.as_ref().map(|s| resolve_src_from_pack(pack, s)),
+                review: d.review.as_ref().map(|r| resolve_rev_from_pack(pack, r)),
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn round_trip_pack_is_deterministic_and_complete() {
     let input = sample_pack_input();
     let bytes1 = PackWriter::write(&input).expect("pack write should succeed");
-    let bytes2 = PackWriter::write(&input).expect("second pack write should succeed");
-    assert_eq!(bytes1, bytes2, "pack writer must be byte-identical");
+
+    // Shuffled entry and redirect order must produce byte-identical pack output.
+    let mut shuffled = input.clone();
+    shuffled.entries.reverse();
+    shuffled.redirects.reverse();
+    let bytes2 = PackWriter::write(&shuffled).expect("shuffled pack write should succeed");
+    assert_eq!(bytes1, bytes2, "pack writer must be deterministic");
 
     let pack = Pack::open(Arc::from(bytes1)).expect("pack open should succeed");
     pack.verify().expect("section hashes should verify");
 
     assert_eq!(pack.header().major, 1);
     assert_eq!(pack.header().minor, 0);
+    assert_eq!(pack.header().flags, 0);
     assert_eq!(pack.header().section_count, 13);
-    assert_eq!(pack.entry_count(), 4);
+    assert_eq!(pack.entry_count(), 5);
     for section in pack.sections() {
         assert_eq!(section.offset % 16, 0, "section must be 16-byte aligned");
+        assert_eq!(section.flags, 0);
     }
 
     let meta = pack.meta();
     assert_eq!(meta.data_version, "2027.01.15-1");
     assert_eq!(meta.licence, "CC BY-SA 4.0");
-    assert_eq!(meta.counts.entries, 4);
+    assert_eq!(meta.counts.entries, 5);
     assert_eq!(meta.counts.senses, 4);
     assert_eq!(meta.counts.forms, 4);
     assert_eq!(meta.counts.names, 2);
     assert_eq!(meta.counts.redirects, 2);
     assert_eq!(meta.counts.etymology_links, 1);
-    assert_eq!(meta.counts.descendants, 1);
+    assert_eq!(meta.counts.descendants, 2);
 
-    let swerda = pack.entry("gem-pro/swerda-1").expect("swerda must exist");
-    assert_eq!(swerda.id(), "gem-pro/swerda-1");
-    assert_eq!(swerda.lemma(), "swerdą");
-    assert_eq!(swerda.lang(), Some("gem-pro"));
-    assert_eq!(swerda.class(), Some("a-stem"));
-    let owned = swerda.to_owned().expect("entry deserialize should succeed");
-    assert_eq!(owned.senses.len(), 2);
-    assert_eq!(owned.senses[0].glosses[0].text, "sword");
-    assert_eq!(pack.string(owned.senses[0].tags[0]), Some("weapon"));
-    assert_eq!(owned.rune_keys, vec!["elder.s.w.e.r.d.a"]);
+    // Exhaustive round-trip check across EVERY entry, form, and etymology node.
+    let mut sorted_inputs = input.entries.clone();
+    sorted_inputs.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let forms = pack
-        .forms("gem-pro/swerda-1")
-        .expect("forms view must exist")
-        .to_owned()
-        .expect("forms deserialize should succeed");
-    assert_eq!(forms.rows.len(), 2);
-    assert_eq!(forms.rows[0].form, "swerdą");
-    assert_eq!(forms.rows[1].form, "swerdamaz");
-    assert_eq!(forms.rows[1].origin, FormOrigin::Overridden);
+    let mut expected_id_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut expected_lemma_map: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+    let mut expected_form_map: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+    let mut expected_gloss_map: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+    let mut expected_runekey_map: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
 
-    let etym = pack
-        .etymology("gem-pro/swerda-1")
-        .expect("etymology view must exist")
-        .to_owned()
-        .expect("etymology deserialize should succeed");
-    assert_eq!(etym.text.as_deref(), Some("From PIE *swerdhom."));
-    assert_eq!(etym.links.len(), 1);
-    assert_eq!(etym.links[0].term, "*swerdhom");
-    assert_eq!(etym.descendants.len(), 1);
-    assert_eq!(etym.descendants[0].term, "sverð");
+    for (entry_idx, entry_in) in sorted_inputs.iter().enumerate() {
+        let entry_idx_u32 = entry_idx as u32;
+        expected_id_map.insert(entry_in.id.clone(), entry_idx_u32);
+
+        let view = pack
+            .entry(&entry_in.id)
+            .expect("every input entry must exist");
+        let owned = view.to_owned().expect("entry deserialize should succeed");
+        assert_eq!(
+            actual_entry(&pack, &owned),
+            expected_entry(entry_in),
+            "entry {} mismatch",
+            entry_in.id
+        );
+
+        let forms = pack
+            .forms(&entry_in.id)
+            .expect("forms view must exist")
+            .to_owned()
+            .expect("forms deserialize should succeed");
+        let actual_forms: Vec<(String, String, FormOrigin, Vec<String>)> = forms
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    pack.string(r.slot).unwrap().to_owned(),
+                    r.form.clone(),
+                    r.origin,
+                    r.rune_keys.clone(),
+                )
+            })
+            .collect();
+        let expected_forms: Vec<(String, String, FormOrigin, Vec<String>)> = entry_in
+            .forms
+            .iter()
+            .map(|f| {
+                (
+                    f.slot.clone(),
+                    f.form.clone(),
+                    f.origin,
+                    f.rune_keys.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual_forms, expected_forms,
+            "forms mismatch for {}",
+            entry_in.id
+        );
+
+        let etym = pack
+            .etymology(&entry_in.id)
+            .expect("etymology view must exist")
+            .to_owned()
+            .expect("etymology deserialize should succeed");
+        assert_eq!(
+            actual_etymology(&pack, &etym),
+            expected_etymology(&entry_in.etymology),
+            "etymology mismatch for {}",
+            entry_in.id
+        );
+
+        expected_lemma_map
+            .entry(fold_term(&entry_in.lemma))
+            .or_default()
+            .push(Posting {
+                entry_idx: entry_idx_u32,
+                secondary: 0,
+                flags: 0,
+            });
+        for rk in &entry_in.rune_keys {
+            expected_runekey_map
+                .entry(rk.clone())
+                .or_default()
+                .push(Posting {
+                    entry_idx: entry_idx_u32,
+                    secondary: LEMMA_POSTING_SLOT,
+                    flags: 0,
+                });
+        }
+        for (sense_idx, sense) in entry_in.senses.iter().enumerate() {
+            let first = u32::from(sense_idx == 0);
+            for gloss in &sense.glosses {
+                for word in gloss
+                    .text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                {
+                    expected_gloss_map.entry(word).or_default().push(Posting {
+                        entry_idx: entry_idx_u32,
+                        secondary: sense_idx as u32,
+                        flags: first,
+                    });
+                }
+            }
+        }
+        for (form_idx, f) in entry_in.forms.iter().enumerate() {
+            let origin_flag = match f.origin {
+                FormOrigin::Generated => 0,
+                FormOrigin::Overridden => 1,
+                FormOrigin::Wiktionary => 2,
+                FormOrigin::Curated => 3,
+            };
+            expected_form_map
+                .entry(fold_term(&f.form))
+                .or_default()
+                .push(Posting {
+                    entry_idx: entry_idx_u32,
+                    secondary: form_idx as u32,
+                    flags: origin_flag,
+                });
+            for rk in &f.rune_keys {
+                expected_runekey_map
+                    .entry(rk.clone())
+                    .or_default()
+                    .push(Posting {
+                        entry_idx: entry_idx_u32,
+                        secondary: form_idx as u32,
+                        flags: origin_flag,
+                    });
+            }
+        }
+    }
+
+    // Verify every single FST key and posting list matches expected.
+    let actual_id_entries: BTreeMap<String, u32> = pack
+        .id_index_entries()
+        .expect("FST_ID stream")
+        .into_iter()
+        .collect();
+    assert_eq!(actual_id_entries, expected_id_map);
+
+    for (kind, expected_raw) in [
+        (SectionKind::FstLemma, expected_lemma_map),
+        (SectionKind::FstForm, expected_form_map),
+        (SectionKind::FstGloss, expected_gloss_map),
+        (SectionKind::FstRunekey, expected_runekey_map),
+    ] {
+        let mut normalized_expected = BTreeMap::new();
+        for (k, mut list) in expected_raw {
+            list.sort_unstable();
+            list.dedup();
+            normalized_expected.insert(k, list);
+        }
+        let actual: BTreeMap<String, Vec<Posting>> = pack
+            .index_postings(kind)
+            .expect("index postings")
+            .into_iter()
+            .collect();
+        assert_eq!(actual, normalized_expected, "FST {kind:?} mismatch");
+    }
 
     // Redirects and retired IDs.
     assert!(matches!(
@@ -369,27 +984,31 @@ fn round_trip_pack_is_deterministic_and_complete() {
     assert_eq!(second[0].id, "gem-pro/gastiz-1");
     assert_eq!(second[1].id, "gem-pro/hildiz-1");
 
-    // Lemma, form, rune key, and gloss indexes.
+    // Lemma, form, and rune-key hits (distinguishing lemma vs form hits).
     for query in ["swerda", "swerdą", "*swerdą"] {
         let hits = pack.by_lemma(query);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "gem-pro/swerda-1");
     }
-
     let form_hits = pack.by_form("swerdamaz");
     assert_eq!(form_hits.len(), 1);
-    assert_eq!(form_hits[0].entry.id, "gem-pro/swerda-1");
-    assert_eq!(form_hits[0].slot, "Dat.Pl");
-    assert_eq!(form_hits[0].origin, FormOrigin::Overridden);
-
-    let rune_hits = pack.by_rune_key("elder.b.e.r.o");
-    assert_eq!(rune_hits.len(), 1);
-    assert_eq!(rune_hits[0].entry.id, "gem-pro/berana-1");
-    assert_eq!(rune_hits[0].slot, "Pres.Ind.1Sg");
-
-    let gloss_hits = pack.gloss_postings("sword");
-    assert_eq!(gloss_hits.len(), 1);
-    assert_eq!(gloss_hits[0].flags, 1);
+    assert_eq!(
+        form_hits[0].kind,
+        HitKind::Form {
+            slot: "Dat.Pl".to_owned(),
+            origin: FormOrigin::Overridden
+        }
+    );
+    let rune_hits = pack.by_rune_key("elder.s.w.e.r.d.a");
+    assert_eq!(rune_hits.len(), 2);
+    assert_eq!(rune_hits[0].kind, HitKind::Lemma);
+    assert_eq!(
+        rune_hits[1].kind,
+        HitKind::Form {
+            slot: "Nom.Sg".to_owned(),
+            origin: FormOrigin::Generated
+        }
+    );
 }
 
 #[test]
@@ -410,31 +1029,25 @@ fn rejects_unsupported_major_version() {
     }
 }
 
-#[test]
-fn accepts_newer_minor_with_unknown_optional_section() {
+fn build_pack_with_extra_section(minor: u16, extra_kind: u32, extra_payload: &[u8]) -> Vec<u8> {
     let orig = PackWriter::write(&sample_pack_input()).expect("write should succeed");
     let orig_header = PackHeader::decode(&orig).expect("header valid");
-    assert_eq!(orig_header.section_count, 13);
-
-    // Rebuild with one extra unknown section kind (99) and minor = 1.
-    let extra_payload = b"future-optional-section";
     let new_count = orig_header.section_count + 1;
     let old_table_end = HEADER_SIZE + (orig_header.section_count as usize) * SECTION_ENTRY_SIZE;
     let new_table_end = HEADER_SIZE + (new_count as usize) * SECTION_ENTRY_SIZE;
-    // Pad difference between old and new section tables so section offsets stay 16-byte aligned.
-    let old_first_section_start = wurda_lexicon::format::align_up_16(old_table_end);
-    let new_first_section_start = wurda_lexicon::format::align_up_16(new_table_end);
+    let old_first_section_start = align_up_16(old_table_end);
+    let new_first_section_start = align_up_16(new_table_end);
     let shift = new_first_section_start - old_first_section_start;
 
     let mut rebuilt = vec![0u8; new_first_section_start];
     rebuilt.extend_from_slice(&orig[old_first_section_start..]);
-    rebuilt.resize(wurda_lexicon::format::align_up_16(rebuilt.len()), 0);
+    rebuilt.resize(align_up_16(rebuilt.len()), 0);
     let extra_offset = rebuilt.len() as u64;
     rebuilt.extend_from_slice(extra_payload);
 
     let new_header = PackHeader {
         major: 1,
-        minor: 1,
+        minor,
         flags: 0,
         section_count: new_count,
     };
@@ -455,8 +1068,8 @@ fn accepts_newer_minor_with_unknown_optional_section() {
 
     let extra_hash: [u8; 32] = Sha256::digest(extra_payload).into();
     let extra_entry = SectionEntry {
-        kind_raw: 99,
-        kind: SectionKind::from_u32(99),
+        kind_raw: extra_kind,
+        kind: SectionKind::from_u32(extra_kind),
         flags: 0,
         offset: extra_offset,
         length: extra_payload.len() as u64,
@@ -465,7 +1078,12 @@ fn accepts_newer_minor_with_unknown_optional_section() {
     let extra_dir_off = HEADER_SIZE + (orig_header.section_count as usize) * SECTION_ENTRY_SIZE;
     rebuilt[extra_dir_off..extra_dir_off + SECTION_ENTRY_SIZE]
         .copy_from_slice(&extra_entry.encode());
+    rebuilt
+}
 
+#[test]
+fn accepts_newer_minor_with_unknown_optional_section() {
+    let rebuilt = build_pack_with_extra_section(1, 99, b"future-optional-section");
     let pack = Pack::open(Arc::from(rebuilt)).expect("newer minor with unknown section must open");
     assert_eq!(pack.header().minor, 1);
     pack.verify()
@@ -477,50 +1095,154 @@ fn accepts_newer_minor_with_unknown_optional_section() {
 }
 
 #[test]
-fn rejects_corrupt_truncated_misaligned_and_tampered_packs() {
+fn rejects_corrupt_header_bounds_flags_archive_fst_and_tampered_payload() {
     let bytes = PackWriter::write(&sample_pack_input()).expect("write should succeed");
+    let table_end = HEADER_SIZE + 13 * SECTION_ENTRY_SIZE;
 
     // 1. Bad magic.
     let mut bad_magic = bytes.clone();
     bad_magic[0] = b'X';
-    let err = Pack::open(Arc::from(bad_magic)).expect_err("bad magic must fail");
-    assert_eq!(err.code(), "pack_magic");
+    assert_eq!(
+        Pack::open(Arc::from(bad_magic)).unwrap_err().code(),
+        "pack_magic"
+    );
 
-    // 2. Truncated pack.
-    let truncated = bytes[..bytes.len() / 2].to_vec();
-    let err = Pack::open(Arc::from(truncated)).expect_err("truncated pack must fail");
-    assert_eq!(err.code(), "pack_bounds");
+    // 2. Header shorter than 32 bytes (with valid magic).
+    assert_eq!(
+        Pack::open(Arc::from(bytes[..16].to_vec()))
+            .unwrap_err()
+            .code(),
+        "pack_bounds"
+    );
 
-    // 3. Misaligned section offset.
+    // 3. Non-zero header flags.
+    let mut nonzero_hdr_flags = bytes.clone();
+    nonzero_hdr_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        Pack::open(Arc::from(nonzero_hdr_flags)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 4. Non-zero reserved header bytes (bytes 20..32).
+    let mut nonzero_reserved = bytes.clone();
+    nonzero_reserved[25] = 1;
+    assert_eq!(
+        Pack::open(Arc::from(nonzero_reserved)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 5. Non-zero section flags.
+    let mut nonzero_sec_flags = bytes.clone();
+    nonzero_sec_flags[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        Pack::open(Arc::from(nonzero_sec_flags)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 6. Huge section_count.
+    let mut huge_sections = bytes.clone();
+    huge_sections[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        Pack::open(Arc::from(huge_sections)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 7. Truncated pack.
+    assert_eq!(
+        Pack::open(Arc::from(bytes[..bytes.len() / 2].to_vec()))
+            .unwrap_err()
+            .code(),
+        "pack_bounds"
+    );
+
+    // 8. Misaligned section offset.
     let mut misaligned = bytes.clone();
     let off_pos = HEADER_SIZE + 8;
     let orig_offset = u64::from_le_bytes(misaligned[off_pos..off_pos + 8].try_into().unwrap());
     misaligned[off_pos..off_pos + 8].copy_from_slice(&(orig_offset + 1).to_le_bytes());
-    let err = Pack::open(Arc::from(misaligned)).expect_err("misaligned section must fail");
-    assert_eq!(err.code(), "pack_bounds");
+    assert_eq!(
+        Pack::open(Arc::from(misaligned)).unwrap_err().code(),
+        "pack_bounds"
+    );
 
-    // 4. Hash mismatch caught by verify.
-    let mut bad_hash = bytes.clone();
-    let hash_pos = HEADER_SIZE + 24;
-    bad_hash[hash_pos] ^= 0xff;
-    let pack = Pack::open(Arc::from(bad_hash)).expect("open does not check section sha256");
-    let err = pack.verify().expect_err("verify must catch hash mismatch");
+    // 9. Overlapping sections (point section 1 at section 0's range).
+    let mut overlapping = bytes.clone();
+    let sec0 = SectionEntry::decode(
+        &overlapping[HEADER_SIZE..HEADER_SIZE + SECTION_ENTRY_SIZE],
+        table_end,
+        overlapping.len(),
+    )
+    .unwrap();
+    let sec1_off = HEADER_SIZE + SECTION_ENTRY_SIZE;
+    overlapping[sec1_off + 8..sec1_off + 16].copy_from_slice(&sec0.offset.to_le_bytes());
+    overlapping[sec1_off + 16..sec1_off + 24].copy_from_slice(&sec0.length.to_le_bytes());
+    assert_eq!(
+        Pack::open(Arc::from(overlapping)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 10. Missing required section (12 sections instead of 13).
+    let mut missing_section = bytes.clone();
+    missing_section[16..20].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(
+        Pack::open(Arc::from(missing_section)).unwrap_err().code(),
+        "pack_bounds"
+    );
+
+    // 11. Tampered section payload bytes: Pack::open passes, Pack::verify rejects with pack_hash.
+    let mut tampered = build_pack_with_extra_section(1, 99, b"original-payload");
+    let last_byte = tampered.len() - 1;
+    tampered[last_byte] ^= 0x01;
+    let opened = Pack::open(Arc::from(tampered)).expect("open succeeds without verifying sha256");
+    let err = opened
+        .verify()
+        .expect_err("verify must reject tampered section payload");
     assert_eq!(err.code(), "pack_hash");
 
-    // 5. Corrupt archive payload caught on open.
-    let mut bad_archive = bytes;
-    let table_end = HEADER_SIZE + 13 * SECTION_ENTRY_SIZE;
+    // 12. Corrupt actual rkyv archive bytes inside ENTRIES blob (near the rkyv root, past offset table).
+    let mut bad_rkyv = bytes.clone();
     let entries_dir = HEADER_SIZE + 2 * SECTION_ENTRY_SIZE;
     let entries_entry = SectionEntry::decode(
-        &bad_archive[entries_dir..entries_dir + SECTION_ENTRY_SIZE],
+        &bad_rkyv[entries_dir..entries_dir + SECTION_ENTRY_SIZE],
         table_end,
-        bad_archive.len(),
+        bad_rkyv.len(),
     )
-    .expect("entries dir valid");
-    let corrupt_idx = entries_entry.offset as usize + 4;
-    bad_archive[corrupt_idx] ^= 0xff;
-    let err = Pack::open(Arc::from(bad_archive)).expect_err("corrupt rkyv archive must fail");
-    assert_eq!(err.code(), "pack_archive");
+    .unwrap();
+    let entries_start = entries_entry.offset as usize;
+    let count = u32::from_le_bytes(
+        bad_rkyv[entries_start..entries_start + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let first_blob_end = u32::from_le_bytes(
+        bad_rkyv[entries_start + 8..entries_start + 12]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let data_start = entries_start + 4 + (count + 1) * 4;
+    let root_start = data_start + first_blob_end
+        - std::mem::size_of::<wurda_lexicon::model::ArchivedEntryRecord>();
+    bad_rkyv[root_start] ^= 0xff;
+    assert_eq!(
+        Pack::open(Arc::from(bad_rkyv)).unwrap_err().code(),
+        "pack_archive"
+    );
+
+    // 13. Corrupt FST interior bytes (FST_LEMMA): Pack::open must reject via fst::verify().
+    let mut bad_fst = bytes;
+    let fst_lemma_dir = HEADER_SIZE + 6 * SECTION_ENTRY_SIZE;
+    let fst_entry = SectionEntry::decode(
+        &bad_fst[fst_lemma_dir..fst_lemma_dir + SECTION_ENTRY_SIZE],
+        table_end,
+        bad_fst.len(),
+    )
+    .unwrap();
+    let mid = (fst_entry.offset as usize) + (fst_entry.length as usize) / 2;
+    bad_fst[mid] ^= 0xff;
+    assert_eq!(
+        Pack::open(Arc::from(bad_fst)).unwrap_err().code(),
+        "pack_archive"
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Binary container layout, section headers, varint postings, and term folding.
 
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::error::PackError;
 
@@ -29,18 +30,31 @@ pub const MAX_QUERY_CHARS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum SectionKind {
+    /// Postcard-encoded pack metadata (`PackMeta`).
     Meta = 1,
+    /// Deduplicated UTF-8 string table (`STRINGS`).
     Strings = 2,
+    /// Offset-indexed `rkyv` entry records (`ENTRIES`).
     Entries = 3,
+    /// Offset-indexed `rkyv` form lists (`FORMS`).
     Forms = 4,
+    /// Shared LEB128 varint posting lists (`POSTINGS`).
     Postings = 5,
+    /// FST map from stable entry ID to zero-based entry number (`FST_ID`).
     FstId = 6,
+    /// FST map from folded lemma to posting offset (`FST_LEMMA`).
     FstLemma = 7,
+    /// FST map from folded form to posting offset (`FST_FORM`).
     FstForm = 8,
+    /// FST map from lowercased gloss word to posting offset (`FST_GLOSS`).
     FstGloss = 9,
+    /// FST map from rune key to posting offset (`FST_RUNEKEY`).
     FstRunekey = 10,
+    /// `rkyv` index of name element entry numbers by compounding position (`NAMES`).
     Names = 11,
+    /// Offset-indexed `rkyv` etymology and descendant trees (`ETYM`).
     Etym = 12,
+    /// `rkyv` sorted table of redirected and retired entry IDs (`REDIRECTS`).
     Redirects = 13,
 }
 
@@ -91,9 +105,13 @@ impl SectionKind {
 /// Decoded 32-byte pack file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackHeader {
+    /// Pack format major version.
     pub major: u16,
+    /// Pack format minor version.
     pub minor: u16,
+    /// Header flags (must be zero in format major 1).
     pub flags: u32,
+    /// Number of 56-byte entries in the section directory.
     pub section_count: u32,
 }
 
@@ -127,7 +145,17 @@ impl PackHeader {
         }
         let minor = u16::from_le_bytes([bytes[10], bytes[11]]);
         let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if flags != 0 {
+            return Err(PackError::Bounds(
+                "non-zero header flags in format major 1".to_owned(),
+            ));
+        }
         let section_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if bytes[20..32].iter().any(|&b| b != 0) {
+            return Err(PackError::Bounds(
+                "non-zero reserved header bytes in format major 1".to_owned(),
+            ));
+        }
 
         let table_bytes = (section_count as u64)
             .checked_mul(SECTION_ENTRY_SIZE as u64)
@@ -153,11 +181,17 @@ impl PackHeader {
 /// Decoded 56-byte entry in the pack section directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionEntry {
+    /// Raw 32-bit section kind identifier.
     pub kind_raw: u32,
+    /// Parsed known section kind, or `None` for minor-version extensions.
     pub kind: Option<SectionKind>,
+    /// Section flags (must be zero in format major 1).
     pub flags: u32,
+    /// Byte offset of the section payload from the start of the pack.
     pub offset: u64,
+    /// Length of the section payload in bytes.
     pub length: u64,
+    /// SHA-256 digest of the section payload bytes.
     pub sha256: [u8; 32],
 }
 
@@ -173,7 +207,7 @@ impl SectionEntry {
         buf
     }
 
-    /// Decodes a section directory entry and validates its alignment and bounds.
+    /// Decodes a section directory entry and validates its flags, alignment, and bounds.
     pub fn decode(bytes: &[u8], table_end: usize, total_len: usize) -> Result<Self, PackError> {
         if bytes.len() < SECTION_ENTRY_SIZE {
             return Err(PackError::Bounds(
@@ -183,6 +217,11 @@ impl SectionEntry {
 
         let kind_raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let flags = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if flags != 0 {
+            return Err(PackError::Bounds(format!(
+                "non-zero flags on section {kind_raw} in format major 1"
+            )));
+        }
         let offset = u64::from_le_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
         ]);
@@ -237,8 +276,11 @@ impl SectionEntry {
 /// Single inverted-index posting stored as three varints in `POSTINGS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Posting {
+    /// Zero-based entry index into `ENTRIES`.
     pub entry_idx: u32,
+    /// Secondary index (form row index for forms/runes, sense index for glosses, or `LEMMA_POSTING_SLOT`).
     pub secondary: u32,
+    /// Index-specific posting flags (bit 0 indicates first sense for gloss postings; origin code for form/rune postings).
     pub flags: u32,
 }
 
@@ -315,12 +357,17 @@ pub fn decode_postings(bytes: &[u8], offset: usize) -> Result<Vec<Posting>, Pack
 }
 
 /// Validates that the entire `POSTINGS` section is a well-formed sequence of varint lists.
-pub fn validate_postings_section(bytes: &[u8]) -> Result<(), PackError> {
+pub fn validate_postings_section(bytes: &[u8], entry_count: u32) -> Result<(), PackError> {
     let mut cursor = 0;
     while cursor < bytes.len() {
         let count = decode_varint_u32(bytes, &mut cursor)? as usize;
         for _ in 0..count {
-            let _ = decode_varint_u32(bytes, &mut cursor)?;
+            let entry_idx = decode_varint_u32(bytes, &mut cursor)?;
+            if entry_idx >= entry_count {
+                return Err(PackError::Archive(
+                    "posting entry index out of range".to_owned(),
+                ));
+            }
             let _ = decode_varint_u32(bytes, &mut cursor)?;
             let _ = decode_varint_u32(bytes, &mut cursor)?;
         }
@@ -365,7 +412,7 @@ pub fn validate_indexed_blobs(
     section: &[u8],
     validate_item: impl Fn(&[u8]) -> Result<(), PackError>,
 ) -> Result<u32, PackError> {
-    let (count, data_start, data) = split_indexed_section(section)?;
+    let (count, data) = split_indexed_section(section)?;
     let mut prev = 0u32;
     for idx in 0..count {
         let next = read_u32_le(section, 4 + (idx as usize + 1) * 4)?;
@@ -374,7 +421,6 @@ pub fn validate_indexed_blobs(
                 "invalid offset in indexed section".to_owned(),
             ));
         }
-        let _ = data_start;
         validate_item(&data[prev as usize..next as usize])?;
         prev = next;
     }
@@ -388,7 +434,7 @@ pub fn validate_indexed_blobs(
 
 /// Returns the slice for `index` in an already-validated offset-indexed section.
 pub fn indexed_blob_slice(section: &[u8], index: u32) -> Result<&[u8], PackError> {
-    let (count, _, data) = split_indexed_section(section)?;
+    let (count, data) = split_indexed_section(section)?;
     if index >= count {
         return Err(PackError::Bounds(
             "indexed blob index out of range".to_owned(),
@@ -400,7 +446,7 @@ pub fn indexed_blob_slice(section: &[u8], index: u32) -> Result<&[u8], PackError
         .ok_or_else(|| PackError::Archive("invalid slice range in indexed section".to_owned()))
 }
 
-fn split_indexed_section(section: &[u8]) -> Result<(u32, usize, &[u8]), PackError> {
+fn split_indexed_section(section: &[u8]) -> Result<(u32, &[u8]), PackError> {
     let count = read_u32_le(section, 0)?;
     let offsets_count = (count as usize)
         .checked_add(1)
@@ -420,7 +466,7 @@ fn split_indexed_section(section: &[u8]) -> Result<(u32, usize, &[u8]), PackErro
             "first offset in indexed section must be zero".to_owned(),
         ));
     }
-    Ok((count, data_start, data))
+    Ok((count, data))
 }
 
 /// Encodes the deduplicated UTF-8 `STRINGS` section.
@@ -431,9 +477,9 @@ pub fn encode_string_table(strings: &[String]) -> Result<Vec<u8>, PackError> {
 
 /// Validates the `STRINGS` section offsets and UTF-8 boundaries.
 pub fn validate_string_table(section: &[u8]) -> Result<u32, PackError> {
-    let (count, _, data) = split_indexed_section(section)?;
+    let (count, data) = split_indexed_section(section)?;
     let text = std::str::from_utf8(data)
-        .map_err(|err| PackError::Archive(format!("invalid UTF-8 in STRINGS: {err}")))?;
+        .map_err(|_| PackError::Archive("invalid UTF-8 in STRINGS".to_owned()))?;
     let mut prev = 0u32;
     for idx in 0..count {
         let next = read_u32_le(section, 4 + (idx as usize + 1) * 4)?;
@@ -456,7 +502,7 @@ pub fn validate_string_table(section: &[u8]) -> Result<u32, PackError> {
 pub fn string_table_get(section: &[u8], id: u32) -> Result<&str, PackError> {
     let slice = indexed_blob_slice(section, id)?;
     std::str::from_utf8(slice)
-        .map_err(|err| PackError::Archive(format!("invalid UTF-8 in STRINGS entry: {err}")))
+        .map_err(|_| PackError::Archive("invalid UTF-8 in STRINGS entry".to_owned()))
 }
 
 /// Pads `len` up to the next multiple of [`SECTION_ALIGNMENT`] (16 bytes).
@@ -486,15 +532,4 @@ pub fn fold_term(input: &str) -> String {
         }
     }
     out
-}
-
-const fn is_combining_mark(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
 }

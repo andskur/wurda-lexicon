@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 //! Wurda Lexicon pack format, entry model, and pure Rust reader.
 
@@ -13,11 +14,12 @@ pub use format::{
     SECTION_ALIGNMENT, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
 };
 pub use model::{
-    AffixKind, DescendantLink, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
-    EtymologyRelation, FormHit, FormOrigin, FormOverride, FormRow, Gender, Gloss, NameData,
-    NameKind, NamesSection, OverrideKind, PackCounts, PackMeta, PackSource, Pos, Position,
-    RedirectRecord, RedirectTarget, RedirectsSection, Resolution, ReviewRecord, ReviewStatus,
-    Sense, SourceRef, StringId, WiktionaryForm,
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
+    EtymologyRelation, Fact, FormHit, FormOrigin, FormOverride, FormRow, Gender, Gloss, HitKind,
+    InscriptionSource, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackMeta,
+    PackSource, Pos, Position, RedirectRecord, RedirectTarget, RedirectsSection, Resolution,
+    ReviewRecord, ReviewStatus, Sense, SourceRef, StringId, WiktionaryForm, WiktionarySource,
+    WorkSource,
 };
 pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
 
