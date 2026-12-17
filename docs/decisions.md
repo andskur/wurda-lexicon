@@ -80,15 +80,30 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Spec section:** `docs/spec.md` (Architecture), SF-377
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/4 (and https://github.com/andskur/wurda/pull/6)
 
-## 2026-12-17: Wiktextract import mapping, unmapped-class reporting, and no-gloss handling
+## 2026-12-17: Pinned extract format, streaming gzip/zstd, and CLI/release ownership
 
-- **Question:** How `import_jsonl` handles real 2026-10-01 Kaikki extract quirks: `etymology_number` types, `Pos::Propn` (`name`) noun declensions, unspec'd weak verb templates, `no-gloss` stubs, empty descendant group headers, and Wiktionary form tag filtering.
-- **Options:** Silently dropping unmapped records or failing the whole build vs recording unmapped records with explicit reasons and reporting unmapped classes alongside Morphology's class census; mapping `gem-conj-wk1-j`/`wk3-j`/`wk-nosuff` prematurely vs keeping them in `ImportReport::unmapped_classes` until Morphology adds them.
+- **Question:** How the pinned Proto-Germanic extract is configured, compressed, streamed, and wired into the CLI and release workflow.
+- **Options:** Uncompressed `.jsonl` in `sources/gem-pro.yaml` vs spec's `config/build.toml` `[source]` pinning `gem-pro-2026-10-01.jsonl.zst`; deferring streaming compression vs implementing `flate2` + `zstd` in `wurda-lexicon-builder`.
 - **Choice:**
-  1. Accept `etymology_number` as string or integer and sort extracted lines by `(original_title.unwrap_or(word), pos, etymology_number)`.
-  2. Map `noun` and `name` (`Pos::Propn`) through `map_noun_class` (supporting `m-p`, `f-p`, `n-p` plurale tantum genders and untagged `gem-decl-noun` -> `noun.root`), `adj`/`det`/`num` through `map_adj_class` (`gem-decl-adj` + `class` tag as well as legacy split templates), and `verb` through `map_verb_class` (`gem-conj-wk1..4`, `gem-conj-st`, `gem-conj-st-j`, `gem-conj-pp`, `gem-conj-irreg`). Record `gem-conj-wk1-j`, `gem-conj-wk3-j`, `gem-conj-wk-nosuff`, dual templates, and missing-gender nouns in `ImportReport::unmapped_classes` with `class: None` until Morphology or curated overrides supply them.
-  3. Reject entries with zero English glosses (such as `huldą` tagged `no-gloss`) into `ImportReport::unmapped` with an explicit reason so `imported.len() + unmapped.len() == total_records` holds strictly.
-  4. Promote descendant children across language-group header nodes that lack a `word` or `lang_code`, and filter Wiktionary form rows tagged `table-tags`, `inflection-template`, `class`, `alternative`, `canonical`, or `error-unrecognized-form` (matching Morphology's `ignored_wiktionary_tags`).
-- **Reason:** Matches `wurda-morphology/docs/class-census.md`, guarantees every record in the pinned extract is either imported with Wiktionary provenance or listed with a reason, and preserves lossless descendant trees.
-- **Spec section:** `docs/spec.md` (Upstream data, Mapping from the extract, Testing and acceptance), SF-378
+  1. Pin the extract in `wurda-lexicon-data/config/build.toml` under `[source]`, `[language.gem-pro]`, and `[release]` matching `docs/spec.md`, pinning `gem-pro-2026-10-01.jsonl.zst` (`extract_sha256`).
+  2. Implement `extract_gz_to_zst` (streaming `flate2::read::MultiGzDecoder` input to `zstd::stream::write::Encoder` output, computing both uncompressed and compressed SHA-256 digests), `open_extract_reader` (`.jsonl` and `.jsonl.zst`), `BuildConfig`, and bounded line reading (`MAX_JSONL_LINE_BYTES = 16 MiB`) in `wurda-lexicon-builder`.
+  3. Skip raw-dump non-entry/redirect lines lacking matching `lang_code` cleanly, and sort `etymology_number` numerically (`Absent < Num(u64) < Text`) before tie-breaking on raw line bytes.
+  4. CLI wiring (`wurda data extract`) moves to `SF-388`, and uploading `gem-pro-2026-10-01.jsonl.zst` as a `wurda-lexicon-data` release asset moves to Andrew's release task `SF-426`.
+- **Reason:** Keeps `wurda-lexicon-builder` aligned with `docs/spec.md`, prevents OOM on malformed lines, ensures deterministic `SF-379` ID ordering, and keeps CLI/publish tasks separated.
+- **Spec section:** `docs/spec.md` (Upstream data, Builder config, Delivery), SF-378, SF-388, SF-426
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/6 (and https://github.com/andskur/wurda-lexicon-data/pull/3)
+
+## 2026-12-17: Wiktextract import mapping, provenance, and edge-case rules
+
+- **Question:** How `import_jsonl` handles real 2026-10-01 Kaikki extract quirks: `pron.full` deferral, `ncog`/`noncog`, bare `unc`, `raw_glosses` fallback, `gem-conj-st-j` stems, `noun.root` review flags, sense ID numbering, and Wiktionary URL/revision attribution.
+- **Options:** Emitting `pron.full` before Morphology defines it vs reporting it in `unmapped_classes`; mapping `ncog` to `Cognate` vs skipping it; dropping bare `{{unc|gem-pro}}` vs preserving an uncertain link marker; keeping raw sense indices with gaps vs numbering kept senses sequentially.
+- **Choice:**
+  1. Map `noun` and `name` (`Pos::Propn`) through `map_noun_class` (supporting `m-p`, `f-p`, `n-p` plurale tantum genders and untagged `gem-decl-noun` -> `noun.root`, while flagging those entries in `ImportReport::needs_override_review` for `SF-381`), `adj`/`det`/`num` through `map_adj_class`, and `verb` through `map_verb_class` (`gem-conj-wk1..4`, `gem-conj-st`, `gem-conj-st-j`, `gem-conj-pp`, `gem-conj-irreg`). Report `gem-conj-wk1-j`, `gem-conj-wk3-j`, `gem-conj-wk-nosuff`, `gem-decl-pron-hwaz`/`gem-decl-num-pron` (`pron.full` deferred until `SF-373`), dual-template entries, and missing-gender nouns in `ImportReport::unmapped_classes` with `class: None`.
+  2. Extract positional stems from `gem-conj-st` (4 args), `gem-conj-st-j` (4 args), and `gem-conj-pp` (3 args) only when all positional args are present; incomplete positional stems are recorded in `ImportReport::stem_warnings` (never compacted/shifted), and multi-template entries are recorded in `ImportReport::multi_template_entries`.
+  3. Skip `ncog`/`noncog` templates cleanly and count them in `ImportReport::skipped_non_cognates` (requesting a non-cognate relation in `SF-426`). Record bare `{{unc|gem-pro}}` / `{{unc|gem-pro|disputed}}` as `EtymologyRelation::Uncertain` markers, and fall back to arg `"4"` on `inh`/`der`/`bor` (and `"3"`/`"4"`/`"tr"` on `cog`) when primary term args are empty.
+  4. Reject entries with zero English glosses (such as `huldą` tagged `no-gloss`), oversized lines (`> 16 MiB`), or invalid UTF-8 lines into `ImportReport::unmapped` with an explicit reason so `imported.len() + unmapped.len() == total_records`. Number kept senses sequentially (`s1`, `s2`, ...) and fall back to `raw_glosses` when `glosses` is empty.
+  5. Percent-encode Wiktionary URL paths (`percent_encode_wiki_path`, spaces as `_`), and use `dump_date` (`"2026-10-01"`) in place of a revision ID because Kaikki extracts omit Wiktionary `revision_id`.
+  6. Promote descendant children across language-group header nodes that lack `word` or `lang_code`, and filter Wiktionary form rows tagged `table-tags`, `inflection-template`, `class`, `alternative`, `canonical`, or `error-unrecognized-form`.
+- **Reason:** Matches `wurda-morphology/docs/class-census.md`, guarantees every record in the pinned extract is either imported with valid Morphology-aligned data or listed with a reason, and avoids corrupting positional stems or non-cognate links.
+- **Spec section:** `docs/spec.md` (Upstream data, Mapping from the extract, Testing and acceptance), SF-378, SF-373, SF-426
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/6 (and https://github.com/andskur/wurda-lexicon-data/pull/3)
