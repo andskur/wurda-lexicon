@@ -107,3 +107,16 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Reason:** Matches `wurda-morphology/docs/class-census.md`, guarantees every record in the pinned extract is either imported with valid Morphology-aligned data or listed with a reason, and avoids corrupting positional stems or non-cognate links.
 - **Spec section:** `docs/spec.md` (Upstream data, Mapping from the extract, Testing and acceptance), SF-378, SF-373, SF-426
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/6 (and https://github.com/andskur/wurda-lexicon-data/pull/3)
+
+## 2026-12-17: Stable ID map TSV schema, slug edge cases, and duplicate-key handling
+
+- **Question:** Exact TSV encoding for `ids/<lang>.tsv`, POS representation in `(page, pos, etymology_number)` matching, slug hyphen trimming, and how homographic duplicate keys in the 2026-10-01 extract (`amliz`, `saigaz`) receive deterministic IDs.
+- **Options:** Headerless TSV vs explicit header row; matching on collapsed UD `Pos` vs raw Wiktextract `pos`; failing on duplicate `(page, pos, etymology_number)` keys vs deterministic tie-breaking with reporting.
+- **Choice:**
+  1. Serialize `ids/<lang>.tsv` sorted lexicographically by `id` with an explicit 7-column header `id\tlemma\tpos\tpage\tetymology_number\tstate\tdate`, encoding `state` as `active`, `redirect:<target_id>`, or `retired`. Reject missing/mismatched headers, non-7-column lines, blank lines, control characters (`\t`, `\n`, `\r`, `\0`), duplicate IDs, self-redirects, cycles, and redirects resolving to retired entries.
+  2. Store and match on raw Wiktextract `ImportKey::pos` (so entries like `prefix` and `suffix` on one page never collide under `Pos::X`). When an extract contains multiple entries sharing `(page, pos, etymology_number)` (observed twice in `2026-10-01`: `Reconstruction:Proto-Germanic/amliz` noun and `Reconstruction:Proto-Germanic/saigaz` adj), sort tied entries deterministically by `(first_gloss, lemma)`, match 1-to-1 when existing active counts equal incoming counts, flag `(key, count)` in `IdAssignmentReport::duplicate_keys`, and place count-mismatched keys in `ambiguous_keys`/`unmatched` instead of silently reassigning.
+  3. Collapse consecutive hyphens, trim leading/trailing hyphens (so `ga-` maps to `gem-pro/ga-1` and `*hildiz` to `gem-pro/hildiz-1`), and fall back to `"entry"` if a slug has no ASCII alphanumeric characters. Compute the next `<n>` per `<lang>/<slug>` across all active, redirected, and retired rows so retired IDs are never reused.
+  4. Record the initial `5,763` Proto-Germanic active IDs in `wurda-lexicon-data/ids/gem-pro.tsv` with initial date `2026-10-30` (matching `config/build.toml` `source.extracted`).
+- **Reason:** Ensures byte-deterministic ID maps independent of input record order, handles real 2026-10-01 Kaikki unnumbered homographs without losing records, and enforces strict graph and ID-uniqueness invariants.
+- **Spec section:** `docs/spec.md` (Stable IDs, Repositories, Testing and acceptance), SF-379
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/7 (and https://github.com/andskur/wurda-lexicon-data/pull/5)
