@@ -1,6 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Wurda Lexicon builder crate.
+//! Wurda Lexicon builder, importer, validator, and pack writer crate.
+
+pub mod pack_writer;
+
+pub use pack_writer::{
+    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FormInput, FormOverrideInput,
+    GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput, SenseInput,
+    SourceInput, WiktionaryFormInput, WriterError,
+};
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {

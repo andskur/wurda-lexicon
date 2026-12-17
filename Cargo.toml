@@ -11,5 +11,14 @@ edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/andskur/wurda-lexicon"
 
+[workspace.dependencies]
+fst = "0.4.7"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+rkyv = { version = "0.8.18", default-features = false, features = ["std", "bytecheck", "little_endian", "unaligned"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
