@@ -1,0 +1,5 @@
+[workspace]
+changelog_update = true
+publish = false
+git_tag_enable = false
+git_release_enable = false
