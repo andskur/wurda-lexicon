@@ -5,7 +5,7 @@
 
 ---
 
-Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, draft, 17 December 2026. Epic [SF-359](https://linear.app/felag/issue/SF-359), spec task [SF-345](https://linear.app/felag/issue/SF-345). Parent: <mention url="https://app.notion.com/p/439a0a73ae618167bab3c21f86bd39cc">Wurda: high-level architecture, 17 December 2026</mention>.
+Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, draft, 17 December 2026. Epic [SF-359](https://linear.app/felag/issue/SF-359), spec task [SF-345](https://linear.app/felag/issue/SF-345). Parent: [Wurda: high-level architecture, 17 December 2026](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
 
 # Summary
 
