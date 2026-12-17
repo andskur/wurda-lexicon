@@ -2,16 +2,18 @@
 //! Morphology inflection generation, Alphabet runic spelling, exports, and diff reports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
     DataVersion, FormOrigin, Gender, ManifestError, OverrideKind, Pack, PackError, PackSource,
-    RedirectRecord, RedirectTarget, ReleaseManifest, fold_term, sha256_hex,
+    RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -27,16 +29,16 @@ use crate::curated::{
 use crate::export::{
     ExportError, compress_asset_zst, write_jsonl_export_file, write_sqlite_export_file,
 };
-use crate::extract::{
-    BuildConfig, ExtractError, open_extract_reader, sha256_reader, verify_file_sha256,
-};
+use crate::extract::{BuildConfig, ExtractError, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
-use crate::import::{ImportConfig, ImportError, import_jsonl};
+use crate::import::{ImportConfig, ImportError, ImportReport, import_jsonl};
 use crate::pack_writer::{
     DescendantInput, EntryInput, FormInput, FormOverrideInput, PackInput, PackMetaInput,
     PackWriter, SourceInput, WriterError,
 };
-use crate::report::{BuildReport, CuratedDiffRecord, DiagnosticItem, FormDiffItem};
+use crate::report::{
+    BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
+};
 
 /// Errors returned by the builder pipeline.
 #[derive(Debug, Error)]
@@ -81,8 +83,8 @@ pub enum BuildError {
     #[error("invalid build request: {0}")]
     InvalidRequest(String),
 
-    /// Release build stopped due to validation, form difference, or spelling diagnostics.
-    #[error("release build blocked with {} diagnostic error(s)", .0.errors.len())]
+    /// Release build stopped due to validation, form difference, morphology, spelling, or lifecycle errors.
+    #[error("release build blocked with {} diagnostic error(s): {:?}", .0.errors.len(), .0.error_counts)]
     ReleaseBlocked(Box<BuildReport>),
 }
 
@@ -119,10 +121,15 @@ pub struct DataRepoLayout {
 impl DataRepoLayout {
     /// Resolves standard `wurda-lexicon-data` paths for `lang` under `root`.
     pub fn from_root(root: &Path, lang: &str) -> Self {
+        let safe_lang = if validate_language_tag(lang).is_ok() {
+            lang
+        } else {
+            "_invalid_lang"
+        };
         Self {
             config_path: root.join("config").join("build.toml"),
-            id_map_path: root.join("ids").join(format!("{lang}.tsv")),
-            curated_dir: root.join("curated").join(lang),
+            id_map_path: root.join("ids").join(format!("{safe_lang}.tsv")),
+            curated_dir: root.join("curated").join(safe_lang),
             works_path: root.join("sources").join("works.yaml"),
             reviewers_path: root.join("reviewers.yaml"),
         }
@@ -141,7 +148,7 @@ pub struct BuildRequest<'a> {
     pub mode: BuildMode,
     /// Layout pointing at config, ID map, curated YAML dir, works, and reviewers.
     pub repo: &'a DataRepoLayout,
-    /// Path to the pinned `.jsonl.zst` or `.jsonl` extract file.
+    /// Path to the pinned `.jsonl.zst` or `.jsonl` extract file matching `config.source.extract`.
     pub extract_path: &'a Path,
     /// Directory where release assets (`*.wpk`, `*.sqlite.zst`, `*.jsonl.zst`, `manifest.json`, `report.*`) are written.
     pub output_dir: &'a Path,
@@ -184,14 +191,50 @@ pub struct BuildOutput {
     pub updated_id_map: Option<IdMap>,
 }
 
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> (R, String) {
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        (self.inner, hex)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// Executes all nine steps of the Wurda Lexicon builder pipeline.
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
+    validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
             req.data_version
         ))
     })?;
+
     let config = BuildConfig::from_path(&req.repo.config_path)?;
     let lang_cfg = config.language.get(req.language).ok_or_else(|| {
         BuildError::InvalidRequest(format!(
@@ -200,21 +243,21 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
         ))
     })?;
 
-    // Step 1: Verify pinned extract SHA-256.
-    verify_extract_for_build(&config, req.extract_path)?;
+    // Check pinned filename before opening.
+    let actual_name = req.extract_path.file_name().and_then(|n| n.to_str());
+    if actual_name != Some(config.source.extract.as_str()) {
+        return Err(BuildError::Extract(ExtractError::InvalidConfig(format!(
+            "extract filename '{}' does not match pinned config.source.extract '{}'",
+            actual_name.unwrap_or(""),
+            config.source.extract
+        ))));
+    }
 
     let alphabet = req.alphabet.unwrap_or_else(|| Alphabet::builtin());
     let morphology = req.morphology.unwrap_or_else(|| Morphology::builtin());
 
-    // Step 2: Import Wiktextract JSONL records.
-    let reader = open_extract_reader(req.extract_path)?;
-    let import_report = import_jsonl(
-        reader,
-        &ImportConfig {
-            dump_date: config.source.dump_date.clone(),
-            lang_code: req.language.to_owned(),
-        },
-    )?;
+    // Step 1 & Step 2: Single-open streaming SHA-256 verification alongside JSONL import.
+    let import_report = stream_verify_and_import(&config, req.extract_path, req.language)?;
 
     // Step 3 & 4: Load ID map + catalogs + curated files and apply transitions cleanly.
     let works = if req.repo.works_path.exists() {
@@ -251,6 +294,7 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
 
     let mut report = BuildReport {
         data_version: req.data_version.to_owned(),
+        alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
         new_ids: apply_report.newly_assigned_ids.clone(),
         unmatched_ids: apply_report
             .unmatched
@@ -309,6 +353,31 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
         });
     }
 
+    // Release gate on unresolved ID lifecycle records (unmatched / pending / ambiguous).
+    if req.mode == BuildMode::Release {
+        for id in &report.unmatched_ids {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: id.clone(),
+                detail: "active ID map row unmatched in release build".to_owned(),
+            });
+        }
+        for pending in &report.pending_records {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: pending.clone(),
+                detail: "pending record unresolved in release build".to_owned(),
+            });
+        }
+        for amb in &report.ambiguous_records {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: amb.clone(),
+                detail: "ambiguous duplicate import key unresolved in release build".to_owned(),
+            });
+        }
+    }
+
     let redirects = collect_redirects(&working_id_map);
     let active_ids: BTreeSet<String> = working_id_map
         .entries()
@@ -346,19 +415,29 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
         &mut report,
     );
 
-    // Step 7: Spell every lemma and form with Alphabet and build rune keys.
-    let orthography_majors =
+    // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
+    let (orthography_majors, current_spellings) =
         spell_entries_and_forms(&mut entries, alphabet, &lang_cfg.pairings, &mut report)?;
 
     // Step 8: Resolve etymology and descendant targets and check dangling explicit IDs.
     resolve_and_validate_targets(&mut entries, &active_ids, &redirect_map, &mut report);
 
-    // Compute diff against previous pack if provided.
+    // Compute diff against verified previous pack if provided.
     let prev_pack = req
         .previous_pack_bytes
-        .map(|bytes| Pack::open(Arc::from(bytes)))
+        .map(|bytes| -> Result<Pack, PackError> {
+            let p = Pack::open(Arc::from(bytes))?;
+            p.verify()?;
+            Ok(p)
+        })
         .transpose()?;
-    report.compute_diff(&entries, &redirects, prev_pack.as_ref());
+    report.compute_diff(
+        &entries,
+        &current_spellings,
+        &redirects,
+        prev_pack.as_ref(),
+        Some(alphabet),
+    )?;
 
     if req.mode == BuildMode::Release && !report.errors.is_empty() {
         return Err(BuildError::ReleaseBlocked(Box::new(report)));
@@ -374,10 +453,10 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
                 name: config.source.name.clone(),
                 licence: "CC BY-SA 4.0".to_owned(),
                 url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
-                attribution: "English Wiktionary contributors via kaikki.org (wiktextract), CC BY-SA 4.0".to_owned(),
+                attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
             }],
             licence: "CC BY-SA 4.0".to_owned(),
-            attribution: "English Wiktionary contributors via kaikki.org (wiktextract) and Wurda contributors, CC BY-SA 4.0".to_owned(),
+            attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0".to_owned(),
             builder_version: env!("CARGO_PKG_VERSION").to_owned(),
             alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
             morphology_table_pack: Some(morphology.table_pack_version().to_owned()),
@@ -392,11 +471,11 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     let stem = format!("wurda-lexicon-{}-{}", req.language, req.data_version);
     let pack_filename = format!("{stem}.wpk");
     let pack_path = req.output_dir.join(&pack_filename);
-    let pack_bytes = PackWriter::write(&pack_input)?;
-    let opened = Pack::open(Arc::from(pack_bytes.clone()))?;
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
+    let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
-    write_atomic(&pack_path, &pack_bytes)?;
-    let pack_sha256 = sha256_hex(&pack_bytes);
+    write_atomic(&pack_path, &pack_arc)?;
+    let pack_sha256 = sha256_hex(&pack_arc);
 
     let sqlite_path = req.output_dir.join(format!("{stem}.sqlite"));
     let sqlite_zst_path = req.output_dir.join(format!("{stem}.sqlite.zst"));
@@ -432,7 +511,7 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
             format!("lexicon-{}", req.language),
             req.language,
             pack_url,
-            &pack_bytes,
+            &pack_arc,
             format!("{pack_filename}.minisig"),
         )],
     );
@@ -456,23 +535,64 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     })
 }
 
-fn verify_extract_for_build(config: &BuildConfig, extract_path: &Path) -> Result<(), ExtractError> {
+fn stream_verify_and_import(
+    config: &BuildConfig,
+    extract_path: &Path,
+    language: &str,
+) -> Result<ImportReport, BuildError> {
+    let file = File::open(extract_path)?;
+    let import_cfg = ImportConfig {
+        dump_date: config.source.dump_date.clone(),
+        lang_code: language.to_owned(),
+    };
     let is_zst = extract_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+
     if is_zst {
-        verify_file_sha256(extract_path, &config.source.extract_sha256)?;
+        let compressed_hasher = HashingReader::new(file);
+        let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
+        let mut content_hasher = HashingReader::new(decoder);
+        let report = {
+            let reader = BufReader::new(&mut content_hasher);
+            import_jsonl(reader, &import_cfg)?
+        };
+        let _ = io::copy(&mut content_hasher, &mut io::sink())?;
+        let (decoder, content_sha) = content_hasher.finish();
+        let mut compressed_reader = decoder.finish();
+        let _ = io::copy(&mut compressed_reader, &mut io::sink())?;
+        let (_file, compressed_sha) = compressed_reader.into_inner().finish();
+
+        if compressed_sha != config.source.extract_sha256 {
+            return Err(BuildError::Extract(ExtractError::HashMismatch {
+                expected: config.source.extract_sha256.clone(),
+                actual: compressed_sha,
+            }));
+        }
+        if content_sha != config.source.extract_content_sha256 {
+            return Err(BuildError::Extract(ExtractError::HashMismatch {
+                expected: config.source.extract_content_sha256.clone(),
+                actual: content_sha,
+            }));
+        }
+        Ok(report)
+    } else {
+        let mut content_hasher = HashingReader::new(file);
+        let report = {
+            let reader = BufReader::new(&mut content_hasher);
+            import_jsonl(reader, &import_cfg)?
+        };
+        let _ = io::copy(&mut content_hasher, &mut io::sink())?;
+        let (_file, content_sha) = content_hasher.finish();
+        if content_sha != config.source.extract_content_sha256 {
+            return Err(BuildError::Extract(ExtractError::HashMismatch {
+                expected: config.source.extract_content_sha256.clone(),
+                actual: content_sha,
+            }));
+        }
+        Ok(report)
     }
-    let mut reader = open_extract_reader(extract_path)?;
-    let content_sha = sha256_reader(&mut reader)?;
-    if content_sha != config.source.extract_content_sha256 {
-        return Err(ExtractError::HashMismatch {
-            expected: config.source.extract_content_sha256.clone(),
-            actual: content_sha,
-        });
-    }
-    Ok(())
 }
 
 fn collect_redirects(id_map: &IdMap) -> Vec<RedirectRecord> {
@@ -634,7 +754,7 @@ fn generate_and_compare_forms(
             Ok(stems) => stems,
             Err(detail) => {
                 report.errors.push(DiagnosticItem {
-                    code: "form_difference".to_owned(),
+                    code: "morphology_error".to_owned(),
                     entry_id: entry.id.clone(),
                     detail,
                 });
@@ -645,7 +765,7 @@ fn generate_and_compare_forms(
             Ok(ovs) => ovs,
             Err(detail) => {
                 report.errors.push(DiagnosticItem {
-                    code: "form_difference".to_owned(),
+                    code: "morphology_error".to_owned(),
                     entry_id: entry.id.clone(),
                     detail,
                 });
@@ -683,7 +803,7 @@ fn generate_and_compare_forms(
 
                 compare_with_wiktionary(
                     entry,
-                    class_id,
+                    class_info,
                     &paradigm.rows,
                     accepted,
                     fail_on_diff,
@@ -693,7 +813,7 @@ fn generate_and_compare_forms(
             }
             Err(err) => {
                 report.errors.push(DiagnosticItem {
-                    code: "form_difference".to_owned(),
+                    code: "morphology_error".to_owned(),
                     entry_id: entry.id.clone(),
                     detail: err.to_string(),
                 });
@@ -791,9 +911,20 @@ fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, S
     Ok(out)
 }
 
+fn derive_stem_for_expansion<'a>(class_info: &ClassInfo, lemma: &'a str) -> Option<&'a str> {
+    let clean = lemma.trim_start_matches('*');
+    match &class_info.stem {
+        StemRule::Strip { strip } => clean.strip_suffix(strip.as_str()),
+        StemRule::StripAny { strip_any } => strip_any
+            .iter()
+            .find_map(|suffix| clean.strip_suffix(suffix.as_str())),
+        StemRule::PrincipalParts { .. } | StemRule::FullOverride => None,
+    }
+}
+
 fn compare_with_wiktionary(
     entry: &EntryInput,
-    class_id: &str,
+    class_info: &ClassInfo,
     generated_rows: &[MorphRow],
     accepted: &[AcceptedDifference],
     fail_on_diff: bool,
@@ -804,47 +935,68 @@ fn compare_with_wiktionary(
         return;
     }
 
+    let derived_stem = derive_stem_for_expansion(class_info, &entry.lemma);
     let mut wik_by_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for wf in &entry.wiktionary_forms {
-        let Some(ud_slot) = map_wiktextract_slot_to_ud(&wf.slot) else {
+        let Some(ud_slot) =
+            map_wiktextract_slot_to_ud(&wf.slot, &mut report.unmapped_wiktionary_tags)
+        else {
             continue;
         };
-        let norm = wf
-            .form
-            .trim()
-            .trim_start_matches('*')
-            .nfc()
-            .collect::<String>();
+        let trimmed = wf.form.trim();
+        let norm = if let Some(suffix) = trimmed.strip_prefix('-')
+            && let Some(stem) = derived_stem
+        {
+            format!("{stem}{suffix}").nfc().collect::<String>()
+        } else {
+            trimmed.trim_start_matches('*').nfc().collect::<String>()
+        };
         if !norm.is_empty() {
             wik_by_slot.entry(ud_slot).or_default().insert(norm);
         }
     }
 
+    let mut wurda_by_slot: BTreeMap<String, (Option<Slot>, BTreeSet<String>)> = BTreeMap::new();
     for row in generated_rows {
-        let slot_str = row.slot.to_string();
-        let Some(wik_set) = wik_by_slot.get(&slot_str) else {
-            continue;
-        };
-        let wurda_set: BTreeSet<String> = row
+        let forms: BTreeSet<String> = row
             .forms
             .iter()
             .map(|f| f.text.trim().trim_start_matches('*').nfc().collect())
             .collect();
+        wurda_by_slot.insert(row.slot.to_string(), (Some(row.slot.clone()), forms));
+    }
+
+    let all_slots: BTreeSet<String> = wurda_by_slot
+        .keys()
+        .chain(wik_by_slot.keys())
+        .cloned()
+        .collect();
+
+    for slot_str in all_slots {
+        let Some(wik_set) = wik_by_slot.get(&slot_str) else {
+            continue;
+        };
+        let (parsed_slot_opt, wurda_set) = wurda_by_slot
+            .get(&slot_str)
+            .cloned()
+            .unwrap_or_else(|| (Slot::parse(&slot_str).ok(), BTreeSet::new()));
         if wurda_set == *wik_set {
             continue;
         }
 
-        let wurda_vec: Vec<String> = wurda_set.iter().cloned().collect();
-        let wik_vec: Vec<String> = wik_set.iter().cloned().collect();
-        let is_accepted = accepted.iter().any(|acc| {
-            if acc.entry_id != entry.id || acc.slot != row.slot {
-                return false;
-            }
-            let acc_wurda: BTreeSet<&str> = acc.wurda_forms.iter().map(String::as_str).collect();
-            let acc_wik: BTreeSet<&str> = acc.wiktionary_forms.iter().map(String::as_str).collect();
-            let cur_wurda: BTreeSet<&str> = wurda_set.iter().map(String::as_str).collect();
-            let cur_wik: BTreeSet<&str> = wik_set.iter().map(String::as_str).collect();
-            acc_wurda == cur_wurda && acc_wik == cur_wik
+        let is_accepted = parsed_slot_opt.as_ref().is_some_and(|slot_obj| {
+            accepted.iter().any(|acc| {
+                if acc.entry_id != entry.id || &acc.slot != slot_obj {
+                    return false;
+                }
+                let acc_wurda: BTreeSet<&str> =
+                    acc.wurda_forms.iter().map(String::as_str).collect();
+                let acc_wik: BTreeSet<&str> =
+                    acc.wiktionary_forms.iter().map(String::as_str).collect();
+                let cur_wurda: BTreeSet<&str> = wurda_set.iter().map(String::as_str).collect();
+                let cur_wik: BTreeSet<&str> = wik_set.iter().map(String::as_str).collect();
+                acc_wurda == cur_wurda && acc_wik == cur_wik
+            })
         });
         if is_accepted {
             report.accepted_form_differences += 1;
@@ -853,22 +1005,28 @@ fn compare_with_wiktionary(
 
         report.form_differences.push(FormDiffItem {
             entry_id: entry.id.clone(),
-            class: class_id.to_owned(),
+            class: class_info.id.clone(),
             slot: slot_str.clone(),
-            wurda_forms: wurda_vec,
-            wiktionary_forms: wik_vec,
+            wurda_forms: wurda_set.into_iter().collect(),
+            wiktionary_forms: wik_set.iter().cloned().collect(),
         });
         if fail_on_diff && mode == BuildMode::Release {
             report.errors.push(DiagnosticItem {
                 code: "form_difference".to_owned(),
                 entry_id: entry.id.clone(),
-                detail: format!("unexplained form difference for {class_id} at {slot_str}"),
+                detail: format!(
+                    "unexplained form difference for {} at {slot_str}",
+                    class_info.id
+                ),
             });
         }
     }
 }
 
-fn map_wiktextract_slot_to_ud(raw_slot: &str) -> Option<String> {
+fn map_wiktextract_slot_to_ud(
+    raw_slot: &str,
+    unmapped_tags: &mut BTreeMap<String, usize>,
+) -> Option<String> {
     if raw_slot == "untagged" {
         return None;
     }
@@ -932,7 +1090,10 @@ fn map_wiktextract_slot_to_ud(raw_slot: &str) -> Option<String> {
             }
             "active" => features.push((Feature::Voice, Value::Act)),
             "passive" => features.push((Feature::Voice, Value::Pass)),
-            _ => return None,
+            other => {
+                *unmapped_tags.entry(other.to_owned()).or_default() += 1;
+                return None;
+            }
         }
     }
 
@@ -942,12 +1103,19 @@ fn map_wiktextract_slot_to_ud(raw_slot: &str) -> Option<String> {
     Slot::new(features).ok().map(|s| s.to_string())
 }
 
+#[allow(clippy::type_complexity)]
 fn spell_entries_and_forms(
     entries: &mut [EntryInput],
     alphabet: &Alphabet,
     pairings: &[String],
     report: &mut BuildReport,
-) -> Result<BTreeMap<String, u16>, BuildError> {
+) -> Result<
+    (
+        BTreeMap<String, u16>,
+        BTreeMap<String, Vec<EntrySpellingInfo>>,
+    ),
+    BuildError,
+> {
     let mut orthography_majors = BTreeMap::new();
     for pairing_id in pairings {
         let pairing = alphabet
@@ -974,22 +1142,31 @@ fn spell_entries_and_forms(
         orthography_majors.insert(pairing_id.clone(), major);
     }
 
-    let mut cache: BTreeMap<(String, String), Result<Vec<String>, String>> = BTreeMap::new();
-    let mut cached_keys = |text: &str, pairing_id: &str| -> Result<Vec<String>, String> {
-        let key = (text.to_owned(), pairing_id.to_owned());
-        if let Some(res) = cache.get(&key) {
-            return res.clone();
-        }
-        let computed = compute_rune_keys(alphabet, text, pairing_id).map_err(|e| e.to_string());
-        cache.insert(key, computed.clone());
-        computed
-    };
+    let mut lemma_cache: BTreeMap<
+        (String, String),
+        Result<(Vec<String>, EntrySpellingInfo), String>,
+    > = BTreeMap::new();
+    let mut form_cache: BTreeMap<(String, String), Result<Vec<String>, String>> = BTreeMap::new();
+    let mut entry_spellings: BTreeMap<String, Vec<EntrySpellingInfo>> = BTreeMap::new();
 
     for entry in entries {
         let mut entry_keys = BTreeSet::new();
+        let mut per_entry_info = Vec::with_capacity(pairings.len());
         for pairing_id in pairings {
-            match cached_keys(&entry.lemma, pairing_id) {
-                Ok(keys) => entry_keys.extend(keys),
+            let key = (entry.lemma.clone(), pairing_id.clone());
+            let res = if let Some(cached) = lemma_cache.get(&key) {
+                cached.clone()
+            } else {
+                let computed = compute_rune_keys_traced(alphabet, &entry.lemma, pairing_id)
+                    .map_err(|e| e.to_string());
+                lemma_cache.insert(key, computed.clone());
+                computed
+            };
+            match res {
+                Ok((keys, info)) => {
+                    entry_keys.extend(keys);
+                    per_entry_info.push(info);
+                }
                 Err(err) => {
                     report.errors.push(DiagnosticItem {
                         code: "spelling_error".to_owned(),
@@ -1000,11 +1177,21 @@ fn spell_entries_and_forms(
             }
         }
         entry.rune_keys = entry_keys.into_iter().collect();
+        entry_spellings.insert(entry.id.clone(), per_entry_info);
 
         for form in &mut entry.forms {
             let mut form_keys = BTreeSet::new();
             for pairing_id in pairings {
-                match cached_keys(&form.form, pairing_id) {
+                let key = (form.form.clone(), pairing_id.clone());
+                let res = if let Some(cached) = form_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let computed = compute_rune_keys_untraced(alphabet, &form.form, pairing_id)
+                        .map_err(|e| e.to_string());
+                    form_cache.insert(key, computed.clone());
+                    computed
+                };
+                match res {
                     Ok(keys) => form_keys.extend(keys),
                     Err(err) => {
                         report.errors.push(DiagnosticItem {
@@ -1019,15 +1206,48 @@ fn spell_entries_and_forms(
         }
     }
 
-    Ok(orthography_majors)
+    Ok((orthography_majors, entry_spellings))
 }
 
-fn compute_rune_keys(
+fn compute_rune_keys_traced(
+    alphabet: &Alphabet,
+    text: &str,
+    pairing_id: &str,
+) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
+    let rendering = alphabet.write(&WriteRequest {
+        text,
+        pairing: pairing_id,
+        separator: None,
+        direction: None,
+        max_alternatives: 4,
+        trace: true,
+    })?;
+    let keys = collect_rune_keys_from_rendering(&rendering);
+    let mut fired_rules = Vec::new();
+    let mut seen_rules = BTreeSet::new();
+    for step in &rendering.trace {
+        if seen_rules.insert(step.rule.clone()) {
+            fired_rules.push(step.rule.clone());
+        }
+    }
+    let info = EntrySpellingInfo {
+        pairing: pairing_id.to_owned(),
+        runes: rendering.text,
+        fired_rules,
+    };
+    Ok((keys, info))
+}
+
+fn compute_rune_keys_untraced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
 ) -> Result<Vec<String>, AlphabetError> {
     let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
+    Ok(collect_rune_keys_from_rendering(&rendering))
+}
+
+fn collect_rune_keys_from_rendering(rendering: &wurda_alphabet::Rendering) -> Vec<String> {
     let ortho_id = &rendering.pairing.orthography.id;
     let ortho_major = rendering
         .pairing
@@ -1048,7 +1268,7 @@ fn compute_rune_keys(
             strip_separators(&alt.transliteration)
         ));
     }
-    Ok(keys)
+    keys
 }
 
 fn strip_separators(translit: &str) -> String {
@@ -1058,16 +1278,20 @@ fn strip_separators(translit: &str) -> String {
         .collect()
 }
 
+fn normalize_exact_lemma(term: &str) -> String {
+    term.trim_start_matches('*').nfc().collect()
+}
+
 fn resolve_and_validate_targets(
     entries: &mut [EntryInput],
     active_ids: &BTreeSet<String>,
     redirect_map: &BTreeMap<String, RedirectTarget>,
     report: &mut BuildReport,
 ) {
-    let mut folded_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut exact_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for e in entries.iter() {
-        folded_index
-            .entry(fold_term(&e.lemma))
+        exact_index
+            .entry(normalize_exact_lemma(&e.lemma))
             .or_default()
             .push(e.id.clone());
     }
@@ -1081,8 +1305,8 @@ fn resolve_and_validate_targets(
                 && link.lang == entry_lang
                 && let Some(term) = &link.term
             {
-                let folded = fold_term(term);
-                if let Some(matches) = folded_index.get(&folded) {
+                let key = normalize_exact_lemma(term);
+                if let Some(matches) = exact_index.get(&key) {
                     let candidates: Vec<&str> = matches
                         .iter()
                         .map(String::as_str)
@@ -1090,6 +1314,14 @@ fn resolve_and_validate_targets(
                         .collect();
                     if candidates.len() == 1 {
                         link.target_id = Some(candidates[0].to_owned());
+                    } else if candidates.len() > 1 {
+                        report.errors.push(DiagnosticItem {
+                            code: "dangling_target".to_owned(),
+                            entry_id: self_id.clone(),
+                            detail: format!(
+                                "ambiguous etymology link term '{term}' matches multiple entries: {candidates:?}"
+                            ),
+                        });
                     }
                 }
             }
@@ -1108,7 +1340,7 @@ fn resolve_and_validate_targets(
             &mut entry.etymology.descendants,
             &self_id,
             &entry_lang,
-            &folded_index,
+            &exact_index,
             active_ids,
             redirect_map,
             report,
@@ -1120,15 +1352,15 @@ fn resolve_descendant_targets(
     nodes: &mut [DescendantInput],
     self_id: &str,
     entry_lang: &str,
-    folded_index: &BTreeMap<String, Vec<String>>,
+    exact_index: &BTreeMap<String, Vec<String>>,
     active_ids: &BTreeSet<String>,
     redirect_map: &BTreeMap<String, RedirectTarget>,
     report: &mut BuildReport,
 ) {
     for node in nodes {
         if node.target_id.is_none() && node.lang == entry_lang {
-            let folded = fold_term(&node.term);
-            if let Some(matches) = folded_index.get(&folded) {
+            let key = normalize_exact_lemma(&node.term);
+            if let Some(matches) = exact_index.get(&key) {
                 let candidates: Vec<&str> = matches
                     .iter()
                     .map(String::as_str)
@@ -1136,6 +1368,15 @@ fn resolve_descendant_targets(
                     .collect();
                 if candidates.len() == 1 {
                     node.target_id = Some(candidates[0].to_owned());
+                } else if candidates.len() > 1 {
+                    report.errors.push(DiagnosticItem {
+                        code: "dangling_target".to_owned(),
+                        entry_id: self_id.to_owned(),
+                        detail: format!(
+                            "ambiguous descendant term '{}' matches multiple entries: {candidates:?}",
+                            node.term
+                        ),
+                    });
                 }
             }
         }
@@ -1152,7 +1393,7 @@ fn resolve_descendant_targets(
             &mut node.children,
             self_id,
             entry_lang,
-            folded_index,
+            exact_index,
             active_ids,
             redirect_map,
             report,
@@ -1191,7 +1432,7 @@ const fn to_morph_gender(gender: Gender) -> MorphGender {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

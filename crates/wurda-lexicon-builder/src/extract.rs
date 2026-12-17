@@ -122,6 +122,14 @@ impl BuildConfig {
             "source.extract_content_sha256",
             &cfg.source.extract_content_sha256,
         )?;
+        for (lang, lang_cfg) in &cfg.language {
+            validate_language_tag(lang).map_err(ExtractError::InvalidConfig)?;
+            if lang_cfg.pairings.is_empty() {
+                return Err(ExtractError::InvalidConfig(format!(
+                    "language.{lang}.pairings must not be empty"
+                )));
+            }
+        }
         Ok(cfg)
     }
 
@@ -145,6 +153,27 @@ impl BuildConfig {
         }
         Ok(())
     }
+}
+
+/// Validates a BCP-47-style language tag safe for filesystem path segments (no `/`, `\`, or `..`).
+pub fn validate_language_tag(lang: &str) -> Result<(), String> {
+    let mut parts = lang.split('-');
+    let Some(primary) = parts.next() else {
+        return Err("language tag must not be empty".to_owned());
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err(format!(
+            "invalid primary language subtag in '{lang}': expected 2-3 lowercase ASCII letters"
+        ));
+    }
+    for subtag in parts {
+        if !(2..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "invalid subtag '{subtag}' in language tag '{lang}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_lower_hex_sha256(field: &str, value: &str) -> Result<(), ExtractError> {

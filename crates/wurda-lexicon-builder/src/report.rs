@@ -4,16 +4,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use wurda_lexicon::{Pack, RedirectRecord, RedirectTarget, SourceRef};
+use wurda_alphabet::{Alphabet, WriteRequest};
+use wurda_lexicon::{
+    DescendantNode, EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
+    ReviewRecord, ReviewStatus, SourceRef,
+};
 
 use crate::curated::CuratedChangeRecord;
 use crate::import::UnmappedRecord;
-use crate::pack_writer::{EntryInput, SourceInput};
+use crate::pack_writer::{
+    DescendantInput, EntryInput, EtymologyLinkInput, FormOverrideInput, ReviewInput, SourceInput,
+};
 
-/// Machine-readable diagnostic error recorded in [`BuildReport`].
+/// Per-pairing spelling and rule trace captured for an entry lemma during Alphabet generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntrySpellingInfo {
+    /// Pairing identifier (for example `"gem-pro.elder-futhark"`).
+    pub pairing: String,
+    /// Rendered Unicode runes for the lemma.
+    pub runes: String,
+    /// Distinct Alphabet rule IDs that fired when rendering `runes`.
+    pub fired_rules: Vec<String>,
+}
+
+/// Machine-readable diagnostic item recorded in [`BuildReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticItem {
-    /// Builder specification error code (such as `unsourced_fact`, `unknown_class`, `spelling_error`).
+    /// Builder specification error code (such as `unmapped_record`, `unmatched_id`,
+    /// `stale_change`, `unsourced_fact`, `unreviewed_change`, `unknown_class`,
+    /// `morphology_error`, `form_difference`, `spelling_error`, `dangling_target`).
     pub code: String,
     /// Affected entry ID or import key description.
     pub entry_id: String,
@@ -26,14 +45,16 @@ pub struct DiagnosticItem {
 pub struct EntryFieldChange {
     /// Stable entry identifier.
     pub entry_id: String,
-    /// Changed field name (`lemma`, `pos`, `gender`, `class`, `senses`, `forms`, etc.).
+    /// Changed field name (`lemma`, `pos`, `gender`, `class`, `stems`, `overrides`, `review`, `senses`, `forms.<slot>`, `etymology.links`, `etymology.descendants`).
     pub field: String,
-    /// Previous serialized or formatted value.
+    /// Previous formatted value.
     pub old_value: String,
-    /// New serialized or formatted value.
+    /// New formatted value.
     pub new_value: String,
+    /// Sources attached to the previous value.
+    pub old_sources: Vec<String>,
     /// Sources attached to the new value.
-    pub sources: Vec<String>,
+    pub new_sources: Vec<String>,
 }
 
 /// Unexplained form difference between Morphology output and Wiktionary forms.
@@ -58,11 +79,11 @@ pub struct SpellingChangeItem {
     pub entry_id: String,
     /// Pairing identifier (`gem-pro.elder-futhark`).
     pub pairing: String,
-    /// Previous rune key or rendering.
+    /// Previous rune rendering (or rune keys when baseline rendering is unavailable).
     pub old_runes: String,
-    /// New rune key or rendering.
+    /// New rune rendering.
     pub new_runes: String,
-    /// Cause description (entry change, rule pack change, or orthography change).
+    /// Explanation naming changed rules and rule-pack version status.
     pub cause: String,
 }
 
@@ -94,10 +115,14 @@ pub struct BuildReport {
     pub data_version: String,
     /// Previous release data version when a baseline pack was supplied.
     pub previous_data_version: Option<String>,
+    /// Alphabet rule pack version used for this build.
+    pub alphabet_rule_pack: Option<String>,
     /// Aggregate summary counts.
     pub counts: DiffCounts,
     /// Newly assigned entry IDs.
     pub new_ids: Vec<String>,
+    /// Entry IDs present in the previous release and absent in this build.
+    pub removed_ids: Vec<String>,
     /// Retired entry IDs in this release.
     pub retired_ids: Vec<String>,
     /// Redirect pairs `(old_id, new_id)` in this release.
@@ -116,6 +141,8 @@ pub struct BuildReport {
     pub unmapped_classes: Vec<(String, String)>,
     /// Untagged `gem-decl-noun` entries needing override review.
     pub needs_override_review: Vec<String>,
+    /// Unknown Wiktextract form tags encountered during comparison and their occurrence counts.
+    pub unmapped_wiktionary_tags: BTreeMap<String, usize>,
     /// Field-level differences relative to the previous pack.
     pub changed_fields: Vec<EntryFieldChange>,
     /// Curated changes skipped because upstream targets no longer matched (`stale_change`).
@@ -130,7 +157,11 @@ pub struct BuildReport {
     pub accepted_form_differences: usize,
     /// Lemma spelling differences relative to the previous pack.
     pub spelling_changes: Vec<SpellingChangeItem>,
-    /// Validation, form-comparison, or spelling errors raised during the build.
+    /// Per-code counts across all builder diagnostics (`diagnostics`).
+    pub error_counts: BTreeMap<String, usize>,
+    /// Complete machine-readable list of all builder diagnostics (blocking and non-blocking).
+    pub diagnostics: Vec<DiagnosticItem>,
+    /// Blocking validation, form-comparison, spelling, or lifecycle errors that stop a Release build.
     pub errors: Vec<DiagnosticItem>,
 }
 
@@ -159,13 +190,68 @@ impl From<&CuratedChangeRecord> for CuratedDiffRecord {
 }
 
 impl BuildReport {
+    /// Records non-blocking and blocking builder diagnostics into `self.diagnostics` and updates `self.error_counts`.
+    pub fn finalize_diagnostics(&mut self) {
+        self.diagnostics.clear();
+        for rec in &self.unmapped_records {
+            self.diagnostics.push(DiagnosticItem {
+                code: "unmapped_record".to_owned(),
+                entry_id: format!("{} ({})", rec.page, rec.pos),
+                detail: format!("line {}: {}", rec.line, rec.reason),
+            });
+        }
+        for id in &self.unmatched_ids {
+            self.diagnostics.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: id.clone(),
+                detail: "active ID map row unmatched by incoming extract".to_owned(),
+            });
+        }
+        for pending in &self.pending_records {
+            self.diagnostics.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: pending.clone(),
+                detail: "incoming record held pending due to unmatched active rows".to_owned(),
+            });
+        }
+        for amb in &self.ambiguous_records {
+            self.diagnostics.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: amb.clone(),
+                detail: "ambiguous duplicate import key held for curation".to_owned(),
+            });
+        }
+        for stale in &self.stale_changes {
+            self.diagnostics.push(DiagnosticItem {
+                code: stale.code.clone(),
+                entry_id: stale.id.clone(),
+                detail: format!("{}: {}", stale.op, stale.detail),
+            });
+        }
+        for unrev in &self.unreviewed_changes {
+            self.diagnostics.push(DiagnosticItem {
+                code: unrev.code.clone(),
+                entry_id: unrev.id.clone(),
+                detail: format!("{}: {}", unrev.op, unrev.detail),
+            });
+        }
+        self.diagnostics.extend(self.errors.iter().cloned());
+
+        self.error_counts.clear();
+        for diag in &self.diagnostics {
+            *self.error_counts.entry(diag.code.clone()).or_default() += 1;
+        }
+    }
+
     /// Computes counts, ID transitions, field changes, and spelling changes against `previous_pack`.
     pub fn compute_diff(
         &mut self,
         current_entries: &[EntryInput],
+        current_spellings: &BTreeMap<String, Vec<EntrySpellingInfo>>,
         current_redirects: &[RedirectRecord],
         previous_pack: Option<&Pack>,
-    ) {
+        alphabet: Option<&Alphabet>,
+    ) -> Result<(), PackError> {
         self.counts.entries = current_entries.len();
         self.counts.senses = current_entries.iter().map(|e| e.senses.len()).sum();
         self.counts.forms = current_entries.iter().map(|e| e.forms.len()).sum();
@@ -189,32 +275,73 @@ impl BuildReport {
             self.previous_data_version = None;
             self.counts.added_entries = current_entries.len();
             self.counts.removed_entries = 0;
+            self.removed_ids.clear();
             self.counts.changed_entries = 0;
-            return;
+            self.finalize_diagnostics();
+            return Ok(());
         };
 
         self.previous_data_version = Some(prev.meta().data_version.clone());
         let prev_rule_pack = prev.meta().alphabet_rule_pack.as_deref();
+        let cur_rule_pack = self.alphabet_rule_pack.as_deref();
 
         let mut prev_by_id: BTreeMap<String, PrevEntrySummary> = BTreeMap::new();
         let prev_count = prev.meta().counts.entries;
         for idx in 0..prev_count {
-            let Some(view) = prev.entry_by_index(idx) else {
-                continue;
-            };
-            let Ok(record) = view.to_owned() else {
-                continue;
-            };
-            let class_str = record
+            let view = prev.entry_by_index(idx).ok_or_else(|| {
+                PackError::Archive(format!("missing previous pack entry at index {idx}"))
+            })?;
+            let record = view.to_owned()?;
+            let entry_forms = prev
+                .forms_by_index(idx)
+                .ok_or_else(|| {
+                    PackError::Archive(format!("missing previous pack forms at index {idx}"))
+                })?
+                .to_owned()?;
+            let entry_etym = prev
+                .etymology_by_index(idx)
+                .ok_or_else(|| {
+                    PackError::Archive(format!("missing previous pack etymology at index {idx}"))
+                })?
+                .to_owned()?;
+
+            let entry_sources: Vec<String> = record
+                .sources
+                .iter()
+                .map(|s| format_source_ref(s, prev))
+                .collect();
+            let gender_val = record.gender.as_ref().map(|g| format!("{:?}", g.value));
+            let gender_sources = record
+                .gender
+                .as_ref()
+                .map(|g| vec![format_source_ref(&g.source, prev)])
+                .unwrap_or_default();
+            let class_val = record
                 .class
                 .as_ref()
                 .and_then(|c| prev.string(c.value))
                 .map(ToOwned::to_owned);
-            let form_count = prev
-                .forms_by_index(idx)
-                .and_then(|f| f.to_owned().ok())
-                .map(|ef| ef.rows.len())
-                .unwrap_or(0);
+            let class_sources = record
+                .class
+                .as_ref()
+                .map(|c| vec![format_source_ref(&c.source, prev)])
+                .unwrap_or_default();
+            let stems_val = record.stems.as_ref().map(|s| s.value.join(", "));
+            let stems_sources = record
+                .stems
+                .as_ref()
+                .map(|s| vec![format_source_ref(&s.source, prev)])
+                .unwrap_or_default();
+            let overrides_val: Vec<String> = record
+                .overrides
+                .iter()
+                .map(|ov| format_packed_override(ov, prev))
+                .collect();
+            let override_sources: Vec<String> = record
+                .overrides
+                .iter()
+                .map(|ov| format_source_ref(&ov.source, prev))
+                .collect();
             let glosses: Vec<String> = record
                 .senses
                 .iter()
@@ -225,11 +352,45 @@ impl BuildReport {
                     })
                 })
                 .collect();
-            let sources: Vec<String> = record
-                .sources
+            let gloss_sources: Vec<String> = record
+                .senses
                 .iter()
-                .map(|s| format_source_ref(s, prev))
+                .flat_map(|s| s.glosses.iter().map(|g| format_source_ref(&g.source, prev)))
                 .collect();
+
+            let mut forms_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in &entry_forms.rows {
+                let slot = prev.string(row.slot).unwrap_or("").to_owned();
+                forms_by_slot
+                    .entry(slot)
+                    .or_default()
+                    .push(row.form.clone());
+            }
+            for vals in forms_by_slot.values_mut() {
+                vals.sort();
+            }
+
+            let etym_links: Vec<String> = entry_etym
+                .links
+                .iter()
+                .map(|l| format_packed_link(l, prev))
+                .collect();
+            let etym_sources: Vec<String> = entry_etym
+                .links
+                .iter()
+                .map(|l| format_source_ref(&l.source, prev))
+                .collect();
+            let descendants: Vec<String> = entry_etym
+                .descendants
+                .iter()
+                .map(|d| format_packed_descendant(d, prev))
+                .collect();
+            let desc_sources: Vec<String> = entry_etym
+                .descendants
+                .iter()
+                .map(|d| format_source_ref(&d.source, prev))
+                .collect();
+
             let mut rune_keys = record.rune_keys.clone();
             rune_keys.sort();
             prev_by_id.insert(
@@ -237,12 +398,24 @@ impl BuildReport {
                 PrevEntrySummary {
                     lemma: record.lemma.clone(),
                     pos: format!("{:?}", record.pos),
-                    gender: record.gender.as_ref().map(|g| format!("{:?}", g.value)),
-                    class: class_str,
+                    gender: gender_val,
+                    gender_sources,
+                    class: class_val,
+                    class_sources,
+                    stems: stems_val,
+                    stems_sources,
+                    overrides: overrides_val,
+                    override_sources,
                     glosses,
-                    form_count,
+                    gloss_sources,
+                    forms_by_slot,
+                    etym_links,
+                    etym_sources,
+                    descendants,
+                    desc_sources,
+                    review: format_review_record(&record.review, prev),
                     rune_keys,
-                    sources,
+                    sources: entry_sources,
                 },
             );
         }
@@ -256,7 +429,7 @@ impl BuildReport {
                 added += 1;
                 continue;
             };
-            let sources: Vec<String> = entry.sources.iter().map(format_source_input).collect();
+            let cur_sources: Vec<String> = entry.sources.iter().map(format_source_input).collect();
             if prev_sum.lemma != entry.lemma {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
@@ -264,7 +437,8 @@ impl BuildReport {
                     field: "lemma".to_owned(),
                     old_value: prev_sum.lemma.clone(),
                     new_value: entry.lemma.clone(),
-                    sources: sources.clone(),
+                    old_sources: prev_sum.sources.clone(),
+                    new_sources: cur_sources.clone(),
                 });
             }
             let cur_pos = format!("{:?}", entry.pos);
@@ -275,35 +449,103 @@ impl BuildReport {
                     field: "pos".to_owned(),
                     old_value: prev_sum.pos.clone(),
                     new_value: cur_pos,
-                    sources: sources.clone(),
+                    old_sources: prev_sum.sources.clone(),
+                    new_sources: cur_sources.clone(),
                 });
             }
             let cur_gender = entry.gender.as_ref().map(|g| format!("{:?}", g.value));
-            if prev_sum.gender != cur_gender {
+            let cur_gender_sources = entry
+                .gender
+                .as_ref()
+                .map(|g| vec![format_source_input(&g.source)])
+                .unwrap_or_default();
+            if prev_sum.gender != cur_gender || prev_sum.gender_sources != cur_gender_sources {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
                     field: "gender".to_owned(),
                     old_value: prev_sum.gender.clone().unwrap_or_else(|| "none".to_owned()),
                     new_value: cur_gender.unwrap_or_else(|| "none".to_owned()),
-                    sources: sources.clone(),
+                    old_sources: prev_sum.gender_sources.clone(),
+                    new_sources: cur_gender_sources,
                 });
             }
             let cur_class = entry.class.as_ref().map(|c| c.value.clone());
-            if prev_sum.class != cur_class {
+            let cur_class_sources = entry
+                .class
+                .as_ref()
+                .map(|c| vec![format_source_input(&c.source)])
+                .unwrap_or_default();
+            if prev_sum.class != cur_class || prev_sum.class_sources != cur_class_sources {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
                     field: "class".to_owned(),
                     old_value: prev_sum.class.clone().unwrap_or_else(|| "none".to_owned()),
                     new_value: cur_class.unwrap_or_else(|| "none".to_owned()),
-                    sources: sources.clone(),
+                    old_sources: prev_sum.class_sources.clone(),
+                    new_sources: cur_class_sources,
                 });
             }
+            let cur_stems = entry.stems.as_ref().map(|s| s.value.join(", "));
+            let cur_stems_sources = entry
+                .stems
+                .as_ref()
+                .map(|s| vec![format_source_input(&s.source)])
+                .unwrap_or_default();
+            if prev_sum.stems != cur_stems || prev_sum.stems_sources != cur_stems_sources {
+                changed_entry_ids.insert(entry.id.clone());
+                self.changed_fields.push(EntryFieldChange {
+                    entry_id: entry.id.clone(),
+                    field: "stems".to_owned(),
+                    old_value: prev_sum.stems.clone().unwrap_or_else(|| "none".to_owned()),
+                    new_value: cur_stems.unwrap_or_else(|| "none".to_owned()),
+                    old_sources: prev_sum.stems_sources.clone(),
+                    new_sources: cur_stems_sources,
+                });
+            }
+
+            let cur_overrides: Vec<String> =
+                entry.overrides.iter().map(format_input_override).collect();
+            let cur_override_sources: Vec<String> = entry
+                .overrides
+                .iter()
+                .map(|ov| format_source_input(&ov.source))
+                .collect();
+            if prev_sum.overrides != cur_overrides {
+                changed_entry_ids.insert(entry.id.clone());
+                self.changed_fields.push(EntryFieldChange {
+                    entry_id: entry.id.clone(),
+                    field: "overrides".to_owned(),
+                    old_value: prev_sum.overrides.join("; "),
+                    new_value: cur_overrides.join("; "),
+                    old_sources: prev_sum.override_sources.clone(),
+                    new_sources: cur_override_sources,
+                });
+            }
+
+            let cur_review = format_review_input(&entry.review);
+            if prev_sum.review != cur_review {
+                changed_entry_ids.insert(entry.id.clone());
+                self.changed_fields.push(EntryFieldChange {
+                    entry_id: entry.id.clone(),
+                    field: "review".to_owned(),
+                    old_value: prev_sum.review.clone(),
+                    new_value: cur_review,
+                    old_sources: prev_sum.sources.clone(),
+                    new_sources: cur_sources.clone(),
+                });
+            }
+
             let cur_glosses: Vec<String> = entry
                 .senses
                 .iter()
                 .flat_map(|s| s.glosses.iter().map(|g| format!("{}:{}", g.lang, g.text)))
+                .collect();
+            let cur_gloss_sources: Vec<String> = entry
+                .senses
+                .iter()
+                .flat_map(|s| s.glosses.iter().map(|g| format_source_input(&g.source)))
                 .collect();
             if prev_sum.glosses != cur_glosses {
                 changed_entry_ids.insert(entry.id.clone());
@@ -312,17 +554,93 @@ impl BuildReport {
                     field: "senses".to_owned(),
                     old_value: prev_sum.glosses.join("; "),
                     new_value: cur_glosses.join("; "),
-                    sources: sources.clone(),
+                    old_sources: prev_sum.gloss_sources.clone(),
+                    new_sources: cur_gloss_sources,
                 });
             }
-            if prev_sum.form_count != entry.forms.len() {
+
+            // Diff forms per slot (not only by count!).
+            let mut cur_forms_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in &entry.forms {
+                cur_forms_by_slot
+                    .entry(row.slot.clone())
+                    .or_default()
+                    .push(row.form.clone());
+            }
+            for vals in cur_forms_by_slot.values_mut() {
+                vals.sort();
+            }
+            let all_form_slots: BTreeSet<&str> = prev_sum
+                .forms_by_slot
+                .keys()
+                .chain(cur_forms_by_slot.keys())
+                .map(String::as_str)
+                .collect();
+            for slot in all_form_slots {
+                let old_vals = prev_sum
+                    .forms_by_slot
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_default();
+                let new_vals = cur_forms_by_slot.get(slot).cloned().unwrap_or_default();
+                if old_vals != new_vals {
+                    changed_entry_ids.insert(entry.id.clone());
+                    self.changed_fields.push(EntryFieldChange {
+                        entry_id: entry.id.clone(),
+                        field: format!("forms.{slot}"),
+                        old_value: old_vals.join(", "),
+                        new_value: new_vals.join(", "),
+                        old_sources: prev_sum.class_sources.clone(),
+                        new_sources: entry
+                            .class
+                            .as_ref()
+                            .map(|c| vec![format_source_input(&c.source)])
+                            .unwrap_or_else(|| cur_sources.clone()),
+                    });
+                }
+            }
+
+            let cur_links: Vec<String> = entry
+                .etymology
+                .links
+                .iter()
+                .map(format_input_link)
+                .collect();
+            let cur_link_sources: Vec<String> = entry
+                .etymology
+                .links
+                .iter()
+                .map(|l| format_source_input(&l.source))
+                .collect();
+            if prev_sum.etym_links != cur_links {
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
-                    field: "forms.count".to_owned(),
-                    old_value: prev_sum.form_count.to_string(),
-                    new_value: entry.forms.len().to_string(),
-                    sources: sources.clone(),
+                    field: "etymology.links".to_owned(),
+                    old_value: prev_sum.etym_links.join("; "),
+                    new_value: cur_links.join("; "),
+                    old_sources: prev_sum.etym_sources.clone(),
+                    new_sources: cur_link_sources,
+                });
+            }
+
+            let mut cur_desc = Vec::new();
+            let mut cur_desc_sources = Vec::new();
+            flatten_input_descendants(
+                &entry.etymology.descendants,
+                None,
+                &mut cur_desc,
+                &mut cur_desc_sources,
+            );
+            if prev_sum.descendants != cur_desc {
+                changed_entry_ids.insert(entry.id.clone());
+                self.changed_fields.push(EntryFieldChange {
+                    entry_id: entry.id.clone(),
+                    field: "etymology.descendants".to_owned(),
+                    old_value: prev_sum.descendants.join("; "),
+                    new_value: cur_desc.join("; "),
+                    old_sources: prev_sum.desc_sources.clone(),
+                    new_sources: cur_desc_sources,
                 });
             }
 
@@ -330,31 +648,89 @@ impl BuildReport {
             cur_rune_keys.sort();
             if prev_sum.rune_keys != cur_rune_keys {
                 changed_entry_ids.insert(entry.id.clone());
-                let cause = if prev_sum.lemma != entry.lemma {
-                    "lemma changed".to_owned()
-                } else if let Some(prev_rp) = prev_rule_pack {
-                    format!("alphabet rule change (from {prev_rp})")
-                } else {
-                    "alphabet rule or pairing change".to_owned()
-                };
-                self.spelling_changes.push(SpellingChangeItem {
-                    entry_id: entry.id.clone(),
-                    pairing: "rune_keys".to_owned(),
-                    old_runes: prev_sum.rune_keys.join(", "),
-                    new_runes: cur_rune_keys.join(", "),
-                    cause,
-                });
+                let spellings = current_spellings
+                    .get(&entry.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for sp in spellings {
+                    let rule_pack_note = match (prev_rule_pack, cur_rule_pack) {
+                        (Some(old_rp), Some(new_rp)) if old_rp == new_rp => {
+                            format!("rule pack unchanged ({new_rp})")
+                        }
+                        (Some(old_rp), Some(new_rp)) => {
+                            format!("rule pack changed ({old_rp} -> {new_rp})")
+                        }
+                        _ => "rule pack changed".to_owned(),
+                    };
+
+                    let (old_runes, rule_diff_note) = if let Some(alph) = alphabet
+                        && prev_rule_pack == cur_rule_pack
+                        && let Ok(prev_render) = alph.write(&WriteRequest {
+                            text: &prev_sum.lemma,
+                            pairing: &sp.pairing,
+                            separator: None,
+                            direction: None,
+                            max_alternatives: 4,
+                            trace: true,
+                        }) {
+                        let old_rules: BTreeSet<&str> =
+                            prev_render.trace.iter().map(|t| t.rule.as_str()).collect();
+                        let new_rules: BTreeSet<&str> =
+                            sp.fired_rules.iter().map(String::as_str).collect();
+                        let added_rules: Vec<&str> =
+                            new_rules.difference(&old_rules).copied().collect();
+                        let removed_rules: Vec<&str> =
+                            old_rules.difference(&new_rules).copied().collect();
+                        let note = if added_rules.is_empty() && removed_rules.is_empty() {
+                            format!(
+                                "{rule_pack_note}; fired rules: [{}]",
+                                sp.fired_rules.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "{rule_pack_note}; added rules: [{}], removed rules: [{}]",
+                                added_rules.join(", "),
+                                removed_rules.join(", ")
+                            )
+                        };
+                        (prev_render.text, note)
+                    } else {
+                        (
+                            prev_sum.rune_keys.join(", "),
+                            format!(
+                                "{rule_pack_note}; fired rules: [{}]",
+                                sp.fired_rules.join(", ")
+                            ),
+                        )
+                    };
+
+                    let cause = if prev_sum.lemma != entry.lemma {
+                        format!("lemma changed; {rule_diff_note}")
+                    } else {
+                        rule_diff_note
+                    };
+                    self.spelling_changes.push(SpellingChangeItem {
+                        entry_id: entry.id.clone(),
+                        pairing: sp.pairing.clone(),
+                        old_runes,
+                        new_runes: sp.runes.clone(),
+                        cause,
+                    });
+                }
             }
         }
 
-        let removed = prev_by_id
+        let removed_ids: Vec<String> = prev_by_id
             .keys()
             .filter(|id| !current_ids.contains(id.as_str()))
-            .count();
-
+            .cloned()
+            .collect();
         self.counts.added_entries = added;
-        self.counts.removed_entries = removed;
+        self.counts.removed_entries = removed_ids.len();
+        self.removed_ids = removed_ids;
         self.counts.changed_entries = changed_entry_ids.len();
+        self.finalize_diagnostics();
+        Ok(())
     }
 
     /// Serializes this report deterministically as pretty-printed JSON with a trailing newline.
@@ -398,27 +774,78 @@ impl BuildReport {
         );
         let _ = writeln!(
             out,
+            "- Unsourced curated changes: {}",
+            self.unsourced_changes.len()
+        );
+        let _ = writeln!(
+            out,
             "- Form differences: {} (accepted: {})",
             self.form_differences.len(),
             self.accepted_form_differences
         );
         let _ = writeln!(out, "- Spelling changes: {}", self.spelling_changes.len());
-        let _ = writeln!(out, "- Errors: {}", self.errors.len());
+        let _ = writeln!(out, "- Blocking errors: {}", self.errors.len());
+
+        if !self.error_counts.is_empty() {
+            let _ = writeln!(out, "\n## Diagnostic Counts by Code");
+            for (code, count) in &self.error_counts {
+                let _ = writeln!(out, "- `{code}`: {count}");
+            }
+        }
+
+        write_id_list(&mut out, "New IDs", &self.new_ids);
+        write_id_list(&mut out, "Removed IDs", &self.removed_ids);
+        write_id_list(&mut out, "Retired IDs", &self.retired_ids);
+        if !self.redirected_ids.is_empty() {
+            let _ = writeln!(out, "\n## Redirected IDs");
+            for (old_id, new_id) in &self.redirected_ids {
+                let _ = writeln!(out, "- `{old_id}` -> `{new_id}`");
+            }
+        }
+        write_id_list(&mut out, "Unmatched IDs", &self.unmatched_ids);
+        write_id_list(&mut out, "Pending Records", &self.pending_records);
+        write_id_list(&mut out, "Ambiguous Records", &self.ambiguous_records);
+        write_id_list(&mut out, "Entries Without Class", &self.without_class);
+        write_id_list(
+            &mut out,
+            "Needs Override Review",
+            &self.needs_override_review,
+        );
+
+        if !self.unmapped_classes.is_empty() {
+            let _ = writeln!(out, "\n## Unmapped Classes");
+            for (key, desc) in &self.unmapped_classes {
+                let _ = writeln!(out, "- `{key}`: `{desc}`");
+            }
+        }
 
         if !self.changed_fields.is_empty() {
             let _ = writeln!(out, "\n## Changed Fields");
             for item in &self.changed_fields {
                 let _ = writeln!(
                     out,
-                    "- `{}` `{}`: `{}` -> `{}` (sources: {})",
+                    "- `{}` `{}`: `{}` -> `{}` (old sources: {}; new sources: {})",
                     item.entry_id,
                     item.field,
                     item.old_value,
                     item.new_value,
-                    item.sources.join(", ")
+                    item.old_sources.join(", "),
+                    item.new_sources.join(", ")
                 );
             }
         }
+
+        write_curated_list(&mut out, "Stale Curated Changes", &self.stale_changes);
+        write_curated_list(
+            &mut out,
+            "Unreviewed Curated Changes",
+            &self.unreviewed_changes,
+        );
+        write_curated_list(
+            &mut out,
+            "Unsourced Curated Changes",
+            &self.unsourced_changes,
+        );
 
         if !self.spelling_changes.is_empty() {
             let _ = writeln!(out, "\n## Spelling Changes");
@@ -432,13 +859,31 @@ impl BuildReport {
         }
 
         if !self.form_differences.is_empty() {
-            let _ = writeln!(out, "\n## Form Differences");
-            for item in &self.form_differences {
-                let _ = writeln!(
-                    out,
-                    "- `{}` (`{}` {}): wurda={:?}, wiktionary={:?}",
-                    item.entry_id, item.class, item.slot, item.wurda_forms, item.wiktionary_forms
-                );
+            let _ = writeln!(
+                out,
+                "\n## Form Differences (by class, after {} accepted)",
+                self.accepted_form_differences
+            );
+            let mut by_class: BTreeMap<&str, Vec<&FormDiffItem>> = BTreeMap::new();
+            for diff in &self.form_differences {
+                by_class.entry(diff.class.as_str()).or_default().push(diff);
+            }
+            for (class, items) in by_class {
+                let _ = writeln!(out, "\n### `{class}` ({})", items.len());
+                for item in items {
+                    let _ = writeln!(
+                        out,
+                        "- `{}` ({}): wurda={:?}, wiktionary={:?}",
+                        item.entry_id, item.slot, item.wurda_forms, item.wiktionary_forms
+                    );
+                }
+            }
+        }
+
+        if !self.unmapped_wiktionary_tags.is_empty() {
+            let _ = writeln!(out, "\n## Unmapped Wiktionary Tags");
+            for (tag, count) in &self.unmapped_wiktionary_tags {
+                let _ = writeln!(out, "- `{tag}`: {count}");
             }
         }
 
@@ -463,16 +908,149 @@ impl BuildReport {
     }
 }
 
+fn write_id_list(out: &mut String, heading: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n## {heading}");
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort();
+    for item in sorted {
+        let _ = writeln!(out, "- `{item}`");
+    }
+}
+
+fn write_curated_list(out: &mut String, heading: &str, items: &[CuratedDiffRecord]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n## {heading}");
+    for item in items {
+        let _ = writeln!(
+            out,
+            "- [{}] `{}` ({}): {}",
+            item.code, item.id, item.op, item.detail
+        );
+    }
+}
+
 struct PrevEntrySummary {
     lemma: String,
     pos: String,
     gender: Option<String>,
+    gender_sources: Vec<String>,
     class: Option<String>,
+    class_sources: Vec<String>,
+    stems: Option<String>,
+    stems_sources: Vec<String>,
+    overrides: Vec<String>,
+    override_sources: Vec<String>,
     glosses: Vec<String>,
-    form_count: usize,
+    gloss_sources: Vec<String>,
+    forms_by_slot: BTreeMap<String, Vec<String>>,
+    etym_links: Vec<String>,
+    etym_sources: Vec<String>,
+    descendants: Vec<String>,
+    desc_sources: Vec<String>,
+    review: String,
     rune_keys: Vec<String>,
-    #[allow(dead_code)]
     sources: Vec<String>,
+}
+
+fn flatten_input_descendants(
+    nodes: &[DescendantInput],
+    parent_idx: Option<usize>,
+    out_vals: &mut Vec<String>,
+    out_sources: &mut Vec<String>,
+) {
+    for node in nodes {
+        let my_idx = out_vals.len();
+        out_vals.push(format!(
+            "{:?}:{}:{}:{}:{}",
+            parent_idx,
+            node.lang,
+            node.term,
+            node.target_id.as_deref().unwrap_or(""),
+            node.uncertain
+        ));
+        out_sources.push(format_source_input(&node.source));
+        flatten_input_descendants(&node.children, Some(my_idx), out_vals, out_sources);
+    }
+}
+
+fn format_packed_descendant(node: &DescendantNode, pack: &Pack) -> String {
+    let lang = pack.string(node.lang).unwrap_or("");
+    format!(
+        "{:?}:{}:{}:{}:{}",
+        node.parent_index,
+        lang,
+        node.term,
+        node.target_id.as_deref().unwrap_or(""),
+        node.uncertain
+    )
+}
+
+fn format_packed_link(link: &EtymologyLink, pack: &Pack) -> String {
+    let lang = pack.string(link.lang).unwrap_or("");
+    format!(
+        "{:?}:{}:{}:{}:{}",
+        link.relation,
+        lang,
+        link.term.as_deref().unwrap_or(""),
+        link.gloss.as_deref().unwrap_or(""),
+        link.target_id.as_deref().unwrap_or("")
+    )
+}
+
+fn format_input_link(link: &EtymologyLinkInput) -> String {
+    format!(
+        "{:?}:{}:{}:{}:{}",
+        link.relation,
+        link.lang,
+        link.term.as_deref().unwrap_or(""),
+        link.gloss.as_deref().unwrap_or(""),
+        link.target_id.as_deref().unwrap_or("")
+    )
+}
+
+fn format_packed_override(ov: &FormOverride, pack: &Pack) -> String {
+    let slot = pack.string(ov.slot).unwrap_or("");
+    format!("{:?}:{slot}:{}", ov.kind, ov.form.as_deref().unwrap_or(""))
+}
+
+fn format_input_override(ov: &FormOverrideInput) -> String {
+    format!(
+        "{:?}:{}:{}",
+        ov.kind,
+        ov.slot,
+        ov.form.as_deref().unwrap_or("")
+    )
+}
+
+fn format_review_record(rev: &ReviewRecord, pack: &Pack) -> String {
+    format!(
+        "{}:{}:{}",
+        review_status_str(rev.status),
+        rev.by.and_then(|id| pack.string(id)).unwrap_or(""),
+        rev.date.as_deref().unwrap_or("")
+    )
+}
+
+fn format_review_input(rev: &ReviewInput) -> String {
+    format!(
+        "{}:{}:{}",
+        review_status_str(rev.status),
+        rev.by.as_deref().unwrap_or(""),
+        rev.date.as_deref().unwrap_or("")
+    )
+}
+
+const fn review_status_str(s: ReviewStatus) -> &'static str {
+    match s {
+        ReviewStatus::Imported => "imported",
+        ReviewStatus::Reviewed => "reviewed",
+        ReviewStatus::Verified => "verified",
+    }
 }
 
 fn format_source_input(src: &SourceInput) -> String {

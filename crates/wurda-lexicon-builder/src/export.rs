@@ -1,5 +1,6 @@
 //! SQLite and JSONL dataset exporters with licence and attribution metadata.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -9,12 +10,12 @@ use serde::Serialize;
 use thiserror::Error;
 use wurda_lexicon::{
     AffixKind, EtymologyRelation, FormOrigin, Gender, NameKind, OverrideKind, PackCounts,
-    PackSource, Pos, Position, ReviewStatus,
+    PackSource, Pos, Position, RedirectRecord, RedirectTarget, ReviewStatus,
 };
 
 use crate::extract::{ZSTD_COMPRESSION_LEVEL, sha256_file};
 use crate::pack_writer::{
-    DescendantInput, EntryInput, EtymologyLinkInput, PackInput, ReviewInput, SourceInput,
+    DescendantInput, EntryInput, EtymologyLinkInput, FactInput, PackInput, ReviewInput, SourceInput,
 };
 
 /// Errors returned while writing SQLite or JSONL exports.
@@ -43,8 +44,24 @@ struct JsonlMetaLine<'a> {
     builder_version: &'a str,
     alphabet_rule_pack: Option<&'a str>,
     morphology_table_pack: Option<&'a str>,
+    orthography_majors: &'a BTreeMap<String, u16>,
     sources: &'a [PackSource],
+    redirects: Vec<JsonlRedirect<'a>>,
     counts: PackCounts,
+}
+
+#[derive(Serialize)]
+struct JsonlRedirect<'a> {
+    old_id: &'a str,
+    status: &'static str,
+    target_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonlFact<'a, T> {
+    value: T,
+    source: JsonlSource<'a>,
+    review: JsonlReview<'a>,
 }
 
 #[derive(Serialize)]
@@ -55,12 +72,14 @@ struct JsonlEntryLine<'a> {
     lemma: &'a str,
     pos: &'static str,
     affix: Option<&'static str>,
-    gender: Option<&'static str>,
-    class: Option<&'a str>,
-    stems: Option<&'a [String]>,
+    gender: Option<JsonlFact<'a, &'static str>>,
+    class: Option<JsonlFact<'a, &'a str>>,
+    stems: Option<JsonlFact<'a, &'a [String]>>,
+    overrides: Vec<JsonlOverride<'a>>,
     rune_keys: &'a [String],
     senses: Vec<JsonlSense<'a>>,
     forms: Vec<JsonlForm<'a>>,
+    wiktionary_forms: Vec<JsonlWiktionaryForm<'a>>,
     etymology_text: Option<&'a str>,
     etymology_links: Vec<JsonlEtymLink<'a>>,
     descendants: Vec<JsonlDescendant<'a>>,
@@ -90,6 +109,12 @@ struct JsonlForm<'a> {
     form: &'a str,
     origin: &'static str,
     rune_keys: &'a [String],
+}
+
+#[derive(Serialize)]
+struct JsonlWiktionaryForm<'a> {
+    slot: &'a str,
+    form: &'a str,
 }
 
 #[derive(Serialize)]
@@ -149,7 +174,7 @@ struct JsonlReview<'a> {
 }
 
 #[derive(Serialize)]
-struct SqliteOverride<'a> {
+struct JsonlOverride<'a> {
     kind: &'static str,
     slot: &'a str,
     form: Option<&'a str>,
@@ -163,6 +188,24 @@ pub fn write_jsonl_export<W: Write>(
     input: &PackInput,
 ) -> Result<usize, ExportError> {
     let counts = compute_counts(input);
+    let mut redirects: Vec<&RedirectRecord> = input.redirects.iter().collect();
+    redirects.sort_by(|a, b| a.old_id.cmp(&b.old_id));
+    let meta_redirects = redirects
+        .iter()
+        .map(|r| match &r.target {
+            RedirectTarget::Redirect(to) => JsonlRedirect {
+                old_id: &r.old_id,
+                status: "redirect",
+                target_id: Some(to.as_str()),
+            },
+            RedirectTarget::Retired => JsonlRedirect {
+                old_id: &r.old_id,
+                status: "retired",
+                target_id: None,
+            },
+        })
+        .collect();
+
     let meta_line = JsonlMetaLine {
         record_type: "meta",
         data_version: &input.meta.data_version,
@@ -172,7 +215,9 @@ pub fn write_jsonl_export<W: Write>(
         builder_version: &input.meta.builder_version,
         alphabet_rule_pack: input.meta.alphabet_rule_pack.as_deref(),
         morphology_table_pack: input.meta.morphology_table_pack.as_deref(),
+        orthography_majors: &input.meta.orthography_majors,
         sources: &input.meta.sources,
+        redirects: meta_redirects,
         counts,
     };
     serde_json::to_writer(&mut *writer, &meta_line)?;
@@ -210,7 +255,7 @@ pub fn write_jsonl_export_file(path: &Path, input: &PackInput) -> Result<usize, 
     }
 }
 
-/// Writes the SQLite export atomically to `path` with all nine spec tables and metadata.
+/// Writes the SQLite export atomically to `path` with all spec tables, provenance columns, and metadata.
 pub fn write_sqlite_export_file(path: &Path, input: &PackInput) -> Result<usize, ExportError> {
     let tmp = sibling_temp_path(path, "sqlite.tmp");
     if tmp.exists() {
@@ -285,12 +330,28 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             pos TEXT NOT NULL,
             affix TEXT,
             gender TEXT,
+            gender_source_json TEXT,
+            gender_review_json TEXT,
             class TEXT,
+            class_source_json TEXT,
+            class_review_json TEXT,
             stems_json TEXT,
+            stems_source_json TEXT,
+            stems_review_json TEXT,
             overrides_json TEXT NOT NULL,
             rune_keys_json TEXT NOT NULL,
             sources_json TEXT NOT NULL,
             review_json TEXT NOT NULL
+        );
+        CREATE TABLE overrides (
+            entry_id TEXT NOT NULL,
+            override_index INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            slot TEXT NOT NULL,
+            form TEXT,
+            source_json TEXT NOT NULL,
+            review_json TEXT NOT NULL,
+            PRIMARY KEY (entry_id, override_index)
         );
         CREATE TABLE senses (
             entry_id TEXT NOT NULL,
@@ -316,6 +377,13 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             form TEXT NOT NULL,
             origin TEXT NOT NULL,
             rune_keys_json TEXT NOT NULL,
+            PRIMARY KEY (entry_id, form_index)
+        );
+        CREATE TABLE wiktionary_forms (
+            entry_id TEXT NOT NULL,
+            form_index INTEGER NOT NULL,
+            slot TEXT NOT NULL,
+            form TEXT NOT NULL,
             PRIMARY KEY (entry_id, form_index)
         );
         CREATE TABLE etymology (
@@ -352,6 +420,11 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             sources_json TEXT NOT NULL,
             review_json TEXT NOT NULL
         );
+        CREATE TABLE redirects (
+            old_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            target_id TEXT
+        );
         ",
     )?;
 
@@ -385,7 +458,9 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
         let mut src_stmt = tx.prepare(
             "INSERT INTO sources (id, name, licence, url, attribution) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for src in &input.meta.sources {
+        let mut sorted_sources: Vec<&PackSource> = input.meta.sources.iter().collect();
+        sorted_sources.sort_by(|a, b| a.id.cmp(&b.id));
+        for src in sorted_sources {
             src_stmt.execute(params![
                 src.id,
                 src.name,
@@ -395,9 +470,33 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             ])?;
         }
 
+        let mut redir_stmt =
+            tx.prepare("INSERT INTO redirects (old_id, status, target_id) VALUES (?1, ?2, ?3)")?;
+        let mut sorted_redirects: Vec<&RedirectRecord> = input.redirects.iter().collect();
+        sorted_redirects.sort_by(|a, b| a.old_id.cmp(&b.old_id));
+        for redir in sorted_redirects {
+            match &redir.target {
+                RedirectTarget::Redirect(to) => {
+                    redir_stmt.execute(params![redir.old_id, "redirect", Some(to.as_str())])?;
+                }
+                RedirectTarget::Retired => {
+                    redir_stmt.execute(params![redir.old_id, "retired", Option::<&str>::None])?;
+                }
+            }
+        }
+
         let mut entry_stmt = tx.prepare(
-            "INSERT INTO entries (id, lang, lemma, pos, affix, gender, class, stems_json, overrides_json, rune_keys_json, sources_json, review_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO entries (
+                id, lang, lemma, pos, affix,
+                gender, gender_source_json, gender_review_json,
+                class, class_source_json, class_review_json,
+                stems_json, stems_source_json, stems_review_json,
+                overrides_json, rune_keys_json, sources_json, review_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        )?;
+        let mut override_stmt = tx.prepare(
+            "INSERT INTO overrides (entry_id, override_index, kind, slot, form, source_json, review_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         let mut sense_stmt = tx.prepare(
             "INSERT INTO senses (entry_id, sense_index, sense_id, tags_json) VALUES (?1, ?2, ?3, ?4)",
@@ -408,6 +507,9 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
         )?;
         let mut form_stmt = tx.prepare(
             "INSERT INTO forms (entry_id, form_index, slot, form, origin, rune_keys_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut wik_form_stmt = tx.prepare(
+            "INSERT INTO wiktionary_forms (entry_id, form_index, slot, form) VALUES (?1, ?2, ?3, ?4)",
         )?;
         let mut etym_stmt = tx.prepare(
             "INSERT INTO etymology (entry_id, link_index, text, relation, lang, term, gloss, target_id, source_json, review_json)
@@ -425,15 +527,46 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
         let mut entries: Vec<&EntryInput> = input.entries.iter().collect();
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         for entry in entries {
+            let gender_src = entry
+                .gender
+                .as_ref()
+                .map(|g| serde_json::to_string(&to_jsonl_source(&g.source)))
+                .transpose()?;
+            let gender_rev = entry
+                .gender
+                .as_ref()
+                .map(|g| serde_json::to_string(&to_jsonl_review(&g.review)))
+                .transpose()?;
+            let class_src = entry
+                .class
+                .as_ref()
+                .map(|c| serde_json::to_string(&to_jsonl_source(&c.source)))
+                .transpose()?;
+            let class_rev = entry
+                .class
+                .as_ref()
+                .map(|c| serde_json::to_string(&to_jsonl_review(&c.review)))
+                .transpose()?;
             let stems_json = entry
                 .stems
                 .as_ref()
                 .map(|s| serde_json::to_string(&s.value))
                 .transpose()?;
-            let overrides: Vec<SqliteOverride<'_>> = entry
+            let stems_src = entry
+                .stems
+                .as_ref()
+                .map(|s| serde_json::to_string(&to_jsonl_source(&s.source)))
+                .transpose()?;
+            let stems_rev = entry
+                .stems
+                .as_ref()
+                .map(|s| serde_json::to_string(&to_jsonl_review(&s.review)))
+                .transpose()?;
+
+            let overrides: Vec<JsonlOverride<'_>> = entry
                 .overrides
                 .iter()
-                .map(|ov| SqliteOverride {
+                .map(|ov| JsonlOverride {
                     kind: override_kind_str(ov.kind),
                     slot: &ov.slot,
                     form: ov.form.as_deref(),
@@ -449,13 +582,31 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
                 pos_str(entry.pos),
                 entry.affix.map(affix_str),
                 entry.gender.as_ref().map(|g| gender_str(g.value)),
+                gender_src,
+                gender_rev,
                 entry.class.as_ref().map(|c| c.value.as_str()),
+                class_src,
+                class_rev,
                 stems_json,
+                stems_src,
+                stems_rev,
                 serde_json::to_string(&overrides)?,
                 serde_json::to_string(&entry.rune_keys)?,
                 serde_json::to_string(&sources)?,
                 serde_json::to_string(&to_jsonl_review(&entry.review))?,
             ])?;
+
+            for (o_idx, ov) in entry.overrides.iter().enumerate() {
+                override_stmt.execute(params![
+                    entry.id,
+                    o_idx as i64,
+                    override_kind_str(ov.kind),
+                    ov.slot,
+                    ov.form,
+                    serde_json::to_string(&to_jsonl_source(&ov.source))?,
+                    serde_json::to_string(&to_jsonl_review(&ov.review))?,
+                ])?;
+            }
 
             for (s_idx, sense) in entry.senses.iter().enumerate() {
                 sense_stmt.execute(params![
@@ -488,7 +639,18 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
                 ])?;
             }
 
+            for (w_idx, wf) in entry.wiktionary_forms.iter().enumerate() {
+                wik_form_stmt.execute(params![entry.id, w_idx as i64, wf.slot, wf.form])?;
+            }
+
             if let Some(text) = &entry.etymology.text {
+                let text_source_json = entry
+                    .sources
+                    .first()
+                    .map(|src| serde_json::to_string(&to_jsonl_source(src)))
+                    .transpose()?;
+                let text_review_json =
+                    Some(serde_json::to_string(&to_jsonl_review(&entry.review))?);
                 etym_stmt.execute(params![
                     entry.id,
                     -1i64,
@@ -498,8 +660,8 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
                     Option::<&str>::None,
                     Option::<&str>::None,
                     Option::<&str>::None,
-                    Option::<&str>::None,
-                    Option::<&str>::None,
+                    text_source_json,
+                    text_review_json,
                 ])?;
             }
             for (l_idx, link) in entry.etymology.links.iter().enumerate() {
@@ -604,6 +766,14 @@ fn sibling_temp_path(target: &Path, ext: &str) -> std::path::PathBuf {
     target.with_file_name(format!(".{file_name}.{}.{}", std::process::id(), ext))
 }
 
+fn to_jsonl_fact<'a, T, U>(fact: &'a FactInput<T>, value: U) -> JsonlFact<'a, U> {
+    JsonlFact {
+        value,
+        source: to_jsonl_source(&fact.source),
+        review: to_jsonl_review(&fact.review),
+    }
+}
+
 fn to_jsonl_entry(entry: &EntryInput) -> JsonlEntryLine<'_> {
     JsonlEntryLine {
         record_type: "entry",
@@ -612,9 +782,29 @@ fn to_jsonl_entry(entry: &EntryInput) -> JsonlEntryLine<'_> {
         lemma: &entry.lemma,
         pos: pos_str(entry.pos),
         affix: entry.affix.map(affix_str),
-        gender: entry.gender.as_ref().map(|g| gender_str(g.value)),
-        class: entry.class.as_ref().map(|c| c.value.as_str()),
-        stems: entry.stems.as_ref().map(|s| s.value.as_slice()),
+        gender: entry
+            .gender
+            .as_ref()
+            .map(|g| to_jsonl_fact(g, gender_str(g.value))),
+        class: entry
+            .class
+            .as_ref()
+            .map(|c| to_jsonl_fact(c, c.value.as_str())),
+        stems: entry
+            .stems
+            .as_ref()
+            .map(|s| to_jsonl_fact(s, s.value.as_slice())),
+        overrides: entry
+            .overrides
+            .iter()
+            .map(|ov| JsonlOverride {
+                kind: override_kind_str(ov.kind),
+                slot: &ov.slot,
+                form: ov.form.as_deref(),
+                source: to_jsonl_source(&ov.source),
+                review: to_jsonl_review(&ov.review),
+            })
+            .collect(),
         rune_keys: &entry.rune_keys,
         senses: entry
             .senses
@@ -642,6 +832,14 @@ fn to_jsonl_entry(entry: &EntryInput) -> JsonlEntryLine<'_> {
                 form: &f.form,
                 origin: form_origin_str(f.origin),
                 rune_keys: &f.rune_keys,
+            })
+            .collect(),
+        wiktionary_forms: entry
+            .wiktionary_forms
+            .iter()
+            .map(|wf| JsonlWiktionaryForm {
+                slot: &wf.slot,
+                form: &wf.form,
             })
             .collect(),
         etymology_text: entry.etymology.text.as_deref(),
@@ -749,9 +947,9 @@ const fn affix_str(a: AffixKind) -> &'static str {
 
 const fn gender_str(g: Gender) -> &'static str {
     match g {
-        Gender::Masc => "m",
-        Gender::Fem => "f",
-        Gender::Neut => "n",
+        Gender::Masc => "Masc",
+        Gender::Fem => "Fem",
+        Gender::Neut => "Neut",
     }
 }
 

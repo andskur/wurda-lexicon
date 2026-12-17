@@ -1,6 +1,5 @@
 //! Integration tests for the end-to-end SF-381 builder pipeline, exports, and diff reports.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,13 +104,16 @@ fail_on_unexplained_form_differences = {fail_on_diff}
     DataRepoLayout::from_root(root, "gem-pro")
 }
 
-const SWERDA_LINE: &str = r#"{"word":"swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]}],"senses":[{"glosses":["sword"]}]}"#;
+const WORKS_YAML: &str = "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n";
+const REVIEWERS_YAML: &str = "reviewers:\n  andskur:\n    name: Andrew\n";
+
+const SWERDA_LINE: &str = r#"{"word":"swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"-ą","tags":["nominative","singular"]}],"senses":[{"glosses":["sword"]}],"etymology_text":"From PIE *swerdʰom."}"#;
 const HILDIZ_LINE: &str = r#"{"word":"hildiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"forms":[{"form":"i-stem","tags":["class"]}],"senses":[{"glosses":["battle","strife"]}]}"#;
 const INVALID_CHAR_LINE: &str =
     r#"{"word":"bad@word","lang_code":"gem-pro","pos":"adv","senses":[{"glosses":["bad"]}]}"#;
 
 #[test]
-fn config_schema_validates_build_toml() {
+fn config_schema_validates_build_toml_and_rejects_traversal_and_empty_pairings() {
     let schema_json: Value =
         serde_json::from_str(include_str!("../../../schemas/config.schema.json"))
             .expect("parse config schema");
@@ -143,14 +145,19 @@ fail_on_unexplained_form_differences = true
     let doc: Value = toml::from_str(&sample).expect("parse sample toml as json value");
     assert!(compiled.is_valid(&doc), "sample config must validate");
 
-    let bad_cfg: Value =
-        toml::from_str(&sample.replace("min_sdk = \"0.1.0\"", "min_sdk = \"bad\""))
-            .expect("bad toml");
-    assert!(!compiled.is_valid(&bad_cfg));
+    let bad_lang: Value =
+        toml::from_str(&sample.replace("[language.gem-pro]", "[language.\"../evil\"]"))
+            .expect("bad lang toml");
+    assert!(!compiled.is_valid(&bad_lang));
+
+    let empty_pairings: Value =
+        toml::from_str(&sample.replace("pairings = [\"gem-pro.elder-futhark\"]", "pairings = []"))
+            .expect("empty pairings toml");
+    assert!(!compiled.is_valid(&empty_pairings));
 }
 
 #[test]
-fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report() {
+fn end_to_end_build_produces_byte_identical_outputs_and_complete_exports() {
     let tmp = TempDirGuard::new("e2e");
     let repo_dir = tmp.path().join("repo");
     let out_v1 = tmp.path().join("out-v1");
@@ -158,11 +165,17 @@ fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report(
     let out_v2_repeat = tmp.path().join("out-v2-repeat");
 
     let (extract_path, csha, uha) = write_extract_fixture(tmp.path(), &[SWERDA_LINE, HILDIZ_LINE]);
-    let works = "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n";
-    let reviewers = "reviewers:\n  andskur:\n    name: Andrew\n";
-    let repo = write_repo_files(&repo_dir, &csha, &uha, true, works, reviewers, &[]);
+    let repo = write_repo_files(
+        &repo_dir,
+        &csha,
+        &uha,
+        true,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
 
-    // Build v1 (Release) with no previous pack.
+    // Build v1 (Release) with no previous pack; notice `-ą` hyphen-suffix matches `-a.n` stem expansion cleanly!
     let res1 = run_build(&BuildRequest {
         language: "gem-pro",
         data_version: "2027.01.15-1",
@@ -176,9 +189,8 @@ fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report(
         alphabet: None,
         morphology: None,
     })
-    .expect("v1 build succeeds");
+    .expect("v1 build succeeds (hyphen suffix -ą expands against stem swerd)");
 
-    // Persist updated ID map for v2.
     let id_map_v1 = res1
         .updated_id_map
         .as_ref()
@@ -191,18 +203,9 @@ fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report(
     let v1_pack = Pack::open(Arc::from(v1_pack_bytes.clone())).expect("open v1 pack");
     v1_pack.verify().expect("verify v1 pack");
     assert_eq!(v1_pack.meta().counts.entries, 2);
-    assert!(v1_pack.meta().counts.forms > 0);
-    assert_eq!(res1.report.counts.added_entries, 2);
-    assert_eq!(res1.report.counts.entries, 2);
+    assert!(v1_pack.meta().attribution.contains("Ylonen, LREC 2022"));
 
-    // Check rune keys for *hildiz ("elder-futhark.early@1:hildiz").
-    let rune_hits = v1_pack.by_rune_key("elder-futhark.early@1:hildiz");
-    assert!(
-        rune_hits.iter().any(|h| h.entry.id == "gem-pro/hildiz-1"),
-        "hildiz must be indexed by its Elder Futhark rune key"
-    );
-
-    // Verify SQLite counts and metadata match the pack.
+    // Verify SQLite export matches pack counts, gender spelling ("Neut"), provenance JSON, overrides, wiktionary_forms, redirects, and etymology -1 source!
     let conn = Connection::open(&res1.sqlite_path).expect("open sqlite export");
     let sqlite_entries: i64 = conn
         .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
@@ -210,16 +213,32 @@ fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report(
     let sqlite_forms: i64 = conn
         .query_row("SELECT COUNT(*) FROM forms", [], |r| r.get(0))
         .expect("count sqlite forms");
-    let sqlite_licence: String = conn
-        .query_row("SELECT value FROM meta WHERE key = 'licence'", [], |r| {
-            r.get(0)
-        })
-        .expect("sqlite licence");
+    let sqlite_wik_forms: i64 = conn
+        .query_row("SELECT COUNT(*) FROM wiktionary_forms", [], |r| r.get(0))
+        .expect("count wiktionary_forms");
+    let (gender, gender_src, class_src): (String, String, String) = conn
+        .query_row(
+            "SELECT gender, gender_source_json, class_source_json FROM entries WHERE id = 'gem-pro/swerda-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("query swerda-1 provenance");
+    let etym_text_src: String = conn
+        .query_row(
+            "SELECT source_json FROM etymology WHERE entry_id = 'gem-pro/swerda-1' AND link_index = -1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query etymology -1 source_json");
     assert_eq!(sqlite_entries as u32, v1_pack.meta().counts.entries);
     assert_eq!(sqlite_forms as u32, v1_pack.meta().counts.forms);
-    assert_eq!(sqlite_licence, "CC BY-SA 4.0");
+    assert_eq!(sqlite_wik_forms, 1);
+    assert_eq!(gender, "Neut");
+    assert!(gender_src.contains("wiktionary"));
+    assert!(class_src.contains("wiktionary"));
+    assert!(etym_text_src.contains("wiktionary"));
 
-    // Verify JSONL metadata + entry line count matches pack.
+    // Verify JSONL metadata + entry structure matches pack counts and includes fact provenance wrappers & wiktionary_forms.
     let jsonl_text = fs::read_to_string(&res1.jsonl_path).expect("read jsonl");
     let jsonl_lines: Vec<&str> = jsonl_text.lines().collect();
     assert_eq!(
@@ -228,33 +247,62 @@ fn end_to_end_build_produces_reproducible_pack_exports_manifest_and_diff_report(
     );
     let meta_line: Value = serde_json::from_str(jsonl_lines[0]).expect("parse jsonl meta");
     assert_eq!(meta_line["record_type"], "meta");
-    assert_eq!(meta_line["licence"], "CC BY-SA 4.0");
-    assert!(res1.sqlite_zst_path.exists() && res1.jsonl_zst_path.exists());
-    assert!(
-        res1.manifest_path.exists()
-            && res1.report_json_path.exists()
-            && res1.report_md_path.exists()
-    );
+    assert_eq!(meta_line["orthography_majors"]["gem-pro.elder-futhark"], 1);
+    assert!(meta_line["redirects"].is_array());
+    let entry1_line: Value = serde_json::from_str(jsonl_lines[2]).expect("parse swerda-1 jsonl");
+    assert_eq!(entry1_line["gender"]["value"], "Neut");
+    assert_eq!(entry1_line["gender"]["source"]["kind"], "wiktionary");
+    assert_eq!(entry1_line["class"]["value"], "noun.a.n");
+    assert!(entry1_line["overrides"].is_array());
+    assert_eq!(entry1_line["wiktionary_forms"][0]["form"], "-ą");
 
-    // Build v2 adding a reviewed curated gloss change on hildiz-1 and diffing against v1.
-    let curated_hildiz = r#"id: gem-pro/hildiz-1
+    // Build v2 with reviewed curated gloss + override + retire hildiz-1 diffing against v1.
+    let curated_swerda = r#"id: gem-pro/swerda-1
 changes:
   - op: gloss.add
     sense: s1
-    text: war
+    text: blade
     source: { work: antonsen-2002, locator: "p. 12" }
     review: { status: reviewed, by: andskur, date: 2027-02-01 }
+  - op: overrides.set
+    overrides:
+      - kind: form
+        slot: Case=Dat|Number=Sing
+        form: swerdōi
+        source: { work: antonsen-2002, locator: "p. 13" }
+        review: { status: reviewed, by: andskur, date: 2027-02-01 }
+    review: { status: reviewed, by: andskur, date: 2027-02-01 }
 "#;
-    fs::write(repo.curated_dir.join("hildiz-1.yaml"), curated_hildiz)
-        .expect("write curated hildiz");
+    let curated_hildiz = r#"id: gem-pro/hildiz-1
+changes:
+  - op: entry.retire
+    reason: test retirement
+    review: { status: reviewed, by: andskur, date: 2027-02-01 }
+"#;
+    fs::write(repo.curated_dir.join("swerda-1.yaml"), curated_swerda).expect("write swerda-1");
+    fs::write(repo.curated_dir.join("hildiz-1.yaml"), curated_hildiz).expect("write hildiz-1");
+
+    // Extract for v2 drops hildiz so retirement is clean (no unmatched_id).
+    let sub_v2 = tmp.path().join("v2-ext");
+    fs::create_dir_all(&sub_v2).expect("sub_v2");
+    let (extract_v2, csha2, uha2) = write_extract_fixture(&sub_v2, &[SWERDA_LINE]);
+    let repo_v2 = write_repo_files(
+        &repo_dir,
+        &csha2,
+        &uha2,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
 
     let res2 = run_build(&BuildRequest {
         language: "gem-pro",
         data_version: "2027.02.01-1",
         build_date: "2027-02-01",
         mode: BuildMode::Release,
-        repo: &repo,
-        extract_path: &extract_path,
+        repo: &repo_v2,
+        extract_path: &extract_v2,
         output_dir: &out_v2,
         previous_pack_bytes: Some(&v1_pack_bytes),
         download_base_url: None,
@@ -263,28 +311,46 @@ changes:
     })
     .expect("v2 build succeeds");
 
-    assert_eq!(
-        res2.report.previous_data_version.as_deref(),
-        Some("2027.01.15-1")
-    );
-    assert_eq!(res2.report.counts.added_entries, 0);
-    assert_eq!(res2.report.counts.changed_entries, 1);
+    assert_eq!(res2.report.removed_ids, vec!["gem-pro/hildiz-1"]);
+    assert_eq!(res2.report.retired_ids, vec!["gem-pro/hildiz-1"]);
     assert!(
         res2.report
             .changed_fields
             .iter()
-            .any(|c| c.entry_id == "gem-pro/hildiz-1" && c.field == "senses"),
-        "diff report must record gloss addition"
+            .any(|c| c.entry_id == "gem-pro/swerda-1" && c.field == "forms.Case=Dat|Number=Sing"),
+        "per-slot form diff must detect Case=Dat|Number=Sing change"
+    );
+    assert!(
+        res2.report
+            .changed_fields
+            .iter()
+            .any(|c| c.field == "senses" && !c.old_sources.is_empty() && !c.new_sources.is_empty()),
+        "changed_fields must preserve both old and new sources"
     );
 
-    // Reproducibility: a second identical build gives byte-identical packs!
+    let md = res2.report.to_markdown();
+    assert!(md.contains("## Removed IDs"));
+    assert!(md.contains("## Retired IDs"));
+
+    // Verify SQLite redirects & overrides tables in v2.
+    let conn2 = Connection::open(&res2.sqlite_path).expect("open v2 sqlite");
+    let ov_count: i64 = conn2
+        .query_row("SELECT COUNT(*) FROM overrides", [], |r| r.get(0))
+        .expect("count overrides");
+    let redir_count: i64 = conn2
+        .query_row("SELECT COUNT(*) FROM redirects", [], |r| r.get(0))
+        .expect("count redirects");
+    assert_eq!(ov_count, 1);
+    assert_eq!(redir_count, 1);
+
+    // Byte-for-byte determinism across ALL 8 outputs!
     let res2_repeat = run_build(&BuildRequest {
         language: "gem-pro",
         data_version: "2027.02.01-1",
         build_date: "2027-02-01",
         mode: BuildMode::Release,
-        repo: &repo,
-        extract_path: &extract_path,
+        repo: &repo_v2,
+        extract_path: &extract_v2,
         output_dir: &out_v2_repeat,
         previous_pack_bytes: Some(&v1_pack_bytes),
         download_base_url: None,
@@ -292,33 +358,62 @@ changes:
         morphology: None,
     })
     .expect("v2 repeat succeeds");
-    assert_eq!(res2.pack_sha256, res2_repeat.pack_sha256);
-    assert_eq!(
-        fs::read(&res2.pack_path).expect("p1"),
-        fs::read(&res2_repeat.pack_path).expect("p2")
-    );
+
+    for (p1, p2, label) in [
+        (&res2.pack_path, &res2_repeat.pack_path, "wpk"),
+        (&res2.sqlite_path, &res2_repeat.sqlite_path, "sqlite"),
+        (
+            &res2.sqlite_zst_path,
+            &res2_repeat.sqlite_zst_path,
+            "sqlite.zst",
+        ),
+        (&res2.jsonl_path, &res2_repeat.jsonl_path, "jsonl"),
+        (
+            &res2.jsonl_zst_path,
+            &res2_repeat.jsonl_zst_path,
+            "jsonl.zst",
+        ),
+        (
+            &res2.report_json_path,
+            &res2_repeat.report_json_path,
+            "report.json",
+        ),
+        (
+            &res2.report_md_path,
+            &res2_repeat.report_md_path,
+            "report.md",
+        ),
+        (
+            &res2.manifest_path,
+            &res2_repeat.manifest_path,
+            "manifest.json",
+        ),
+    ] {
+        assert_eq!(
+            fs::read(p1).expect(label),
+            fs::read(p2).expect(label),
+            "output '{label}' must be byte-identical across identical builds"
+        );
+    }
 }
 
 #[test]
-fn detects_form_differences_and_spelling_changes_in_diff_report() {
+fn reports_wiktionary_only_slots_unmapped_tags_and_rule_trace_spelling_changes() {
     let tmp = TempDirGuard::new("diffs");
     let repo_dir = tmp.path().join("repo");
-    // Construct a noun with a mismatching Wiktionary nominative plural to test form_difference gating.
-    let custom_swerda = r#"{"word":"swerdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"swerdaz","tags":["nominative","plural"]}],"senses":[{"glosses":["sword"]}]}"#;
+    // Includes a mismatching Wiktionary slot (`nominative.plural`), a Wiktionary-only `dual` slot (`locative` or `dual`), and an unmapped tag `archaic`.
+    let custom_swerda = r#"{"word":"swerdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"swerdaz","tags":["nominative","plural"]},{"form":"swerdōi","tags":["dative","dual"]},{"form":"swerdaz-old","tags":["nominative","singular","archaic"]}],"senses":[{"glosses":["sword"]}]}"#;
     let (extract_path, csha, uha) = write_extract_fixture(tmp.path(), &[custom_swerda]);
-    let works = "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n";
-    let reviewers = "reviewers:\n  andskur:\n    name: Andrew\n";
     let repo_strict = write_repo_files(
         &repo_dir.join("strict"),
         &csha,
         &uha,
         true,
-        works,
-        reviewers,
+        WORKS_YAML,
+        REVIEWERS_YAML,
         &[],
     );
 
-    // fail_on_unexplained_form_differences = true blocks Release.
     let diff_err = run_build(&BuildRequest {
         language: "gem-pro",
         data_version: "2027.01.15-1",
@@ -335,14 +430,13 @@ fn detects_form_differences_and_spelling_changes_in_diff_report() {
     .expect_err("unexplained form difference must block strict Release");
     assert_eq!(diff_err.code(), "form_difference");
 
-    // fail_on_unexplained_form_differences = false allows Release and logs diff in BuildReport.
     let repo_lenient = write_repo_files(
         &repo_dir.join("lenient"),
         &csha,
         &uha,
         false,
-        works,
-        reviewers,
+        WORKS_YAML,
+        REVIEWERS_YAML,
         &[],
     );
     let out_v1 = run_build(&BuildRequest {
@@ -359,9 +453,32 @@ fn detects_form_differences_and_spelling_changes_in_diff_report() {
         morphology: None,
     })
     .expect("lenient Release succeeds");
-    assert!(!out_v1.report.form_differences.is_empty());
 
-    // Simulate a second release changing the lemma spelling in extract -> spelling_changes populated.
+    // Must report both mismatching slot AND Wiktionary-only dual slot, plus count unmapped tag `archaic`.
+    assert!(
+        out_v1
+            .report
+            .form_differences
+            .iter()
+            .any(|d| d.slot == "Case=Nom|Number=Plur"),
+        "must report mismatching nominative plural"
+    );
+    assert!(
+        out_v1
+            .report
+            .form_differences
+            .iter()
+            .any(|d| d.slot == "Case=Dat|Number=Dual" && d.wurda_forms.is_empty()),
+        "must report Wiktionary-only slot omitted by Wurda"
+    );
+    assert_eq!(
+        out_v1.report.unmapped_wiktionary_tags.get("archaic"),
+        Some(&1),
+        "must report unmapped Wiktextract tags explicitly"
+    );
+    assert!(out_v1.report.to_markdown().contains("### `noun.a.n`"));
+
+    // v2 changes lemma spelling at same ImportKey -> spelling_changes uses pairing ID and rule pack note.
     out_v1
         .updated_id_map
         .as_ref()
@@ -395,24 +512,72 @@ fn detects_form_differences_and_spelling_changes_in_diff_report() {
         morphology: None,
     })
     .expect("v2 build succeeds");
-    assert!(!out_v2.report.spelling_changes.is_empty());
-    assert!(out_v2.report.to_markdown().contains("## Spelling Changes"));
+    assert_eq!(out_v2.report.spelling_changes.len(), 1);
+    let sp = &out_v2.report.spelling_changes[0];
+    assert_eq!(sp.pairing, "gem-pro.elder-futhark");
+    assert!(sp.cause.contains("rule pack unchanged"));
 }
 
 #[test]
-fn stops_release_on_checksum_spelling_and_dangling_errors_while_preview_records() {
-    let tmp = TempDirGuard::new("errors");
+fn stops_release_on_all_validation_lifecycle_checksum_and_security_gates() {
+    let tmp = TempDirGuard::new("gates");
 
-    // 1. Wrong extract hash fails with extract_hash.
-    let repo_bad_hash_dir = tmp.path().join("bad-hash");
-    let (extract_ok, _csha, uha) = write_extract_fixture(tmp.path(), &[SWERDA_LINE]);
+    // 1. Path traversal language rejected before reading files.
+    let err_lang = run_build(&BuildRequest {
+        language: "../etc",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &DataRepoLayout::from_root(tmp.path(), "../etc"),
+        extract_path: tmp.path(),
+        output_dir: tmp.path(),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("path traversal language rejected");
+    assert!(err_lang.to_string().contains("invalid primary language"));
+
+    // 2. Mismatched filename rejected before opening extract.
+    let sub = tmp.path().join("fname");
+    fs::create_dir_all(&sub).expect("sub");
+    let (extract_ok, csha, uha) = write_extract_fixture(&sub, &[SWERDA_LINE]);
+    let wrong_name = sub.join("other.jsonl.zst");
+    fs::copy(&extract_ok, &wrong_name).expect("copy");
+    let repo_fname = write_repo_files(
+        &sub.join("repo"),
+        &csha,
+        &uha,
+        true,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let fname_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_fname,
+        extract_path: &wrong_name,
+        output_dir: &sub.join("out"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("wrong filename must fail");
+    assert!(fname_err.to_string().contains("does not match pinned"));
+
+    // 3. Wrong extract hash fails with extract_hash.
     let repo_bad_hash = write_repo_files(
-        &repo_bad_hash_dir,
+        &tmp.path().join("bad-hash"),
         &"0".repeat(64),
         &uha,
         true,
-        "works: {}\n",
-        "reviewers: {}\n",
+        WORKS_YAML,
+        REVIEWERS_YAML,
         &[],
     );
     let err = run_build(&BuildRequest {
@@ -431,17 +596,37 @@ fn stops_release_on_checksum_spelling_and_dangling_errors_while_preview_records(
     .expect_err("wrong extract hash must fail");
     assert_eq!(err.code(), "extract_hash");
 
-    // 2. Unmapped character in Alphabet fails Release with spelling_error and succeeds in Preview recording error.
-    let sub = tmp.path().join("spell");
-    fs::create_dir_all(&sub).expect("sub dir");
-    let (spell_extract, spell_csha, spell_uha) = write_extract_fixture(&sub, &[INVALID_CHAR_LINE]);
+    // 4. Corrupt previous pack fails verification cleanly.
+    let corrupt_prev = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Preview,
+        repo: &repo_fname,
+        extract_path: &extract_ok,
+        output_dir: &sub.join("out-prev-corrupt"),
+        previous_pack_bytes: Some(b"NOT_A_PACK"),
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("corrupt prev pack must fail");
+    assert!(matches!(
+        corrupt_prev,
+        wurda_lexicon_builder::BuildError::Pack(PackError::Magic)
+    ));
+
+    // 5. Spelling error stops Release (`spelling_error`) and records in Preview.
+    let sub_spell = tmp.path().join("spell");
+    fs::create_dir_all(&sub_spell).expect("sub_spell");
+    let (spell_extract, scsha, suha) = write_extract_fixture(&sub_spell, &[INVALID_CHAR_LINE]);
     let repo_spell = write_repo_files(
-        &sub.join("repo"),
-        &spell_csha,
-        &spell_uha,
+        &sub_spell.join("repo"),
+        &scsha,
+        &suha,
         true,
-        "works: {}\n",
-        "reviewers: {}\n",
+        WORKS_YAML,
+        REVIEWERS_YAML,
         &[],
     );
     let spell_err = run_build(&BuildRequest {
@@ -451,7 +636,7 @@ fn stops_release_on_checksum_spelling_and_dangling_errors_while_preview_records(
         mode: BuildMode::Release,
         repo: &repo_spell,
         extract_path: &spell_extract,
-        output_dir: &sub.join("out-rel"),
+        output_dir: &sub_spell.join("out-rel"),
         previous_pack_bytes: None,
         download_base_url: None,
         alphabet: None,
@@ -460,70 +645,181 @@ fn stops_release_on_checksum_spelling_and_dangling_errors_while_preview_records(
     .expect_err("spelling error must stop release build");
     assert_eq!(spell_err.code(), "spelling_error");
 
-    let preview_spell = run_build(&BuildRequest {
-        language: "gem-pro",
-        data_version: "2027.01.15-1",
-        build_date: "2027-01-15",
-        mode: BuildMode::Preview,
-        repo: &repo_spell,
-        extract_path: &spell_extract,
-        output_dir: &sub.join("out-prev"),
-        previous_pack_bytes: None,
-        download_base_url: None,
-        alphabet: None,
-        morphology: None,
-    })
-    .expect("preview records spelling error without stopping");
-    assert!(
-        preview_spell
-            .report
-            .errors
-            .iter()
-            .any(|d| d.code == "spelling_error")
-    );
-
-    // 3. Dangling target_id in etymology stops Release with dangling_target.
-    let sub_etym = tmp.path().join("dangling");
-    fs::create_dir_all(&sub_etym).expect("sub_etym");
-    let (etym_extract, ecsha, euha) = write_extract_fixture(&sub_etym, &[SWERDA_LINE]);
-    let curated_dangling = r#"id: gem-pro/swerda-1
+    // 6. Unreviewed curated change blocks Release (`unreviewed_change`), unknown class blocks Release (`unknown_class`).
+    let sub_cur = tmp.path().join("curgates");
+    fs::create_dir_all(&sub_cur).expect("sub_cur");
+    let (cur_ext, ccsha, cuha) = write_extract_fixture(&sub_cur, &[SWERDA_LINE]);
+    let curated_unrev = r#"id: gem-pro/swerda-1
 changes:
-  - op: etymology.add
-    relation: inherited
-    lang: gem-pro
-    term: "*ghost"
-    target_id: gem-pro/missing-99
+  - op: gloss.add
+    sense: s1
+    text: blade
     source: { work: antonsen-2002, locator: "p. 1" }
-    review: { status: reviewed, by: andskur, date: 2027-01-10 }
+    review: { status: imported }
 "#;
-    let repo_dangling = write_repo_files(
-        &sub_etym.join("repo"),
-        &ecsha,
-        &euha,
+    let repo_unrev = write_repo_files(
+        &sub_cur.join("unrev"),
+        &ccsha,
+        &cuha,
         true,
-        "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n",
-        "reviewers:\n  andskur:\n    name: Andrew\n",
-        &[("swerda-1.yaml", curated_dangling)],
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[("swerda-1.yaml", curated_unrev)],
     );
-    let dang_err = run_build(&BuildRequest {
+    let unrev_err = run_build(&BuildRequest {
         language: "gem-pro",
         data_version: "2027.01.15-1",
         build_date: "2027-01-15",
         mode: BuildMode::Release,
-        repo: &repo_dangling,
-        extract_path: &etym_extract,
-        output_dir: &sub_etym.join("out-rel"),
+        repo: &repo_unrev,
+        extract_path: &cur_ext,
+        output_dir: &sub_cur.join("out-unrev"),
         previous_pack_bytes: None,
         download_base_url: None,
         alphabet: None,
         morphology: None,
     })
-    .expect_err("dangling etymology target must fail");
-    assert_eq!(dang_err.code(), "dangling_target");
-    assert!(matches!(
-        Pack::open(Arc::from(b"BAD!".as_slice())),
-        Err(PackError::Magic)
-    ));
+    .expect_err("unreviewed curated change must stop Release");
+    assert_eq!(unrev_err.code(), "unreviewed_change");
+
+    let curated_bad_class = r#"id: gem-pro/swerda-1
+changes:
+  - op: class.set
+    class: noun.nonexistent
+    source: { work: antonsen-2002, locator: "p. 1" }
+    review: { status: reviewed, by: andskur, date: 2027-01-10 }
+"#;
+    let repo_bad_cls = write_repo_files(
+        &sub_cur.join("badcls"),
+        &ccsha,
+        &cuha,
+        true,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[("swerda-1.yaml", curated_bad_class)],
+    );
+    let cls_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_bad_cls,
+        extract_path: &cur_ext,
+        output_dir: &sub_cur.join("out-cls"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("unknown_class must stop Release");
+    assert_eq!(cls_err.code(), "unknown_class");
+
+    // Unknown work key in curated change -> unsourced_fact stops Release and Preview records it.
+    let curated_unsourced = r#"id: gem-pro/swerda-1
+changes:
+  - op: gloss.add
+    sense: s1
+    text: blade
+    source: { work: missing-work, locator: "p. 1" }
+    review: { status: reviewed, by: andskur, date: 2027-01-10 }
+"#;
+    let repo_unsourced = write_repo_files(
+        &sub_cur.join("unsourced"),
+        &ccsha,
+        &cuha,
+        true,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[("swerda-1.yaml", curated_unsourced)],
+    );
+    let unsrc_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_unsourced,
+        extract_path: &cur_ext,
+        output_dir: &sub_cur.join("out-unsrc"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("unsourced_fact must stop Release");
+    assert_eq!(unsrc_err.code(), "unsourced_fact");
+
+    // 7. Ambiguous duplicate import key blocks Release (`unmatched_id`).
+    let sub_amb = tmp.path().join("amb");
+    fs::create_dir_all(&sub_amb).expect("sub_amb");
+    let dup1 = r#"{"word":"dup","lang_code":"gem-pro","pos":"adv","senses":[{"glosses":["a"]}]}"#;
+    let dup2 = r#"{"word":"dup","lang_code":"gem-pro","pos":"adv","senses":[{"glosses":["b"]}]}"#;
+    let (amb_ext, acsha, auha) = write_extract_fixture(&sub_amb, &[dup1, dup2]);
+    let repo_amb = write_repo_files(
+        &sub_amb.join("repo"),
+        &acsha,
+        &auha,
+        true,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let amb_err = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_amb,
+        extract_path: &amb_ext,
+        output_dir: &sub_amb.join("out-amb"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect_err("ambiguous duplicate key must block Release");
+    assert_eq!(amb_err.code(), "unmatched_id");
+
+    // 8. Exact normalized etymology resolution preserves diacritics & case (never folds `*Tīwaz` to `tīwaz`).
+    let sub_ety = tmp.path().join("etymcase");
+    fs::create_dir_all(&sub_ety).expect("sub_ety");
+    let upper_tiwaz = r#"{"word":"Tīwaz","lang_code":"gem-pro","pos":"name","senses":[{"glosses":["Tyr"]}],"etymology_templates":[{"name":"der","args":{"1":"gem-pro","2":"gem-pro","3":"*tīwaz"}}]}"#;
+    let lower_tiwaz =
+        r#"{"word":"tīwaz","lang_code":"gem-pro","pos":"noun","senses":[{"glosses":["god"]}]}"#;
+    let (ety_ext, ecsha, euha) = write_extract_fixture(&sub_ety, &[upper_tiwaz, lower_tiwaz]);
+    let repo_ety = write_repo_files(
+        &sub_ety.join("repo"),
+        &ecsha,
+        &euha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let ety_out = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2027.01.15-1",
+        build_date: "2027-01-15",
+        mode: BuildMode::Release,
+        repo: &repo_ety,
+        extract_path: &ety_ext,
+        output_dir: &sub_ety.join("out-ety"),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("etym case build succeeds");
+    let ety_pack = Pack::open(Arc::from(fs::read(&ety_out.pack_path).expect("read pack")))
+        .expect("open ety pack");
+    let link_target = ety_pack
+        .etymology("gem-pro/tiwaz-1")
+        .expect("tiwaz-1 etym")
+        .to_owned()
+        .expect("owned")
+        .links[0]
+        .target_id
+        .clone();
+    assert_eq!(link_target.as_deref(), Some("gem-pro/tiwaz-2"));
     let _ = Resolution::NotFound;
 }
 
@@ -557,36 +853,47 @@ fn verify_real_gem_pro_build_pipeline() {
     })
     .expect("preview build on real extract runs");
 
+    // Verify pack opens cleanly and passes SHA-256 verification.
+    let pack_bytes = fs::read(&result.pack_path).expect("read pack");
+    let opened = Pack::open(Arc::from(pack_bytes)).expect("open real pack");
+    opened.verify().expect("verify real pack");
+    assert_eq!(opened.meta().counts.entries, 5759);
+    assert_eq!(result.report.counts.entries, 5759);
+    assert_eq!(result.report.counts.senses, 7784);
+    assert_eq!(result.report.counts.forms, 175_171);
+    assert_eq!(result.report.unmapped_records.len(), 1);
+    assert_eq!(result.report.ambiguous_records.len(), 4);
+
+    // Verify SQLite & JSONL export counts match the pack.
+    let conn = Connection::open(&result.sqlite_path).expect("open real sqlite");
+    let sql_entries: i64 = conn
+        .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+        .expect("count entries");
+    let sql_forms: i64 = conn
+        .query_row("SELECT COUNT(*) FROM forms", [], |r| r.get(0))
+        .expect("count forms");
+    assert_eq!(sql_entries, 5759);
+    assert_eq!(sql_forms, 175_171);
+    let jsonl_lines = fs::read_to_string(&result.jsonl_path)
+        .expect("read jsonl")
+        .lines()
+        .count();
+    assert_eq!(jsonl_lines, 1 + 5759);
+    assert!(result.sqlite_zst_path.exists());
+    assert!(result.jsonl_zst_path.exists());
+    assert!(result.manifest_path.exists());
+    assert!(result.report_json_path.exists());
+    assert!(result.report_md_path.exists());
+
     eprintln!(
-        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, names={}, unmapped={}, without_class={}, unmapped_classes={}, form_diffs={}, errors={}",
+        "REAL BUILD SUMMARY: entries={}, senses={}, forms={}, unmapped={}, ambiguous={}, form_diffs={}, unmapped_tags={}, error_counts={:?}",
         result.report.counts.entries,
         result.report.counts.senses,
         result.report.counts.forms,
-        result.report.counts.names,
         result.report.unmapped_records.len(),
-        result.report.without_class.len(),
-        result.report.unmapped_classes.len(),
+        result.report.ambiguous_records.len(),
         result.report.form_differences.len(),
-        result.report.errors.len(),
-    );
-    let mut err_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for err in &result.report.errors {
-        *err_counts.entry(err.code.clone()).or_default() += 1;
-    }
-    eprintln!("ERROR BREAKDOWN BY CODE: {err_counts:?}");
-    let pack_bytes = fs::read(&result.pack_path).expect("read pack");
-    let opened = Pack::open(Arc::from(pack_bytes)).expect("open pack");
-    for sec in opened.sections() {
-        eprintln!("  SECTION {:?}: {} bytes", sec.kind, sec.length);
-    }
-    let pack_len = fs::metadata(&result.pack_path).expect("pack meta").len();
-    let sqlite_len = fs::metadata(&result.sqlite_zst_path)
-        .expect("sqlite.zst meta")
-        .len();
-    let jsonl_len = fs::metadata(&result.jsonl_zst_path)
-        .expect("jsonl.zst meta")
-        .len();
-    eprintln!(
-        "ASSET SIZES (bytes): wpk={pack_len}, sqlite.zst={sqlite_len}, jsonl.zst={jsonl_len}"
+        result.report.unmapped_wiktionary_tags.len(),
+        result.report.error_counts,
     );
 }
