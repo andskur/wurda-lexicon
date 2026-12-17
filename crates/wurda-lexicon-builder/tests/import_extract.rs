@@ -1,13 +1,14 @@
 //! Tests for pinned Kaikki extract filtering, gzip/zstd streaming, config parsing, and Wiktextract import.
 
-use std::io::{BufReader, Cursor, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, Pos, ReviewStatus};
 use wurda_lexicon_builder::{
-    BuildConfig, ExtractError, ImportConfig, SourceInput, extract_gz_to_zst, extract_language,
+    BuildConfig, ExtractError, ImportConfig, MAX_JSONL_LINE_BYTES, SourceInput,
+    ZSTD_COMPRESSION_LEVEL, extract_gz_to_zst_streams, extract_language, extract_language_with_cap,
     import_jsonl, open_extract_reader, verify_file_sha256,
 };
 
@@ -54,7 +55,7 @@ fn extract_handles_redirects_missing_lang_numeric_etym_and_permuted_determinism(
 }
 
 #[test]
-fn extract_rejects_malformed_json_and_invalid_utf8_with_line_number() {
+fn extract_rejects_malformed_json_invalid_utf8_and_exact_line_boundary() {
     let bad_json = b"{\"lang_code\":\"gem-pro\",\"word\":\"a\"}\n{bad-json\n";
     let mut out = Vec::new();
     let err = extract_language(
@@ -73,47 +74,77 @@ fn extract_rejects_malformed_json_and_invalid_utf8_with_line_number() {
     )
     .expect_err("invalid UTF-8 must fail");
     assert!(matches!(err, ExtractError::InvalidUtf8 { line: 2 }));
+
+    // Content of exact cap (plus \r\n) must succeed, while cap + 1 must fail with LineTooLong.
+    let prefix = "{\"lang_code\":\"en\",\"p\":\"";
+    let suffix = "\"}";
+    let cap = 64usize;
+    let exact_pad = "a".repeat(cap - prefix.len() - suffix.len());
+    let exact_line = format!("{prefix}{exact_pad}{suffix}\r\n");
+    assert_eq!(exact_line.len() - 2, cap);
+    let mut exact_out = Vec::new();
+    let ok = extract_language_with_cap(
+        BufReader::new(Cursor::new(exact_line.as_bytes())),
+        &mut exact_out,
+        "gem-pro",
+        cap,
+    )
+    .expect("exact cap content plus CRLF must succeed");
+    assert_eq!(ok.total_read, 1);
+
+    let over_pad = "a".repeat(cap + 1 - prefix.len() - suffix.len());
+    let over_line = format!("{prefix}{over_pad}{suffix}\n");
+    let err = extract_language_with_cap(
+        BufReader::new(Cursor::new(over_line.as_bytes())),
+        &mut exact_out,
+        "gem-pro",
+        cap,
+    )
+    .expect_err("cap + 1 must fail");
+    assert!(matches!(
+        err,
+        ExtractError::LineTooLong {
+            line: 1,
+            max_bytes: 64
+        }
+    ));
+    assert_eq!(MAX_JSONL_LINE_BYTES, 16 * 1024 * 1024);
 }
 
 #[test]
-fn extract_gz_to_zst_round_trips_and_parses_build_toml() {
-    let dir = std::env::temp_dir().join("wurda_lexicon_sf378_gz_zst");
-    std::fs::create_dir_all(&dir).unwrap();
-    let gz_path = dir.join("raw.jsonl.gz");
-    let zst_path = dir.join("gem-pro.jsonl.zst");
-
+fn extract_gz_to_zst_streams_in_memory_and_validates_build_toml() {
     let raw_dump = concat!(
         r#"{"title":"redirect","redirect":"other"}"#,
         "\n",
         r#"{"lang_code":"gem-pro","word":"swerdą","pos":"noun"}"#,
         "\n",
     );
+    let mut gz_bytes = Vec::new();
     {
-        let f = std::fs::File::create(&gz_path).unwrap();
-        let mut gz = GzEncoder::new(f, Compression::default());
+        let mut gz = GzEncoder::new(&mut gz_bytes, Compression::default());
         gz.write_all(raw_dump.as_bytes()).unwrap();
         gz.finish().unwrap();
     }
 
-    let summary =
-        extract_gz_to_zst(&gz_path, &zst_path, "gem-pro").expect("gz->zst extract must succeed");
+    let mut zst_bytes = Vec::new();
+    let summary = extract_gz_to_zst_streams(
+        BufReader::new(Cursor::new(&gz_bytes)),
+        &mut zst_bytes,
+        "gem-pro",
+    )
+    .expect("in-memory gz->zst stream must succeed");
     assert_eq!(summary.extract.matched_records, 1);
+    assert_eq!(ZSTD_COMPRESSION_LEVEL, 3);
 
-    let got_zst_sha =
-        verify_file_sha256(&zst_path, &summary.compressed_sha256_hex).expect("zst sha matches");
-    assert_eq!(got_zst_sha, summary.compressed_sha256_hex);
-
+    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(&zst_bytes)).unwrap();
     let mut decompressed = String::new();
-    open_extract_reader(&zst_path)
-        .unwrap()
-        .read_to_string(&mut decompressed)
-        .unwrap();
+    decoder.read_to_string(&mut decompressed).unwrap();
     assert_eq!(
         decompressed,
         "{\"lang_code\":\"gem-pro\",\"word\":\"swerdą\",\"pos\":\"noun\"}\n"
     );
 
-    let toml_str = format!(
+    let valid_toml = format!(
         r#"
 [source]
 name = "English Wiktionary via kaikki.org (wiktextract)"
@@ -122,6 +153,7 @@ extracted = "2026-10-30"
 wiktextract_commit = "19f9a30"
 extract = "gem-pro.jsonl.zst"
 extract_sha256 = "{}"
+extract_content_sha256 = "{}"
 
 [language.gem-pro]
 pairings = ["gem-pro.elder-futhark"]
@@ -130,25 +162,32 @@ pairings = ["gem-pro.elder-futhark"]
 min_sdk = "0.1.0"
 fail_on_unexplained_form_differences = true
 "#,
-        summary.compressed_sha256_hex
+        summary.compressed_sha256_hex, summary.extract.sha256_hex
     );
-    let cfg = BuildConfig::from_toml_str(&toml_str).expect("build.toml must parse");
+    let cfg = BuildConfig::from_toml_str(&valid_toml).expect("valid build.toml must parse");
     assert_eq!(cfg.source.extract_sha256, summary.compressed_sha256_hex);
     assert_eq!(
-        cfg.language["gem-pro"].pairings,
-        vec!["gem-pro.elder-futhark"]
+        cfg.source.extract_content_sha256,
+        summary.extract.sha256_hex
     );
 
-    let err = verify_file_sha256(
-        &zst_path,
-        "0000000000000000000000000000000000000000000000000000000000000000",
-    )
-    .expect_err("wrong checksum must fail");
-    assert!(matches!(err, ExtractError::HashMismatch { .. }));
-
-    let _ = std::fs::remove_file(&gz_path);
-    let _ = std::fs::remove_file(&zst_path);
-    let _ = std::fs::remove_dir(&dir);
+    // Unknown field in [source] (e.g. typo extract_sha265), [language], [release], or top-level [extra].
+    for bad_toml in [
+        valid_toml.replace("extract_sha256 =", "extract_sha265 ="),
+        format!("{valid_toml}\n[extra]\nflag = true\n"),
+        valid_toml.replace("pairings =", "pairing ="),
+        valid_toml.replace("min_sdk =", "min_sdk_extra = \"0\"\nmin_sdk ="),
+        // Non-hex, uppercase, and wrong-length SHA-256 values.
+        valid_toml.replace(&summary.compressed_sha256_hex, &"Z".repeat(64)),
+        valid_toml.replace(
+            &summary.compressed_sha256_hex,
+            &summary.compressed_sha256_hex.to_ascii_uppercase(),
+        ),
+        valid_toml.replace(&summary.extract.sha256_hex, "deadbeef"),
+    ] {
+        let err = BuildConfig::from_toml_str(&bad_toml).expect_err("invalid config must fail");
+        assert!(matches!(err, ExtractError::InvalidConfig(_)));
+    }
 }
 
 #[test]
@@ -184,7 +223,7 @@ fn import_maps_all_classes_etymology_forms_and_reports_edge_cases() {
         r#"{"lang_code":"gem-pro","word":"hwaz","pos":"pron","inflection_templates":[{"name":"gem-decl-pron-hwaz","args":{}}],"senses":[{"glosses":["who"]}]}"#,
         r#"{"lang_code":"gem-pro","word":"kaupōną","pos":"verb","etymology_templates":[{"name":"bor","args":{"1":"gem-pro","2":"la","3":"caupō"}}],"senses":[{"glosses":["to trade"]}]}"#,
         r#"{"lang_code":"gem-pro","word":"ga-","pos":"prefix","senses":[{"glosses":["together"]}]}"#,
-        // 7. Unmapped cases: wrong lang_code, no-gloss, unmapped POS, malformed JSON.
+        // 7. Unmapped cases: wrong lang_code, no-gloss, unmapped POS, malformed JSON, invalid UTF-8.
         r#"{"lang_code":"ang","word":"sweord","pos":"noun","senses":[{"glosses":["sword"]}]}"#,
         r#"{"lang_code":"gem-pro","word":"huldą","pos":"noun","senses":[{"tags":["no-gloss"]}]}"#,
         r#"{"lang_code":"gem-pro","word":"foo","pos":"symbol","senses":[{"glosses":["unknown"]}]}"#,
@@ -207,7 +246,7 @@ fn import_maps_all_classes_etymology_forms_and_reports_edge_cases() {
         report.total_records
     );
 
-    // 1. Real *swerdą shape checks.
+    // 1. Real *swerdą shape checks: unc has term=None, cog Luwian has term="šiḫual-" and gloss="sword".
     let swerda = &report.imported[0];
     assert_eq!(swerda.entry.senses.len(), 1);
     assert_eq!(swerda.entry.senses[0].id, "s1");
@@ -224,13 +263,27 @@ fn import_maps_all_classes_etymology_forms_and_reports_edge_cases() {
         swerda.entry.etymology.links[0].relation,
         EtymologyRelation::Uncertain
     );
-    assert_eq!(swerda.entry.etymology.links[0].term, "disputed");
+    assert_eq!(swerda.entry.etymology.links[0].term, None);
+    assert_eq!(
+        swerda.entry.etymology.links[0].gloss.as_deref(),
+        Some("disputed")
+    );
     assert_eq!(
         swerda.entry.etymology.links[1].relation,
         EtymologyRelation::Derived
     );
-    assert_eq!(swerda.entry.etymology.links[1].term, "*swerdʰ-");
-    assert_eq!(swerda.entry.etymology.links[4].term, "sword");
+    assert_eq!(
+        swerda.entry.etymology.links[1].term.as_deref(),
+        Some("*swerdʰ-")
+    );
+    assert_eq!(
+        swerda.entry.etymology.links[4].term.as_deref(),
+        Some("šiḫual-")
+    );
+    assert_eq!(
+        swerda.entry.etymology.links[4].gloss.as_deref(),
+        Some("sword")
+    );
     assert_eq!(report.skipped_non_cognates, 1);
     assert_eq!(swerda.entry.wiktionary_forms.len(), 2);
 
@@ -395,7 +448,11 @@ fn verify_real_gem_pro_extract_import() {
     };
     let extract_path = Path::new(&path_os);
 
-    if let Some(expected_sha) = std::env::var_os("WURDA_GEM_PRO_EXTRACT_SHA256") {
+    if let Some(cfg_path_os) = std::env::var_os("WURDA_BUILD_CONFIG") {
+        let cfg = BuildConfig::from_path(Path::new(&cfg_path_os)).expect("parse build.toml");
+        cfg.verify_pinned_extract(extract_path)
+            .expect("verify_pinned_extract must pass both transport and content SHA-256");
+    } else if let Some(expected_sha) = std::env::var_os("WURDA_GEM_PRO_EXTRACT_SHA256") {
         let expected = expected_sha.to_string_lossy();
         verify_file_sha256(extract_path, &expected).expect("pinned extract SHA-256");
     }

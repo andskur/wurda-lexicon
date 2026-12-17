@@ -826,21 +826,27 @@ fn map_etymology(
         }
 
         if tpl.name == "unc" {
-            let lang = template_arg(tpl, "2")
-                .filter(|_| template_arg(tpl, "3").is_some() || template_arg(tpl, "4").is_some())
-                .or_else(|| template_arg(tpl, "1"))
-                .unwrap_or(entry_lang);
-            let term = template_arg(tpl, "3")
-                .or_else(|| template_arg(tpl, "4"))
-                .or_else(|| template_arg(tpl, "2"))
-                .unwrap_or("(uncertain)");
-            let gloss = template_arg(tpl, "t")
-                .or_else(|| template_arg(tpl, "gloss"))
-                .map(str::to_owned);
+            let linked_term = template_arg(tpl, "3").or_else(|| template_arg(tpl, "4"));
+            let (lang, term, gloss) = if let Some(t) = linked_term {
+                let l = template_arg(tpl, "2")
+                    .or_else(|| template_arg(tpl, "1"))
+                    .unwrap_or(entry_lang);
+                let g = template_arg(tpl, "t")
+                    .or_else(|| template_arg(tpl, "gloss"))
+                    .map(str::to_owned);
+                (l, Some(t.to_owned()), g)
+            } else {
+                let l = template_arg(tpl, "1").unwrap_or(entry_lang);
+                let g = template_arg(tpl, "t")
+                    .or_else(|| template_arg(tpl, "gloss"))
+                    .or_else(|| template_arg(tpl, "2"))
+                    .map(str::to_owned);
+                (l, None, g)
+            };
             links.push(EtymologyLinkInput {
                 relation: EtymologyRelation::Uncertain,
                 lang: lang.to_owned(),
-                term: term.to_owned(),
+                term,
                 gloss,
                 target_id: None,
                 source: source.clone(),
@@ -849,29 +855,38 @@ fn map_etymology(
             continue;
         }
 
-        let (relation, lang, term) = match tpl.name.as_str() {
+        let (relation, lang, term, gloss_arg4) = match tpl.name.as_str() {
             "inh" => (
                 EtymologyRelation::Inherited,
                 template_arg(tpl, "2"),
-                template_arg(tpl, "3").or_else(|| template_arg(tpl, "4")),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
             ),
             "der" => (
                 EtymologyRelation::Derived,
                 template_arg(tpl, "2"),
-                template_arg(tpl, "3").or_else(|| template_arg(tpl, "4")),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
             ),
             "bor" => (
                 EtymologyRelation::Borrowed,
                 template_arg(tpl, "2"),
-                template_arg(tpl, "3").or_else(|| template_arg(tpl, "4")),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
             ),
             "cog" => (
                 EtymologyRelation::Cognate,
                 template_arg(tpl, "1"),
                 template_arg(tpl, "2")
                     .or_else(|| template_arg(tpl, "3"))
-                    .or_else(|| template_arg(tpl, "4"))
                     .or_else(|| template_arg(tpl, "tr")),
+                template_arg(tpl, "4"),
             ),
             _ => continue,
         };
@@ -880,11 +895,12 @@ fn map_etymology(
         };
         let gloss = template_arg(tpl, "t")
             .or_else(|| template_arg(tpl, "gloss"))
+            .or(gloss_arg4)
             .map(str::to_owned);
         links.push(EtymologyLinkInput {
             relation,
             lang: lang.to_owned(),
-            term: term.to_owned(),
+            term: Some(term.to_owned()),
             gloss,
             target_id: None,
             source: source.clone(),

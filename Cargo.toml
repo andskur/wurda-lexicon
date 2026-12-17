@@ -22,7 +22,7 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-zstd = "0.13"
+zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

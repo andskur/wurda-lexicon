@@ -10,8 +10,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Maximum permitted byte length for a single JSONL record line (16 MiB).
+/// Maximum permitted content byte length for a single JSONL record line (16 MiB).
 pub const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Pinned zstd compression level used by [`extract_gz_to_zst_streams`].
+pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Errors returned during extract filtering, config loading, or checksum verification.
 #[derive(Debug, Error)]
@@ -49,7 +52,7 @@ pub enum ExtractError {
     #[error("invalid build config TOML: {0}")]
     InvalidConfig(String),
 
-    /// Extract file SHA-256 digest does not match the pinned configuration (`extract_hash`).
+    /// Extract file SHA-256 digest does not match `extract_sha256` or `extract_content_sha256`.
     #[error("extract SHA-256 mismatch: expected {expected}, got {actual}")]
     HashMismatch {
         /// Expected lowercase hex SHA-256 digest from config.
@@ -61,6 +64,7 @@ pub enum ExtractError {
 
 /// `[source]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// Human-readable upstream source name.
     pub name: String,
@@ -72,12 +76,15 @@ pub struct SourceConfig {
     pub wiktextract_commit: String,
     /// Extract filename (for example `"gem-pro-2026-10-01.jsonl.zst"`).
     pub extract: String,
-    /// Expected lowercase hex SHA-256 digest of the pinned extract file.
+    /// Expected 64-char lowercase hex SHA-256 digest of the pinned compressed extract file.
     pub extract_sha256: String,
+    /// Expected 64-char lowercase hex SHA-256 digest of the uncompressed sorted JSONL stream.
+    pub extract_content_sha256: String,
 }
 
 /// `[language.<lang>]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LanguageConfig {
     /// Alphabet pairing IDs used to generate rune keys for this language.
     pub pairings: Vec<String>,
@@ -85,6 +92,7 @@ pub struct LanguageConfig {
 
 /// `[release]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseConfig {
     /// Minimum SDK version compatible with packs produced from this config.
     pub min_sdk: String,
@@ -94,8 +102,9 @@ pub struct ReleaseConfig {
 
 /// Top-level `config/build.toml` schema.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildConfig {
-    /// Pinned extract source metadata and checksum.
+    /// Pinned extract source metadata and checksums.
     pub source: SourceConfig,
     /// Per-language configuration keyed by language code.
     pub language: BTreeMap<String, LanguageConfig>,
@@ -104,16 +113,51 @@ pub struct BuildConfig {
 }
 
 impl BuildConfig {
-    /// Parses a `config/build.toml` document from a TOML string.
+    /// Parses and validates a `config/build.toml` document from a TOML string.
     pub fn from_toml_str(toml_str: &str) -> Result<Self, ExtractError> {
-        toml::from_str(toml_str).map_err(|err| ExtractError::InvalidConfig(err.to_string()))
+        let cfg: Self =
+            toml::from_str(toml_str).map_err(|err| ExtractError::InvalidConfig(err.to_string()))?;
+        validate_lower_hex_sha256("source.extract_sha256", &cfg.source.extract_sha256)?;
+        validate_lower_hex_sha256(
+            "source.extract_content_sha256",
+            &cfg.source.extract_content_sha256,
+        )?;
+        Ok(cfg)
     }
 
-    /// Reads and parses `config/build.toml` from disk.
+    /// Reads, parses, and validates `config/build.toml` from disk.
     pub fn from_path(path: &Path) -> Result<Self, ExtractError> {
         let content = std::fs::read_to_string(path)?;
         Self::from_toml_str(&content)
     }
+
+    /// Verifies both the transport file SHA-256 (`extract_sha256`) and the
+    /// uncompressed JSONL content SHA-256 (`extract_content_sha256`) of `extract_path`.
+    pub fn verify_pinned_extract(&self, extract_path: &Path) -> Result<(), ExtractError> {
+        verify_file_sha256(extract_path, &self.source.extract_sha256)?;
+        let mut reader = open_extract_reader(extract_path)?;
+        let content_sha = sha256_reader(&mut reader)?;
+        if content_sha != self.source.extract_content_sha256 {
+            return Err(ExtractError::HashMismatch {
+                expected: self.source.extract_content_sha256.clone(),
+                actual: content_sha,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_lower_hex_sha256(field: &str, value: &str) -> Result<(), ExtractError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(ExtractError::InvalidConfig(format!(
+            "{field} must be 64 lowercase hex characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Summary of an extract operation over a raw wiktextract JSONL stream.
@@ -132,7 +176,7 @@ pub struct ExtractSummary {
 pub struct CompressedExtractSummary {
     /// Uncompressed JSONL line counts and SHA-256 digest.
     pub extract: ExtractSummary,
-    /// Lowercase hex SHA-256 digest of the written `.jsonl.zst` file.
+    /// Lowercase hex SHA-256 digest of the written `.jsonl.zst` stream.
     pub compressed_sha256_hex: String,
 }
 
@@ -194,26 +238,50 @@ pub(crate) fn read_bounded_line<'a, R: BufRead>(
     max_bytes: usize,
 ) -> Result<Option<&'a str>, LineReadError> {
     buf.clear();
-    let n = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', buf)
-        .map_err(LineReadError::Io)?;
-    if n == 0 {
+    let mut saw_any = false;
+    let mut hit_newline = false;
+    let mut oversized = false;
+
+    loop {
+        let available = reader.fill_buf().map_err(LineReadError::Io)?;
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                let slice = &available[..pos];
+                let content = slice.strip_suffix(b"\r").unwrap_or(slice);
+                if buf.len() + content.len() > max_bytes {
+                    oversized = true;
+                } else {
+                    buf.extend_from_slice(content);
+                }
+            }
+            reader.consume(pos + 1);
+            hit_newline = true;
+            break;
+        }
+
+        if !oversized {
+            if buf.len() + available.len() > max_bytes + 1 {
+                oversized = true;
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+
+    if !saw_any {
         return Ok(None);
     }
-    if buf.len() > max_bytes {
-        // Drain remainder of oversized line up to newline so caller can continue if desired.
-        if !buf.ends_with(b"\n") {
-            let mut discard = Vec::new();
-            let _ = reader.read_until(b'\n', &mut discard);
-        }
+    if !oversized && hit_newline && buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    if oversized || buf.len() > max_bytes {
         return Err(LineReadError::TooLong);
-    }
-    if buf.ends_with(b"\n") {
-        buf.pop();
-    }
-    if buf.ends_with(b"\r") {
-        buf.pop();
     }
     std::str::from_utf8(buf)
         .map(Some)
@@ -228,9 +296,20 @@ pub(crate) fn read_bounded_line<'a, R: BufRead>(
 /// are skipped cleanly; malformed non-JSON, non-UTF-8, or oversized lines fail with
 /// a line-numbered [`ExtractError`].
 pub fn extract_language<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    target_lang_code: &str,
+) -> Result<ExtractSummary, ExtractError> {
+    extract_language_with_cap(reader, writer, target_lang_code, MAX_JSONL_LINE_BYTES)
+}
+
+/// Same as [`extract_language`] with an explicit line-length cap (exposed for testing).
+#[doc(hidden)]
+pub fn extract_language_with_cap<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     target_lang_code: &str,
+    max_line_bytes: usize,
 ) -> Result<ExtractSummary, ExtractError> {
     let mut total_read = 0usize;
     let mut line_no = 0usize;
@@ -239,14 +318,14 @@ pub fn extract_language<R: BufRead, W: Write>(
 
     loop {
         line_no += 1;
-        let line = match read_bounded_line(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES) {
+        let line = match read_bounded_line(&mut reader, &mut buf, max_line_bytes) {
             Ok(Some(s)) => s,
             Ok(None) => break,
             Err(LineReadError::Io(err)) => return Err(ExtractError::Io(err)),
             Err(LineReadError::TooLong) => {
                 return Err(ExtractError::LineTooLong {
                     line: line_no,
-                    max_bytes: MAX_JSONL_LINE_BYTES,
+                    max_bytes: max_line_bytes,
                 });
             }
             Err(LineReadError::InvalidUtf8) => {
@@ -314,24 +393,22 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Streams a gzip-compressed raw wiktextract dump (`gz_path`), extracts and sorts
-/// records matching `target_lang_code`, and writes a zstd-compressed extract (`zst_path`),
-/// returning both uncompressed and compressed SHA-256 digests.
-pub fn extract_gz_to_zst(
-    gz_path: &Path,
-    zst_path: &Path,
+/// Streams a gzip-compressed raw wiktextract dump stream (`gz_reader`), extracts and sorts
+/// records matching `target_lang_code`, and writes zstd-compressed output (`zst_writer`) at
+/// [`ZSTD_COMPRESSION_LEVEL`], returning both uncompressed and compressed SHA-256 digests.
+pub fn extract_gz_to_zst_streams<R: BufRead, W: Write>(
+    gz_reader: R,
+    zst_writer: W,
     target_lang_code: &str,
 ) -> Result<CompressedExtractSummary, ExtractError> {
-    let gz_file = File::open(gz_path)?;
-    let decoder = MultiGzDecoder::new(BufReader::new(gz_file));
+    let decoder = MultiGzDecoder::new(gz_reader);
     let reader = BufReader::new(decoder);
 
-    let out_file = File::create(zst_path)?;
     let hashing = HashingWriter {
-        inner: out_file,
+        inner: zst_writer,
         hasher: Sha256::new(),
     };
-    let mut encoder = zstd::stream::write::Encoder::new(hashing, 3)?;
+    let mut encoder = zstd::stream::write::Encoder::new(hashing, ZSTD_COMPRESSION_LEVEL)?;
     let extract = extract_language(reader, &mut encoder, target_lang_code)?;
     let mut hashing = encoder.finish()?;
     hashing.flush()?;
@@ -340,6 +417,35 @@ pub fn extract_gz_to_zst(
         extract,
         compressed_sha256_hex: hex_lower(&hashing.hasher.finalize()),
     })
+}
+
+/// Streams a gzip-compressed raw wiktextract dump file (`gz_path`) into a sibling temporary
+/// file, atomically renaming to `zst_path` on success and removing the temporary file on error.
+pub fn extract_gz_to_zst(
+    gz_path: &Path,
+    zst_path: &Path,
+    target_lang_code: &str,
+) -> Result<CompressedExtractSummary, ExtractError> {
+    let gz_file = File::open(gz_path)?;
+    let gz_reader = BufReader::new(gz_file);
+
+    let file_name = zst_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extract.jsonl.zst");
+    let tmp_path = zst_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let res = (|| {
+        let out_file = File::create(&tmp_path)?;
+        let summary = extract_gz_to_zst_streams(gz_reader, out_file, target_lang_code)?;
+        std::fs::rename(&tmp_path, zst_path)?;
+        Ok(summary)
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 /// Opens a pinned `.jsonl` or `.jsonl.zst` extract file as a buffered reader.
@@ -357,6 +463,10 @@ pub fn open_extract_reader(path: &Path) -> Result<Box<dyn BufRead>, ExtractError
 pub fn sha256_file(path: &Path) -> Result<String, ExtractError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
+    sha256_reader(&mut reader)
+}
+
+fn sha256_reader<R: Read>(reader: &mut R) -> Result<String, ExtractError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {

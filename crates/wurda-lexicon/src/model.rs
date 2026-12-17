@@ -395,8 +395,8 @@ pub struct EtymologyLink {
     pub relation: EtymologyRelation,
     /// Language code in `STRINGS`.
     pub lang: StringId,
-    /// Term in that language.
-    pub term: String,
+    /// Term in that language (`None` for bare or descriptive uncertainty markers).
+    pub term: Option<String>,
     /// Optional gloss of the linked term.
     pub gloss: Option<String>,
     /// Target Wurda entry ID when present in the pack.
