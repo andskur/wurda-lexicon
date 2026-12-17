@@ -3,13 +3,26 @@
 
 //! Wurda Lexicon builder, importer, validator, and pack writer crate.
 
+pub mod build;
 pub mod curated;
+pub mod export;
 pub mod extract;
 pub mod ids;
 pub mod import;
 pub mod pack_writer;
+pub mod report;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+
+pub use build::{BuildError, BuildOutput, BuildRequest, DataRepoLayout, run_build};
+pub use export::{
+    ExportError, compress_asset_zst, write_jsonl_export, write_jsonl_export_file,
+    write_sqlite_export_file,
+};
+pub use report::{
+    BuildReport, CuratedDiffRecord, DiagnosticItem, DiffCounts, EntryFieldChange,
+    EntrySpellingInfo, FormDiffItem, SpellingChangeItem,
+};
 
 pub use curated::{
     ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
@@ -24,7 +37,7 @@ pub use extract::{
     BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,
     MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, ZSTD_COMPRESSION_LEVEL, extract_gz_to_zst,
     extract_gz_to_zst_streams, extract_language, extract_language_with_cap, open_extract_reader,
-    sha256_file, verify_file_sha256,
+    sha256_file, validate_language_tag, verify_file_sha256,
 };
 pub use ids::{
     AssignMode, ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId,

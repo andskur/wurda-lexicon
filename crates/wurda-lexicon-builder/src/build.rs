@@ -1,0 +1,1618 @@
+//! End-to-end release and preview builder pipeline combining import, IDs, curated layer,
+//! Morphology inflection generation, Alphabet runic spelling, exports, and diff reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
+use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
+use wurda_lexicon::{
+    DataVersion, FormOrigin, Gender, ManifestError, OverrideKind, Pack, PackError, PackSource,
+    RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
+};
+use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
+use wurda_morphology::{
+    AcceptedDifference, ClassInfo, GenerateRequest, Morphology, Origin as MorphOrigin, Override,
+    PrincipalParts, Row as MorphRow, StemRule,
+};
+
+use crate::build_manifest_pack;
+use crate::curated::{
+    BuildMode, CuratedError, CuratedFile, ReviewersFile, WorksFile, apply_curated_on_import,
+    load_curated_dir,
+};
+use crate::export::{
+    ExportError, compress_asset_zst, write_jsonl_export_file, write_sqlite_export_file,
+};
+use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
+use crate::ids::{IdError, IdMap, IdState};
+use crate::import::{ImportConfig, ImportError, ImportReport, import_jsonl};
+use crate::pack_writer::{
+    DescendantInput, EntryInput, FormInput, FormOverrideInput, PackInput, PackMetaInput,
+    PackWriter, SourceInput, WriterError,
+};
+use crate::report::{
+    BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
+};
+
+/// Errors returned by the builder pipeline.
+#[derive(Debug, Error)]
+pub enum BuildError {
+    /// Filesystem I/O failure.
+    #[error("build I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Configuration or pinned extract checksum failure (`extract_hash`).
+    #[error("extract verification or config error: {0}")]
+    Extract(#[from] ExtractError),
+
+    /// JSONL extract stream error.
+    #[error("import stream error: {0}")]
+    Import(#[from] ImportError),
+
+    /// Stable ID map parsing or lifecycle error.
+    #[error("ID map error: {0}")]
+    IdMap(#[from] IdError),
+
+    /// Curated layer parsing or release validation error.
+    #[error("curated layer error: {0}")]
+    Curated(#[from] CuratedError),
+
+    /// Release manifest validation or encoding error.
+    #[error("manifest error: {0}")]
+    Manifest(#[from] ManifestError),
+
+    /// Binary `.wpk` serialization error.
+    #[error("pack writer error: {0}")]
+    Writer(#[from] WriterError),
+
+    /// Verification of generated `.wpk` or opening `previous_pack` failed.
+    #[error("pack verification error: {0}")]
+    Pack(#[from] PackError),
+
+    /// SQLite or JSONL export error.
+    #[error("export error: {0}")]
+    Export(#[from] ExportError),
+
+    /// Build configuration or dependency engine validation error.
+    #[error("invalid build request: {0}")]
+    InvalidRequest(String),
+
+    /// Release build stopped due to validation, form difference, morphology, spelling, or lifecycle errors.
+    #[error("release build blocked with {} diagnostic error(s): {:?}", .0.errors.len(), .0.error_counts)]
+    ReleaseBlocked(Box<BuildReport>),
+}
+
+impl BuildError {
+    /// Returns a specification builder error code when applicable.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Extract(ExtractError::HashMismatch { .. }) => "extract_hash",
+            Self::Curated(err) => err.code(),
+            Self::ReleaseBlocked(report) => report
+                .errors
+                .first()
+                .map_or("validation_error", |d| d.code.as_str()),
+            _ => "build_error",
+        }
+    }
+}
+
+/// Paths inside a `wurda-lexicon-data` repository layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRepoLayout {
+    /// Path to `config/build.toml`.
+    pub config_path: PathBuf,
+    /// Path to `ids/<lang>.tsv`.
+    pub id_map_path: PathBuf,
+    /// Path to `curated/<lang>/`.
+    pub curated_dir: PathBuf,
+    /// Path to `sources/works.yaml`.
+    pub works_path: PathBuf,
+    /// Path to `reviewers.yaml`.
+    pub reviewers_path: PathBuf,
+}
+
+impl DataRepoLayout {
+    /// Resolves standard `wurda-lexicon-data` paths for `lang` under `root`.
+    pub fn from_root(root: &Path, lang: &str) -> Self {
+        let safe_lang = if validate_language_tag(lang).is_ok() {
+            lang
+        } else {
+            "_invalid_lang"
+        };
+        Self {
+            config_path: root.join("config").join("build.toml"),
+            id_map_path: root.join("ids").join(format!("{safe_lang}.tsv")),
+            curated_dir: root.join("curated").join(safe_lang),
+            works_path: root.join("sources").join("works.yaml"),
+            reviewers_path: root.join("reviewers.yaml"),
+        }
+    }
+}
+
+/// Inputs required to execute [`run_build`].
+pub struct BuildRequest<'a> {
+    /// Target language code (for example `"gem-pro"`).
+    pub language: &'a str,
+    /// Release data version tag (`YYYY.MM.DD-N`).
+    pub data_version: &'a str,
+    /// ISO build date (`YYYY-MM-DD`) used for new ID map rows.
+    pub build_date: &'a str,
+    /// Build mode (`Preview` records failures; `Release` stops on failures).
+    pub mode: BuildMode,
+    /// Layout pointing at config, ID map, curated YAML dir, works, and reviewers.
+    pub repo: &'a DataRepoLayout,
+    /// Path to the pinned `.jsonl.zst` or `.jsonl` extract file matching `config.source.extract`.
+    pub extract_path: &'a Path,
+    /// Directory where release assets (`*.wpk`, `*.sqlite.zst`, `*.jsonl.zst`, `manifest.json`, `report.*`) are written.
+    pub output_dir: &'a Path,
+    /// Optional previous release `.wpk` bytes for computing [`BuildReport`] diffs.
+    pub previous_pack_bytes: Option<&'a [u8]>,
+    /// Optional release download URL prefix (defaults to `https://github.com/andskur/wurda-lexicon-data/releases/download/<data_version>`).
+    pub download_base_url: Option<&'a str>,
+    /// Optional custom Alphabet engine; defaults to [`Alphabet::builtin`].
+    pub alphabet: Option<&'a Alphabet>,
+    /// Optional custom Morphology engine; defaults to [`Morphology::builtin`].
+    pub morphology: Option<&'a Morphology>,
+}
+
+/// Artifact paths, counts, report, and manifest produced by [`run_build`].
+#[derive(Debug, Clone)]
+pub struct BuildOutput {
+    /// Path to the generated `.wpk` pack file.
+    pub pack_path: PathBuf,
+    /// SHA-256 hex digest of the `.wpk` pack file.
+    pub pack_sha256: String,
+    /// Path to the uncompressed `.sqlite` export.
+    pub sqlite_path: PathBuf,
+    /// Path to the compressed `.sqlite.zst` export.
+    pub sqlite_zst_path: PathBuf,
+    /// Path to the uncompressed `.jsonl` export.
+    pub jsonl_path: PathBuf,
+    /// Path to the compressed `.jsonl.zst` export.
+    pub jsonl_zst_path: PathBuf,
+    /// Path to `manifest.json` (unsigned draft ready for `wurda sign`).
+    pub manifest_path: PathBuf,
+    /// Path to `report.json`.
+    pub report_json_path: PathBuf,
+    /// Path to `report.md`.
+    pub report_md_path: PathBuf,
+    /// Unsigned draft manifest describing the built pack.
+    pub manifest: ReleaseManifest,
+    /// Structured diff and diagnostic report.
+    pub report: BuildReport,
+    /// Updated ID map in `Release` mode (never persisted in `Preview` mode).
+    pub updated_id_map: Option<IdMap>,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> (R, String) {
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        (self.inner, hex)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn is_valid_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Executes all nine steps of the Wurda Lexicon builder pipeline.
+pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
+    validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
+    DataVersion::parse(req.data_version).map_err(|reason| {
+        BuildError::InvalidRequest(format!(
+            "invalid data_version '{}': {reason}",
+            req.data_version
+        ))
+    })?;
+    if let Some(base_url) = req.download_base_url {
+        let trimmed = base_url.trim_end_matches('/');
+        if !is_valid_https_url(trimmed) {
+            return Err(BuildError::InvalidRequest(format!(
+                "invalid download_base_url '{base_url}': expected valid https:// URL without userinfo or control characters"
+            )));
+        }
+    }
+
+    let config = BuildConfig::from_path(&req.repo.config_path)?;
+    let lang_cfg = config.language.get(req.language).ok_or_else(|| {
+        BuildError::InvalidRequest(format!(
+            "config/build.toml missing [language.{}] section",
+            req.language
+        ))
+    })?;
+
+    // Check pinned filename before opening.
+    let actual_name = req.extract_path.file_name().and_then(|n| n.to_str());
+    if actual_name != Some(config.source.extract.as_str()) {
+        return Err(BuildError::Extract(ExtractError::InvalidConfig(format!(
+            "extract filename '{}' does not match pinned config.source.extract '{}'",
+            actual_name.unwrap_or(""),
+            config.source.extract
+        ))));
+    }
+
+    let alphabet = req.alphabet.unwrap_or_else(|| Alphabet::builtin());
+    let morphology = req.morphology.unwrap_or_else(|| Morphology::builtin());
+
+    // Step 1 & Step 2: Single-open streaming SHA-256 verification alongside JSONL import.
+    let import_report = stream_verify_and_import(&config, req.extract_path, req.language)?;
+
+    // Step 3 & 4: Load ID map + catalogs + curated files and apply transitions cleanly.
+    let works = if req.repo.works_path.exists() {
+        WorksFile::from_path(&req.repo.works_path)?
+    } else {
+        WorksFile::default()
+    };
+    let reviewers = if req.repo.reviewers_path.exists() {
+        ReviewersFile::from_path(&req.repo.reviewers_path)?
+    } else {
+        ReviewersFile::default()
+    };
+    let mut id_map = if req.repo.id_map_path.exists() {
+        IdMap::from_path(&req.repo.id_map_path)?
+    } else {
+        IdMap::default()
+    };
+    let curated_files: Vec<CuratedFile> = load_curated_dir(&req.repo.curated_dir, req.language)?;
+
+    let mut imported_work = import_report.imported;
+    let mut working_id_map = id_map.clone();
+    let (mut entries, apply_report) = apply_curated_on_import(
+        &curated_files,
+        &mut imported_work,
+        &mut working_id_map,
+        &works,
+        &reviewers,
+        req.build_date,
+        req.mode,
+    )?;
+    if req.mode == BuildMode::Release {
+        id_map = working_id_map.clone();
+    }
+
+    let mut report = BuildReport {
+        data_version: req.data_version.to_owned(),
+        alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
+        new_ids: apply_report.newly_assigned_ids.clone(),
+        unmatched_ids: apply_report
+            .unmatched
+            .iter()
+            .map(|r| r.id.clone())
+            .collect(),
+        pending_records: apply_report
+            .pending_new
+            .iter()
+            .map(|r| format!("{} ({})", r.key.page, r.reason))
+            .collect(),
+        ambiguous_records: apply_report
+            .ambiguous_records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| format!("{} [{} #{}]: {}", r.key.page, r.key.pos, idx + 1, r.reason))
+            .collect(),
+        unmapped_records: import_report.unmapped,
+        without_class: import_report
+            .without_class
+            .iter()
+            .map(|k| format!("{} ({})", k.page, k.pos))
+            .collect(),
+        unmapped_classes: import_report
+            .unmapped_classes
+            .iter()
+            .map(|(k, desc)| (format!("{} ({})", k.page, k.pos), desc.clone()))
+            .collect(),
+        needs_override_review: import_report
+            .needs_override_review
+            .iter()
+            .map(|k| format!("{} ({})", k.page, k.pos))
+            .collect(),
+        stale_changes: apply_report
+            .stale
+            .iter()
+            .map(CuratedDiffRecord::from)
+            .collect(),
+        unreviewed_changes: apply_report
+            .unreviewed
+            .iter()
+            .map(CuratedDiffRecord::from)
+            .collect(),
+        unsourced_changes: apply_report
+            .unsourced
+            .iter()
+            .map(CuratedDiffRecord::from)
+            .collect(),
+        ..BuildReport::default()
+    };
+
+    for item in &report.unsourced_changes {
+        report.errors.push(DiagnosticItem {
+            code: "unsourced_fact".to_owned(),
+            entry_id: item.id.clone(),
+            detail: item.detail.clone(),
+        });
+    }
+
+    // Release gate on unresolved ID lifecycle records (unmatched / pending / ambiguous).
+    if req.mode == BuildMode::Release {
+        for id in &report.unmatched_ids {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: id.clone(),
+                detail: "active ID map row unmatched in release build".to_owned(),
+            });
+        }
+        for pending in &report.pending_records {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: pending.clone(),
+                detail: "pending record unresolved in release build".to_owned(),
+            });
+        }
+        for amb in &report.ambiguous_records {
+            report.errors.push(DiagnosticItem {
+                code: "unmatched_id".to_owned(),
+                entry_id: amb.clone(),
+                detail: "ambiguous duplicate import key unresolved in release build".to_owned(),
+            });
+        }
+    }
+
+    let redirects = collect_redirects(&working_id_map);
+    let active_ids: BTreeSet<String> = working_id_map
+        .entries()
+        .values()
+        .filter(|e| e.state == IdState::Active)
+        .map(|e| e.id.clone())
+        .chain(entries.iter().map(|e| e.id.clone()))
+        .collect();
+    let redirect_map: BTreeMap<String, RedirectTarget> = redirects
+        .iter()
+        .map(|r| (r.old_id.clone(), r.target.clone()))
+        .collect();
+
+    // Step 5: Validate sources and classes.
+    let classes_by_id: BTreeMap<String, &ClassInfo> = morphology
+        .classes(req.language)
+        .map_err(|err| BuildError::InvalidRequest(err.to_string()))?
+        .iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    let accepted_diffs = morphology
+        .accepted(req.language)
+        .map_err(|err| BuildError::InvalidRequest(err.to_string()))?;
+
+    validate_entry_sources(&entries, &works, &mut report);
+
+    // Step 6: Generate forms with Morphology and compare against Wiktionary.
+    let suffix_rules = SuffixExpansionRules::from_language_config(req.language, lang_cfg);
+    generate_and_compare_forms(
+        &mut entries,
+        morphology,
+        &classes_by_id,
+        accepted_diffs,
+        &suffix_rules,
+        config.release.fail_on_unexplained_form_differences,
+        req.mode,
+        &mut report,
+    );
+
+    if req.mode == BuildMode::Release {
+        for (entry_id, raw_slot) in &report.uncompared_verb_slots {
+            report.errors.push(DiagnosticItem {
+                code: "uncompared_verb_slot".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("finite Wiktionary verb slot '{raw_slot}' lacks tense tag"),
+            });
+        }
+        for (entry_id, ud_slot, raw_suffix) in &report.suffix_only_wiktionary_cells {
+            report.errors.push(DiagnosticItem {
+                code: "suffix_only_wiktionary_cell".to_owned(),
+                entry_id: entry_id.clone(),
+                detail: format!("suffix form '{raw_suffix}' at {ud_slot} has no sibling full form"),
+            });
+        }
+    }
+
+    // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
+    let (orthography_majors, current_spellings) =
+        spell_entries_and_forms(&mut entries, alphabet, &lang_cfg.pairings, &mut report)?;
+
+    // Step 8: Resolve etymology and descendant targets and check dangling explicit IDs.
+    resolve_and_validate_targets(&mut entries, &active_ids, &redirect_map, &mut report);
+
+    // Compute diff against verified previous pack if provided.
+    let prev_pack = req
+        .previous_pack_bytes
+        .map(|bytes| -> Result<Pack, PackError> {
+            let p = Pack::open(Arc::from(bytes))?;
+            p.verify()?;
+            Ok(p)
+        })
+        .transpose()?;
+    report.compute_diff(
+        &entries,
+        &current_spellings,
+        &redirects,
+        prev_pack.as_ref(),
+        Some(alphabet),
+    )?;
+
+    fs::create_dir_all(req.output_dir)?;
+    let report_json_path = req.output_dir.join("report.json");
+    let report_md_path = req.output_dir.join("report.md");
+    write_atomic(
+        &report_json_path,
+        &report
+            .to_json_vec()
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?,
+    )?;
+    write_atomic(&report_md_path, report.to_markdown().as_bytes())?;
+
+    if req.mode == BuildMode::Release && !report.errors.is_empty() {
+        return Err(BuildError::ReleaseBlocked(Box::new(report)));
+    }
+
+    // Step 9: Assemble PackInput, write `.wpk`, SQLite, JSONL, diff report, and manifest draft.
+    let pack_input = PackInput {
+        meta: PackMetaInput {
+            data_version: req.data_version.to_owned(),
+            languages: vec![req.language.to_owned()],
+            sources: vec![PackSource {
+                id: format!("enwiktionary-{}", config.source.dump_date),
+                name: config.source.name.clone(),
+                licence: "CC BY-SA 4.0".to_owned(),
+                url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
+                attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
+            }],
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0".to_owned(),
+            builder_version: env!("CARGO_PKG_VERSION").to_owned(),
+            alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
+            morphology_table_pack: Some(morphology.table_pack_version().to_owned()),
+            orthography_majors,
+        },
+        entries,
+        redirects,
+    };
+
+    fs::create_dir_all(req.output_dir)?;
+
+    let stem = format!("wurda-lexicon-{}-{}", req.language, req.data_version);
+    let pack_filename = format!("{stem}.wpk");
+    let pack_path = req.output_dir.join(&pack_filename);
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
+    let opened = Pack::open(Arc::clone(&pack_arc))?;
+    opened.verify()?;
+    write_atomic(&pack_path, &pack_arc)?;
+    let pack_sha256 = sha256_hex(&pack_arc);
+
+    let sqlite_path = req.output_dir.join(format!("{stem}.sqlite"));
+    let sqlite_zst_path = req.output_dir.join(format!("{stem}.sqlite.zst"));
+    write_sqlite_export_file(&sqlite_path, &pack_input)?;
+    compress_asset_zst(&sqlite_path, &sqlite_zst_path)?;
+
+    let jsonl_path = req.output_dir.join(format!("{stem}.jsonl"));
+    let jsonl_zst_path = req.output_dir.join(format!("{stem}.jsonl.zst"));
+    write_jsonl_export_file(&jsonl_path, &pack_input)?;
+    compress_asset_zst(&jsonl_path, &jsonl_zst_path)?;
+
+    let base_url = req.download_base_url.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "https://github.com/andskur/wurda-lexicon-data/releases/download/{}",
+            req.data_version
+        )
+    });
+    let pack_url = format!("{}/{}", base_url.trim_end_matches('/'), pack_filename);
+    let manifest = ReleaseManifest::new(
+        req.data_version,
+        &config.release.min_sdk,
+        vec![build_manifest_pack(
+            format!("lexicon-{}", req.language),
+            req.language,
+            pack_url,
+            &pack_arc,
+            format!("{pack_filename}.minisig"),
+        )],
+    );
+    let manifest_bytes = manifest.to_json_vec()?;
+    let manifest_path = req.output_dir.join("manifest.json");
+    write_atomic(&manifest_path, &manifest_bytes)?;
+
+    Ok(BuildOutput {
+        pack_path,
+        pack_sha256,
+        sqlite_path,
+        sqlite_zst_path,
+        jsonl_path,
+        jsonl_zst_path,
+        manifest_path,
+        report_json_path,
+        report_md_path,
+        manifest,
+        report,
+        updated_id_map: (req.mode == BuildMode::Release).then_some(id_map),
+    })
+}
+
+fn stream_verify_and_import(
+    config: &BuildConfig,
+    extract_path: &Path,
+    language: &str,
+) -> Result<ImportReport, BuildError> {
+    let is_zst = extract_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+    if !is_zst {
+        return Err(BuildError::Extract(ExtractError::InvalidConfig(format!(
+            "extract '{}' must be a pinned .jsonl.zst file",
+            extract_path.display()
+        ))));
+    }
+
+    let file = File::open(extract_path)?;
+    let import_cfg = ImportConfig {
+        dump_date: config.source.dump_date.clone(),
+        lang_code: language.to_owned(),
+    };
+
+    let compressed_hasher = HashingReader::new(file);
+    let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
+    let mut content_hasher = HashingReader::new(decoder);
+    let import_res = {
+        let reader = BufReader::new(&mut content_hasher);
+        import_jsonl(reader, &import_cfg)
+    };
+    let drain_content_err = io::copy(&mut content_hasher, &mut io::sink()).err();
+    let (decoder, content_sha) = content_hasher.finish();
+    let mut compressed_reader = decoder.finish();
+    let drain_compressed_err = io::copy(&mut compressed_reader, &mut io::sink()).err();
+    let (_file, compressed_sha) = compressed_reader.into_inner().finish();
+
+    // Always report compressed or uncompressed checksum mismatch before any zstd/JSON parse error.
+    if compressed_sha != config.source.extract_sha256 {
+        return Err(BuildError::Extract(ExtractError::HashMismatch {
+            expected: config.source.extract_sha256.clone(),
+            actual: compressed_sha,
+        }));
+    }
+    if content_sha != config.source.extract_content_sha256 {
+        return Err(BuildError::Extract(ExtractError::HashMismatch {
+            expected: config.source.extract_content_sha256.clone(),
+            actual: content_sha,
+        }));
+    }
+    if let Some(err) = drain_compressed_err {
+        return Err(BuildError::Io(err));
+    }
+    if let Some(err) = drain_content_err {
+        return Err(BuildError::Io(err));
+    }
+    Ok(import_res?)
+}
+
+fn collect_redirects(id_map: &IdMap) -> Vec<RedirectRecord> {
+    let mut out = Vec::new();
+    for row in id_map.entries().values() {
+        match &row.state {
+            IdState::Active => {}
+            IdState::Redirect(target) => {
+                out.push(RedirectRecord {
+                    old_id: row.id.clone(),
+                    target: RedirectTarget::Redirect(target.clone()),
+                });
+            }
+            IdState::Retired => {
+                out.push(RedirectRecord {
+                    old_id: row.id.clone(),
+                    target: RedirectTarget::Retired,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.old_id.cmp(&b.old_id));
+    out
+}
+
+fn validate_entry_sources(entries: &[EntryInput], works: &WorksFile, report: &mut BuildReport) {
+    for entry in entries {
+        if entry.sources.is_empty() {
+            report.errors.push(DiagnosticItem {
+                code: "unsourced_fact".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: "entry has no sources".to_owned(),
+            });
+        }
+        for src in &entry.sources {
+            check_source(src, &entry.id, "entry", works, report);
+        }
+        if let Some(g) = &entry.gender {
+            check_source(&g.source, &entry.id, "gender", works, report);
+        }
+        if let Some(c) = &entry.class {
+            check_source(&c.source, &entry.id, "class", works, report);
+        }
+        if let Some(s) = &entry.stems {
+            check_source(&s.source, &entry.id, "stems", works, report);
+        }
+        for ov in &entry.overrides {
+            check_source(&ov.source, &entry.id, "override", works, report);
+        }
+        for sense in &entry.senses {
+            for gloss in &sense.glosses {
+                check_source(&gloss.source, &entry.id, "gloss", works, report);
+            }
+        }
+        if let Some(name) = &entry.name {
+            if name.sources.is_empty() {
+                report.errors.push(DiagnosticItem {
+                    code: "unsourced_fact".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail: "name metadata has no sources".to_owned(),
+                });
+            }
+            for src in &name.sources {
+                check_source(src, &entry.id, "name", works, report);
+            }
+        }
+        for link in &entry.etymology.links {
+            check_source(&link.source, &entry.id, "etymology", works, report);
+        }
+        check_descendant_sources(&entry.etymology.descendants, &entry.id, works, report);
+    }
+}
+
+fn check_descendant_sources(
+    nodes: &[DescendantInput],
+    entry_id: &str,
+    works: &WorksFile,
+    report: &mut BuildReport,
+) {
+    for node in nodes {
+        check_source(&node.source, entry_id, "descendant", works, report);
+        check_descendant_sources(&node.children, entry_id, works, report);
+    }
+}
+
+fn check_source(
+    src: &SourceInput,
+    entry_id: &str,
+    fact_name: &str,
+    works: &WorksFile,
+    report: &mut BuildReport,
+) {
+    match src {
+        SourceInput::Wiktionary {
+            page,
+            url,
+            dump_date,
+        } => {
+            if page.trim().is_empty() || url.trim().is_empty() || dump_date.trim().is_empty() {
+                report.errors.push(DiagnosticItem {
+                    code: "unsourced_fact".to_owned(),
+                    entry_id: entry_id.to_owned(),
+                    detail: format!("{fact_name} Wiktionary source has empty field"),
+                });
+            }
+        }
+        SourceInput::Work { work, locator } => {
+            if work.trim().is_empty() || locator.trim().is_empty() {
+                report.errors.push(DiagnosticItem {
+                    code: "unsourced_fact".to_owned(),
+                    entry_id: entry_id.to_owned(),
+                    detail: format!("{fact_name} work source has empty key or locator"),
+                });
+            } else if !works.works.contains_key(work) {
+                report.errors.push(DiagnosticItem {
+                    code: "unsourced_fact".to_owned(),
+                    entry_id: entry_id.to_owned(),
+                    detail: format!("{fact_name} cites unknown work '{work}'"),
+                });
+            }
+        }
+        SourceInput::Inscription { inscription } => {
+            if inscription.trim().is_empty() {
+                report.errors.push(DiagnosticItem {
+                    code: "unsourced_fact".to_owned(),
+                    entry_id: entry_id.to_owned(),
+                    detail: format!("{fact_name} inscription source is empty"),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_and_compare_forms(
+    entries: &mut [EntryInput],
+    morphology: &Morphology,
+    classes_by_id: &BTreeMap<String, &ClassInfo>,
+    accepted: &[AcceptedDifference],
+    suffix_rules: &SuffixExpansionRules,
+    fail_on_diff: bool,
+    mode: BuildMode,
+    report: &mut BuildReport,
+) {
+    for entry in entries {
+        let Some(class_fact) = &entry.class else {
+            continue;
+        };
+        let class_id = class_fact.value.as_str();
+        let Some(class_info) = classes_by_id.get(class_id) else {
+            report.errors.push(DiagnosticItem {
+                code: "unknown_class".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: format!("inflection class '{class_id}' is not defined in Morphology"),
+            });
+            continue;
+        };
+
+        let morph_gender = entry.gender.as_ref().map(|g| to_morph_gender(g.value));
+        let morph_stems = match build_principal_parts(class_info, entry) {
+            Ok(stems) => stems,
+            Err(detail) => {
+                report.errors.push(DiagnosticItem {
+                    code: "morphology_error".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail,
+                });
+                continue;
+            }
+        };
+        let morph_overrides = match convert_overrides(&entry.overrides) {
+            Ok(ovs) => ovs,
+            Err(detail) => {
+                report.errors.push(DiagnosticItem {
+                    code: "morphology_error".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail,
+                });
+                continue;
+            }
+        };
+
+        let req = GenerateRequest {
+            language: &entry.lang,
+            lemma: &entry.lemma,
+            class: class_id,
+            gender: morph_gender,
+            stems: morph_stems.as_ref(),
+            overrides: &morph_overrides,
+        };
+        match morphology.generate(&req) {
+            Ok(paradigm) => {
+                let mut form_rows = Vec::new();
+                for row in &paradigm.rows {
+                    let slot = row.slot.to_string();
+                    for form in &row.forms {
+                        let origin = match form.origin {
+                            MorphOrigin::Generated => FormOrigin::Generated,
+                            MorphOrigin::Override => FormOrigin::Overridden,
+                        };
+                        form_rows.push(FormInput {
+                            slot: slot.clone(),
+                            form: form.text.clone(),
+                            origin,
+                            rune_keys: Vec::new(),
+                        });
+                    }
+                }
+                entry.forms = form_rows;
+
+                compare_with_wiktionary(
+                    entry,
+                    class_info,
+                    &paradigm.rows,
+                    accepted,
+                    suffix_rules,
+                    fail_on_diff,
+                    mode,
+                    report,
+                );
+            }
+            Err(err) => {
+                report.errors.push(DiagnosticItem {
+                    code: "morphology_error".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn build_principal_parts(
+    class_info: &ClassInfo,
+    entry: &EntryInput,
+) -> Result<Option<PrincipalParts>, String> {
+    match &class_info.stem {
+        StemRule::PrincipalParts { count } => {
+            let Some(stems_fact) = &entry.stems else {
+                return Err(format!(
+                    "class '{}' requires {count} principal-part stems",
+                    class_info.id
+                ));
+            };
+            let s = &stems_fact.value;
+            match (*count, s.len()) {
+                (4, 4) => Ok(Some(PrincipalParts {
+                    present: s[0].clone(),
+                    past_sing: s[1].clone(),
+                    past_plur: s[2].clone(),
+                    past_participle: s[3].clone(),
+                })),
+                (3, 3) => Ok(Some(PrincipalParts {
+                    present: s[0].clone(),
+                    past_sing: s[1].clone(),
+                    past_plur: s[2].clone(),
+                    past_participle: String::new(),
+                })),
+                (_, got) => Err(format!(
+                    "class '{}' requires {count} principal-part stems, got {got}",
+                    class_info.id
+                )),
+            }
+        }
+        StemRule::Strip { .. } | StemRule::StripAny { .. } | StemRule::FullOverride => Ok(None),
+    }
+}
+
+fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, String> {
+    let mut out = Vec::with_capacity(overrides.len());
+    let mut full_rows: BTreeMap<Slot, Vec<wurda_morphology::Form>> = BTreeMap::new();
+
+    for ov in overrides {
+        let slot = Slot::parse(&ov.slot)
+            .map_err(|err| format!("invalid override slot '{}': {err}", ov.slot))?;
+        match ov.kind {
+            OverrideKind::Form => {
+                let text = ov
+                    .form
+                    .clone()
+                    .ok_or_else(|| format!("form override for '{}' missing form text", ov.slot))?;
+                out.push(Override::Forms {
+                    slot,
+                    forms: vec![text],
+                });
+            }
+            OverrideKind::Addition => {
+                let text = ov.form.clone().ok_or_else(|| {
+                    format!("addition override for '{}' missing form text", ov.slot)
+                })?;
+                out.push(Override::Add { slot, form: text });
+            }
+            OverrideKind::Defective => {
+                out.push(Override::Defective { slot });
+            }
+            OverrideKind::FullTable => {
+                let text = ov.form.clone().ok_or_else(|| {
+                    format!("full_table override for '{}' missing form text", ov.slot)
+                })?;
+                full_rows
+                    .entry(slot)
+                    .or_default()
+                    .push(wurda_morphology::Form {
+                        text,
+                        origin: MorphOrigin::Override,
+                        rules: Vec::new(),
+                    });
+            }
+        }
+    }
+
+    if !full_rows.is_empty() {
+        let rows = full_rows
+            .into_iter()
+            .map(|(slot, forms)| MorphRow { slot, forms })
+            .collect();
+        out.push(Override::Full { rows });
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct RawCellForms {
+    full_forms: Vec<String>,
+    suffixes: Vec<String>,
+}
+
+struct SuffixExpansionRules {
+    pairs: Vec<(String, String)>,
+    endings: Vec<String>,
+}
+
+impl SuffixExpansionRules {
+    fn from_language_config(language: &str, cfg: &LanguageConfig) -> Self {
+        if !cfg.sibling_suffix_pairs.is_empty() || !cfg.sibling_suffix_endings.is_empty() {
+            return Self {
+                pairs: cfg
+                    .sibling_suffix_pairs
+                    .iter()
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+                endings: cfg.sibling_suffix_endings.clone(),
+            };
+        }
+        if language == "gem-pro" {
+            // Legacy fallback when `[language.gem-pro]` in `config/build.toml` omits
+            // `sibling_suffix_pairs` / `sibling_suffix_endings`.
+            return Self {
+                pairs: vec![("ijas".to_owned(), "īs".to_owned())],
+                endings: vec![
+                    "asuh".to_owned(),
+                    "as".to_owned(),
+                    "ą".to_owned(),
+                    "į".to_owned(),
+                    "ų".to_owned(),
+                ],
+            };
+        }
+        Self {
+            pairs: Vec::new(),
+            endings: Vec::new(),
+        }
+    }
+}
+
+fn expand_suffix_against_sibling(
+    sibling: &str,
+    raw_suffix: &str,
+    rules: &SuffixExpansionRules,
+) -> Option<String> {
+    let suffix = raw_suffix.strip_prefix('-')?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let clean_sib = sibling.trim().trim_start_matches('*');
+    for (sib_ending, target_suffix) in &rules.pairs {
+        if suffix == target_suffix
+            && let Some(stem) = clean_sib.strip_suffix(sib_ending.as_str())
+        {
+            return Some(format!("{stem}{suffix}"));
+        }
+    }
+    for ending in &rules.endings {
+        if let Some(stem) = clean_sib.strip_suffix(ending.as_str()) {
+            return Some(format!("{stem}{suffix}"));
+        }
+    }
+    None
+}
+
+enum MappedSlot {
+    Slot(String),
+    UntaggedFiniteVerb,
+    Unmapped,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_with_wiktionary(
+    entry: &EntryInput,
+    class_info: &ClassInfo,
+    generated_rows: &[MorphRow],
+    accepted: &[AcceptedDifference],
+    suffix_rules: &SuffixExpansionRules,
+    fail_on_diff: bool,
+    mode: BuildMode,
+    report: &mut BuildReport,
+) {
+    if entry.wiktionary_forms.is_empty() {
+        return;
+    }
+
+    let is_suffix_lemma = entry.lemma.trim_start_matches('*').starts_with('-');
+    let mut raw_by_slot: BTreeMap<String, RawCellForms> = BTreeMap::new();
+    for wf in &entry.wiktionary_forms {
+        let trimmed = wf.form.trim();
+        if matches!(trimmed, "" | "-" | "\u{2014}" | "\u{2013}" | "?") {
+            continue;
+        }
+        match map_wiktextract_slot_to_ud(&wf.slot, &mut report.unmapped_wiktionary_tags) {
+            MappedSlot::Slot(ud_slot) => {
+                let cell = raw_by_slot.entry(ud_slot).or_default();
+                if !is_suffix_lemma && trimmed.starts_with('-') && trimmed.len() > 1 {
+                    cell.suffixes.push(trimmed.to_owned());
+                } else {
+                    let norm = trimmed.trim_start_matches('*').nfc().collect::<String>();
+                    if !norm.is_empty() {
+                        cell.full_forms.push(norm);
+                    }
+                }
+            }
+            MappedSlot::UntaggedFiniteVerb => {
+                report
+                    .uncompared_verb_slots
+                    .push((entry.id.clone(), wf.slot.clone()));
+            }
+            MappedSlot::Unmapped => {}
+        }
+    }
+
+    let mut wik_by_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (ud_slot, raw_cell) in raw_by_slot {
+        let mut forms_set: BTreeSet<String> = raw_cell.full_forms.iter().cloned().collect();
+        if !raw_cell.suffixes.is_empty() {
+            if let Some(sibling) = raw_cell.full_forms.first() {
+                for suf in &raw_cell.suffixes {
+                    if let Some(expanded) =
+                        expand_suffix_against_sibling(sibling, suf, suffix_rules)
+                    {
+                        let norm = expanded.trim_start_matches('*').nfc().collect::<String>();
+                        if !norm.is_empty() {
+                            forms_set.insert(norm);
+                        }
+                    } else {
+                        report.suffix_only_wiktionary_cells.push((
+                            entry.id.clone(),
+                            ud_slot.clone(),
+                            suf.clone(),
+                        ));
+                    }
+                }
+            } else {
+                for suf in raw_cell.suffixes {
+                    report.suffix_only_wiktionary_cells.push((
+                        entry.id.clone(),
+                        ud_slot.clone(),
+                        suf,
+                    ));
+                }
+            }
+        }
+        if !forms_set.is_empty() {
+            wik_by_slot.insert(ud_slot, forms_set);
+        }
+    }
+
+    let mut wurda_by_slot: BTreeMap<String, (Option<Slot>, BTreeSet<String>)> = BTreeMap::new();
+    for row in generated_rows {
+        let forms: BTreeSet<String> = row
+            .forms
+            .iter()
+            .map(|f| f.text.trim().trim_start_matches('*').nfc().collect())
+            .collect();
+        wurda_by_slot.insert(row.slot.to_string(), (Some(row.slot.clone()), forms));
+    }
+
+    let all_slots: BTreeSet<String> = wurda_by_slot
+        .keys()
+        .chain(wik_by_slot.keys())
+        .cloned()
+        .collect();
+
+    for slot_str in all_slots {
+        let Some(wik_set) = wik_by_slot.get(&slot_str) else {
+            continue;
+        };
+        let (parsed_slot_opt, wurda_set) = wurda_by_slot
+            .get(&slot_str)
+            .cloned()
+            .unwrap_or_else(|| (Slot::parse(&slot_str).ok(), BTreeSet::new()));
+        if wurda_set == *wik_set {
+            continue;
+        }
+
+        let is_accepted = parsed_slot_opt.as_ref().is_some_and(|slot_obj| {
+            accepted.iter().any(|acc| {
+                if acc.entry_id != entry.id || &acc.slot != slot_obj {
+                    return false;
+                }
+                let acc_wurda: BTreeSet<&str> =
+                    acc.wurda_forms.iter().map(String::as_str).collect();
+                let acc_wik: BTreeSet<&str> =
+                    acc.wiktionary_forms.iter().map(String::as_str).collect();
+                let cur_wurda: BTreeSet<&str> = wurda_set.iter().map(String::as_str).collect();
+                let cur_wik: BTreeSet<&str> = wik_set.iter().map(String::as_str).collect();
+                acc_wurda == cur_wurda && acc_wik == cur_wik
+            })
+        });
+        if is_accepted {
+            report.accepted_form_differences += 1;
+            continue;
+        }
+
+        report.form_differences.push(FormDiffItem {
+            entry_id: entry.id.clone(),
+            class: class_info.id.clone(),
+            slot: slot_str.clone(),
+            wurda_forms: wurda_set.into_iter().collect(),
+            wiktionary_forms: wik_set.iter().cloned().collect(),
+        });
+        if fail_on_diff && mode == BuildMode::Release {
+            report.errors.push(DiagnosticItem {
+                code: "form_difference".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: format!(
+                    "unexplained form difference for {} at {slot_str}",
+                    class_info.id
+                ),
+            });
+        }
+    }
+}
+
+fn map_wiktextract_slot_to_ud(
+    raw_slot: &str,
+    unmapped_tags: &mut BTreeMap<String, usize>,
+) -> MappedSlot {
+    if raw_slot == "untagged" {
+        return MappedSlot::Unmapped;
+    }
+    let is_participle = raw_slot.split('.').any(|t| t == "participle");
+    let is_infinitive = raw_slot.split('.').any(|t| t == "infinitive");
+    let mut features = Vec::new();
+    let mut has_person = false;
+    let mut has_mood = false;
+    let mut has_tense = false;
+    let mut has_verb_form = false;
+
+    for tag in raw_slot.split('.') {
+        match tag {
+            "nominative" => features.push((Feature::Case, Value::Nom)),
+            "vocative" => features.push((Feature::Case, Value::Voc)),
+            "accusative" => features.push((Feature::Case, Value::Acc)),
+            "genitive" => features.push((Feature::Case, Value::Gen)),
+            "dative" => features.push((Feature::Case, Value::Dat)),
+            "instrumental" => features.push((Feature::Case, Value::Ins)),
+            "positive" => features.push((Feature::Degree, Value::Pos)),
+            "comparative" => features.push((Feature::Degree, Value::Cmp)),
+            "superlative" => features.push((Feature::Degree, Value::Sup)),
+            "masculine" => features.push((Feature::Gender, Value::Masc)),
+            "feminine" => features.push((Feature::Gender, Value::Fem)),
+            "neuter" => features.push((Feature::Gender, Value::Neut)),
+            "indicative" => {
+                has_mood = true;
+                features.push((Feature::Mood, Value::Ind));
+            }
+            "subjunctive" => {
+                if !is_participle {
+                    has_mood = true;
+                    features.push((Feature::Mood, Value::Sub));
+                }
+            }
+            "imperative" => {
+                has_mood = true;
+                features.push((Feature::Mood, Value::Imp));
+            }
+            "singular" => features.push((Feature::Number, Value::Sing)),
+            "dual" => features.push((Feature::Number, Value::Dual)),
+            "plural" => features.push((Feature::Number, Value::Plur)),
+            "first-person" => {
+                has_person = true;
+                features.push((Feature::Person, Value::First));
+            }
+            "second-person" => {
+                has_person = true;
+                features.push((Feature::Person, Value::Second));
+            }
+            "third-person" => {
+                has_person = true;
+                features.push((Feature::Person, Value::Third));
+            }
+            "strong" => features.push((Feature::Strength, Value::Strong)),
+            "weak" => features.push((Feature::Strength, Value::Weak)),
+            "present" => {
+                has_tense = true;
+                features.push((Feature::Tense, Value::Pres));
+            }
+            "past" => {
+                has_tense = true;
+                features.push((Feature::Tense, Value::Past));
+            }
+            "infinitive" => {
+                has_verb_form = true;
+                features.push((Feature::VerbForm, Value::Inf));
+            }
+            "participle" => {
+                has_verb_form = true;
+                features.push((Feature::VerbForm, Value::Part));
+            }
+            "active" => {
+                if !is_participle && !is_infinitive {
+                    features.push((Feature::Voice, Value::Act));
+                }
+            }
+            "passive" => features.push((Feature::Voice, Value::Pass)),
+            other => {
+                *unmapped_tags.entry(other.to_owned()).or_default() += 1;
+                return MappedSlot::Unmapped;
+            }
+        }
+    }
+
+    if (has_person || has_mood) && !has_verb_form {
+        if !has_tense {
+            return MappedSlot::UntaggedFiniteVerb;
+        }
+        features.push((Feature::VerbForm, Value::Fin));
+    }
+    match Slot::new(features).ok() {
+        Some(s) => MappedSlot::Slot(s.to_string()),
+        None => MappedSlot::Unmapped,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn spell_entries_and_forms(
+    entries: &mut [EntryInput],
+    alphabet: &Alphabet,
+    pairings: &[String],
+    report: &mut BuildReport,
+) -> Result<
+    (
+        BTreeMap<String, u16>,
+        BTreeMap<String, Vec<EntrySpellingInfo>>,
+    ),
+    BuildError,
+> {
+    let mut orthography_majors = BTreeMap::new();
+    for pairing_id in pairings {
+        let pairing = alphabet
+            .pairings()
+            .iter()
+            .find(|p| &p.id == pairing_id)
+            .ok_or_else(|| {
+                BuildError::InvalidRequest(format!(
+                    "Alphabet pairing '{pairing_id}' from config/build.toml not found in rule pack"
+                ))
+            })?;
+        let major: u16 = pairing
+            .orthography
+            .version
+            .split('.')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                BuildError::InvalidRequest(format!(
+                    "invalid orthography version '{}' for pairing '{pairing_id}'",
+                    pairing.orthography.version
+                ))
+            })?;
+        orthography_majors.insert(pairing_id.clone(), major);
+    }
+
+    let mut lemma_cache: BTreeMap<
+        (String, String),
+        Result<(Vec<String>, EntrySpellingInfo), String>,
+    > = BTreeMap::new();
+    let mut form_cache: BTreeMap<(String, String), Result<Vec<String>, String>> = BTreeMap::new();
+    let mut entry_spellings: BTreeMap<String, Vec<EntrySpellingInfo>> = BTreeMap::new();
+
+    for entry in entries {
+        let mut entry_keys = BTreeSet::new();
+        let mut per_entry_info = Vec::with_capacity(pairings.len());
+        for pairing_id in pairings {
+            let key = (entry.lemma.clone(), pairing_id.clone());
+            let res = if let Some(cached) = lemma_cache.get(&key) {
+                cached.clone()
+            } else {
+                let computed = compute_rune_keys_traced(alphabet, &entry.lemma, pairing_id)
+                    .map_err(|e| e.to_string());
+                lemma_cache.insert(key, computed.clone());
+                computed
+            };
+            match res {
+                Ok((keys, info)) => {
+                    entry_keys.extend(keys);
+                    per_entry_info.push(info);
+                }
+                Err(err) => {
+                    report.errors.push(DiagnosticItem {
+                        code: "spelling_error".to_owned(),
+                        entry_id: entry.id.clone(),
+                        detail: format!("lemma '{}' ({pairing_id}): {err}", entry.lemma),
+                    });
+                }
+            }
+        }
+        entry.rune_keys = entry_keys.into_iter().collect();
+        entry_spellings.insert(entry.id.clone(), per_entry_info);
+
+        for form in &mut entry.forms {
+            let mut form_keys = BTreeSet::new();
+            for pairing_id in pairings {
+                let key = (form.form.clone(), pairing_id.clone());
+                let res = if let Some(cached) = form_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let computed = compute_rune_keys_untraced(alphabet, &form.form, pairing_id)
+                        .map_err(|e| e.to_string());
+                    form_cache.insert(key, computed.clone());
+                    computed
+                };
+                match res {
+                    Ok(keys) => form_keys.extend(keys),
+                    Err(err) => {
+                        report.errors.push(DiagnosticItem {
+                            code: "spelling_error".to_owned(),
+                            entry_id: entry.id.clone(),
+                            detail: format!("form '{}' ({}): {err}", form.form, form.slot),
+                        });
+                    }
+                }
+            }
+            form.rune_keys = form_keys.into_iter().collect();
+        }
+    }
+
+    Ok((orthography_majors, entry_spellings))
+}
+
+fn compute_rune_keys_traced(
+    alphabet: &Alphabet,
+    text: &str,
+    pairing_id: &str,
+) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
+    let rendering = alphabet.write(&WriteRequest {
+        text,
+        pairing: pairing_id,
+        separator: None,
+        direction: None,
+        max_alternatives: 4,
+        trace: true,
+    })?;
+    let keys = collect_rune_keys_from_rendering(&rendering);
+    let mut fired_rules = Vec::new();
+    let mut seen_rules = BTreeSet::new();
+    for step in &rendering.trace {
+        if seen_rules.insert(step.rule.clone()) {
+            fired_rules.push(step.rule.clone());
+        }
+    }
+    let info = EntrySpellingInfo {
+        pairing: pairing_id.to_owned(),
+        runes: rendering.text,
+        fired_rules,
+    };
+    Ok((keys, info))
+}
+
+fn compute_rune_keys_untraced(
+    alphabet: &Alphabet,
+    text: &str,
+    pairing_id: &str,
+) -> Result<Vec<String>, AlphabetError> {
+    let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
+    Ok(collect_rune_keys_from_rendering(&rendering))
+}
+
+fn collect_rune_keys_from_rendering(rendering: &wurda_alphabet::Rendering) -> Vec<String> {
+    let ortho_id = &rendering.pairing.orthography.id;
+    let ortho_major = rendering
+        .pairing
+        .orthography
+        .version
+        .split('.')
+        .next()
+        .unwrap_or("1");
+
+    let mut keys = Vec::with_capacity(1 + rendering.alternatives.len());
+    keys.push(format!(
+        "{ortho_id}@{ortho_major}:{}",
+        strip_separators(&rendering.transliteration)
+    ));
+    for alt in &rendering.alternatives {
+        keys.push(format!(
+            "{ortho_id}@{ortho_major}:{}",
+            strip_separators(&alt.transliteration)
+        ));
+    }
+    keys
+}
+
+fn strip_separators(translit: &str) -> String {
+    translit
+        .chars()
+        .filter(|c| !matches!(c, ' ' | ':' | '·' | '᛫' | '᛬' | '᛭'))
+        .collect()
+}
+
+fn normalize_exact_lemma(term: &str) -> String {
+    term.trim_start_matches('*').nfc().collect()
+}
+
+fn resolve_and_validate_targets(
+    entries: &mut [EntryInput],
+    active_ids: &BTreeSet<String>,
+    redirect_map: &BTreeMap<String, RedirectTarget>,
+    report: &mut BuildReport,
+) {
+    let mut exact_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in entries.iter() {
+        exact_index
+            .entry(normalize_exact_lemma(&e.lemma))
+            .or_default()
+            .push(e.id.clone());
+    }
+
+    for entry in entries.iter_mut() {
+        let self_id = entry.id.clone();
+        let entry_lang = entry.lang.clone();
+
+        for link in &mut entry.etymology.links {
+            if link.target_id.is_none()
+                && link.lang == entry_lang
+                && let Some(term) = &link.term
+            {
+                let key = normalize_exact_lemma(term);
+                if let Some(matches) = exact_index.get(&key) {
+                    let candidates: Vec<&str> = matches
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| *id != self_id)
+                        .collect();
+                    if candidates.len() == 1 {
+                        link.target_id = Some(candidates[0].to_owned());
+                    } else if candidates.len() > 1 {
+                        report.errors.push(DiagnosticItem {
+                            code: "dangling_target".to_owned(),
+                            entry_id: self_id.clone(),
+                            detail: format!(
+                                "ambiguous etymology link term '{term}' matches multiple entries: {candidates:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(target_id) = &mut link.target_id
+                && !resolve_target_id(target_id, active_ids, redirect_map)
+            {
+                report.errors.push(DiagnosticItem {
+                    code: "dangling_target".to_owned(),
+                    entry_id: self_id.clone(),
+                    detail: format!("etymology link target_id '{target_id}' does not exist"),
+                });
+            }
+        }
+
+        resolve_descendant_targets(
+            &mut entry.etymology.descendants,
+            &self_id,
+            &entry_lang,
+            &exact_index,
+            active_ids,
+            redirect_map,
+            report,
+        );
+    }
+}
+
+fn resolve_descendant_targets(
+    nodes: &mut [DescendantInput],
+    self_id: &str,
+    entry_lang: &str,
+    exact_index: &BTreeMap<String, Vec<String>>,
+    active_ids: &BTreeSet<String>,
+    redirect_map: &BTreeMap<String, RedirectTarget>,
+    report: &mut BuildReport,
+) {
+    for node in nodes {
+        if node.target_id.is_none() && node.lang == entry_lang {
+            let key = normalize_exact_lemma(&node.term);
+            if let Some(matches) = exact_index.get(&key) {
+                let candidates: Vec<&str> = matches
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| *id != self_id)
+                    .collect();
+                if candidates.len() == 1 {
+                    node.target_id = Some(candidates[0].to_owned());
+                } else if candidates.len() > 1 {
+                    report.errors.push(DiagnosticItem {
+                        code: "dangling_target".to_owned(),
+                        entry_id: self_id.to_owned(),
+                        detail: format!(
+                            "ambiguous descendant term '{}' matches multiple entries: {candidates:?}",
+                            node.term
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(target_id) = &mut node.target_id
+            && !resolve_target_id(target_id, active_ids, redirect_map)
+        {
+            report.errors.push(DiagnosticItem {
+                code: "dangling_target".to_owned(),
+                entry_id: self_id.to_owned(),
+                detail: format!("descendant target_id '{target_id}' does not exist"),
+            });
+        }
+        resolve_descendant_targets(
+            &mut node.children,
+            self_id,
+            entry_lang,
+            exact_index,
+            active_ids,
+            redirect_map,
+            report,
+        );
+    }
+}
+
+fn resolve_target_id(
+    target_id: &mut String,
+    active_ids: &BTreeSet<String>,
+    redirect_map: &BTreeMap<String, RedirectTarget>,
+) -> bool {
+    let mut current = target_id.clone();
+    let mut visited = BTreeSet::new();
+    for _ in 0..8 {
+        if active_ids.contains(&current) {
+            *target_id = current;
+            return true;
+        }
+        if !visited.insert(current.clone()) {
+            return false;
+        }
+        match redirect_map.get(&current) {
+            Some(RedirectTarget::Redirect(next)) => current = next.clone(),
+            Some(RedirectTarget::Retired) | None => return false,
+        }
+    }
+    false
+}
+
+const fn to_morph_gender(gender: Gender) -> MorphGender {
+    match gender {
+        Gender::Masc => MorphGender::Masc,
+        Gender::Fem => MorphGender::Fem,
+        Gender::Neut => MorphGender::Neut,
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let write_res = fs::write(&tmp, bytes);
+    match write_res {
+        Ok(()) => fs::rename(&tmp, path),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
