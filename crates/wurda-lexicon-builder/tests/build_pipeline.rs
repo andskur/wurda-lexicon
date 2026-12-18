@@ -1,4 +1,4 @@
-//! Integration tests for the end-to-end SF-381 builder pipeline, exports, and diff reports.
+//! Integration tests for the end-to-end builder pipeline, exports, and diff reports.
 
 use std::fs;
 use std::path::{Path, PathBuf};

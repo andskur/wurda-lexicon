@@ -589,8 +589,7 @@ pub enum HitKind {
 /// Matched inflected form or rune-key hit returned by index lookups.
 ///
 /// Note: replaces the flat `(slot, origin)` shape in the draft spec so lemma
-/// rune-key hits stay distinct from form hits; final search ergonomics are
-/// owned by SF-382.
+/// rune-key hits stay distinct from form hits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormHit {
     /// Entry summary for the hit.

@@ -31,7 +31,7 @@ pub struct ImportConfig {
     pub lang_code: String,
 }
 
-/// Composite key used to match Wiktextract records to stable IDs in SF-379.
+/// Composite key used to match Wiktextract records to stable IDs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ImportKey {
     /// Wiktionary page title (`original_title`, or `word` if absent).
@@ -49,7 +49,7 @@ pub struct ImportedEntry {
     pub key: ImportKey,
     /// Canonical attribution tag (`enwiktionary:<dump_date>:<page>`).
     pub attribution_id: String,
-    /// Mapped entry payload (`entry.id` is empty until SF-379 assigns stable IDs).
+    /// Mapped entry payload (`entry.id` is empty until stable IDs are assigned).
     pub entry: EntryInput,
 }
 
@@ -85,7 +85,7 @@ pub struct ImportReport {
     pub without_class: Vec<ImportKey>,
     /// Keys and template/tag descriptions for classes not yet mapped to Morphology IDs.
     pub unmapped_classes: Vec<(ImportKey, String)>,
-    /// Keys of untagged `gem-decl-noun` entries defaulted to `noun.root` that need override review in SF-381.
+    /// Keys of untagged `gem-decl-noun` entries defaulted to `noun.root` that need override review.
     pub needs_override_review: Vec<ImportKey>,
     /// Keys and details for strong/pp verbs with incomplete positional stem arguments.
     pub stem_warnings: Vec<(ImportKey, String)>,

@@ -9,7 +9,7 @@ description = "Lexicon pack builder, importer, and exporter for Wurda"
 [features]
 default = []
 # Exposes raw-seed Ed25519 minisign helpers for integration tests only.
-# Production release signing uses scrypt-encrypted minisign keys via `wurda sign` in SF-388.
+# Production release signing uses scrypt-encrypted minisign keys via `wurda sign`.
 test-signing = ["dep:base64", "dep:blake2", "dep:ed25519-dalek"]
 
 [dependencies]

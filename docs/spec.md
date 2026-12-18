@@ -5,7 +5,7 @@
 
 ---
 
-Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, draft, 17 December 2026. Epic [SF-359](https://linear.app/felag/issue/SF-359), spec task [SF-345](https://linear.app/felag/issue/SF-345). Parent: [Wurda: high-level architecture, 17 December 2026](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
+Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, 17 December 2026. Parent: [Wurda: high-level architecture](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
 
 # Summary
 
@@ -24,7 +24,7 @@ The Lexicon is the dictionary behind Wurda. It has four parts joined by one pack
 - Search folded headwords with prefix and typo tolerance, English glosses by word, and inflected forms; rank deterministically.
 - Look up by ID, follow redirects, walk etymology and descendants, list name elements by position.
 - Carry licence and attribution in the pack and every export; give every imported entry its Wiktionary page link.
-- Produce a diff report against the previous release for Andrew and the experts.
+- Produce a diff report against the previous release for the maintainer and the experts.
 
 ## Non-functional
 
@@ -113,7 +113,7 @@ The `wurda-lexicon` repo is a Cargo workspace with two crates:
 - Slug: the lemma decomposed (NFD), combining marks removed, þ to th, ƕ to hw, æ to ae, lower case, anything outside a to z and 0 to 9 becomes a hyphen, hyphens collapsed. swerdą gives `swerda`, þurisaz gives `thurisaz`.
 - `n` counts entries with the same slug in order of first import. On the first import that order is page title, part of speech, etymology number, so it is reproducible.
 - The ID map, `ids/gem-pro.tsv` in the data repo, has one line per ID: ID, lemma, part of speech, Wiktionary page, etymology number, state (active, redirect to an ID, retired), and the date of the change.
-- Re-import matches on page, part of speech and etymology number. An entry that no longer matches is never silently re-assigned: it goes to the report as unmatched, and Andrew maps it with a curated `entry.move` or retires it.
+- Re-import matches on page, part of speech and etymology number. An entry that no longer matches is never silently re-assigned: it goes to the report as unmatched, and the maintainer maps it with a curated `entry.move` or retires it.
 - IDs are never reused. Inscriptions, apps and web links refer to entries only by ID.
 
 ## Mapping from the extract
@@ -266,11 +266,11 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | `wurda-lexicon-gem-pro-<version>.sqlite.zst` | SQLite export |
 | `wurda-lexicon-gem-pro-<version>.jsonl.zst` | JSONL export |
 | `manifest.json` | the release manifest |
-| `.minisig` files | Andrew's signatures for the manifest and the pack |
+| `.minisig` files | Release signer's signatures for the manifest and the pack |
 | `report.md`, `report.json` | the diff report |
 | `LICENSE`, `ATTRIBUTION.md` | CC BY-SA 4.0 and the attribution text |
 
-CI builds everything and opens a draft release. Andrew reviews the report, signs the manifest and the pack on his own machine with `wurda sign`, attaches the signatures and publishes. No CI job or agent holds the private key.
+CI builds everything and opens a draft release. The maintainer reviews the report, signs the manifest and the pack offline with `wurda sign`, attaches the signatures and publishes. No CI job or agent holds the private key.
 
 ## Diff report
 
@@ -388,7 +388,7 @@ Builder errors have their own codes in the report: `extract_hash`, `unmapped_rec
 ```mermaid
 sequenceDiagram
   autonumber
-  actor A as Andrew
+  actor A as Maintainer
   participant D as wurda-lexicon-data repo
   participant CI as CI
   participant B as Builder
@@ -399,31 +399,31 @@ sequenceDiagram
   B-->>CI: Pack, exports, report, manifest draft
   CI->>R: Draft release with all assets
   R-->>A: Report to review with the experts
-  A->>A: wurda verify, then wurda sign on his machine
+  A->>A: wurda verify, then wurda sign offline
   A->>R: Attach signatures and publish
 ```
 
-1. Andrew merges curated changes that passed review and bumps the data version.
+1. The maintainer merges curated changes that passed review and bumps the data version.
 2. The release workflow starts.
 3. CI runs the builder on the pinned extract.
 4. The builder returns the pack, the exports, the report and the manifest draft, or stops on a release failure.
 5. CI opens a draft release with every asset.
-6. Andrew and the experts read the report.
-7. Andrew checks the hashes and signs the manifest and the pack on his own machine.
-8. He attaches the signatures and publishes the release.
+6. The maintainer and the experts read the report.
+7. The release signer checks the hashes and signs the manifest and the pack offline.
+8. The release signer attaches the signatures and publishes the release.
 
 ## Correction
 
 1. Someone reports an error as an issue, with a source.
-2. Andrew or an expert opens a pull request with the curated change and its source.
+2. The maintainer or an expert opens a pull request with the curated change and its source.
 3. CI runs a preview build and posts the part of the diff report that the change touches.
 4. A reviewer approves; the change gets its review status; it ships with the next release.
 
 ## New Wiktionary dump
 
-1. Andrew runs `wurda data extract` on a new raw dump and updates the config in a pull request.
+1. The maintainer runs `wurda data extract` on a new raw dump and updates the config in a pull request.
 2. CI runs a preview build with the full report: unmatched records, stale changes, form differences.
-3. Andrew maps unmatched records with `entry.move` or retires them, and fixes stale changes.
+3. The maintainer maps unmatched records with `entry.move` or retires them, and fixes stale changes.
 4. The pull request merges when the report has no unresolved items.
 
 # Infrastructure
@@ -449,14 +449,14 @@ wurda-lexicon-data/            CC BY-SA 4.0
 
 ## Delivery
 
-- Crates `wurda-lexicon` and `wurda-lexicon-builder` on [crates.io](http://crates.io); Andrew publishes.
+- Crates `wurda-lexicon` and `wurda-lexicon-builder` on [crates.io](http://crates.io); the maintainer publishes.
 - Data releases as GitHub releases of `wurda-lexicon-data`, mirrored to the CDN later.
 - The pinned extract as a release asset of the data repo, so a build never depends on [kaikki.org](http://kaikki.org) staying online.
 
 # Security
 
 - Packs are data. The reader validates bounds and the archive before use; a pack from outside is installed only after the SDK checks the manifest signature, the pack hash and `Pack::verify`.
-- The private signing key stays on Andrew's machine. CI and agents only build and verify.
+- The private signing key stays on the release signer's machine. CI and agents only build and verify.
 - The builder reads only the pinned extract and the data repo; it fetches nothing during a build.
 - YAML is parsed into typed structures with unknown fields rejected; no YAML tags or anchors are allowed (*proposed*).
 
@@ -477,18 +477,18 @@ wurda-lexicon-data/            CC BY-SA 4.0
 
 # Timeline
 
-Tasks under SF-359, in order.
+Implementation stages in order.
 
-| Task | Scope | Gate |
+| Stage | Scope | Gate |
 | --- | --- | --- |
-| [SF-377](https://linear.app/felag/issue/SF-377) | Pack format crate: header, sections, writer and reader core | Round trip tests pass |
-| [SF-378](https://linear.app/felag/issue/SF-378) | `wurda data extract` and the import mapping | Every record maps or is reported |
-| [SF-379](https://linear.app/felag/issue/SF-379) | Stable IDs and the ID map | Re-import changes no ID |
-| [SF-380](https://linear.app/felag/issue/SF-380) | Curated layer: schemas, operations, works, reviewers | Operation tests pass |
-| [SF-381](https://linear.app/felag/issue/SF-381) | Builder: validation, forms, comparison, rune keys, exports, report | Reproducible build |
-| [SF-382](https://linear.app/felag/issue/SF-382) | Reader: lookups and search | Search acceptance passes on the real pack |
-| [SF-383](https://linear.app/felag/issue/SF-383) | Signed releases and the manifest | `wurda verify` passes on a signed draft |
-| [SF-384](https://linear.app/felag/issue/SF-384) | First Proto-Germanic data release | Andrew has signed and published it |
+| Pack format | Pack format crate: header, sections, writer and reader core | Round trip tests pass |
+| Extract & import | `wurda data extract` and the import mapping | Every record maps or is reported |
+| Stable IDs | Stable IDs and the ID map | Re-import changes no ID |
+| Curated layer | Curated layer: schemas, operations, works, reviewers | Operation tests pass |
+| Builder | Builder: validation, forms, comparison, rune keys, exports, report | Reproducible build |
+| Reader | Reader: lookups and search | Search acceptance passes on the real pack |
+| Signing | Signed releases and the manifest | `wurda verify` passes on a signed draft |
+| Data release | First Proto-Germanic data release | Release signer has signed and published it |
 
 # Sources
 
