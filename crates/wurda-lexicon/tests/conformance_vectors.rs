@@ -13,12 +13,14 @@ struct ConformanceDoc {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FoldCase {
     input: String,
     expected: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestCases {
     minisign_vector_trusted_comment: String,
     minisign_legacy_error_code: String,

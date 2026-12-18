@@ -187,3 +187,14 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Reason:** Matches the Lexicon error, ranking, and latency specs in pure `wasm32`-clean Rust (`#![forbid(unsafe_code)]`, zero I/O) without modifying the frozen v1 binary format.
 - **Spec section:** `docs/spec.md` (Folding and search, Reader, Rust API, Errors, Limits, Testing), SF-382, SF-426
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/11
+
+## 2026-12-18: SF-389 Lexicon Conformance Vectors and CI Contract
+
+- **Question:** How should Lexicon reader, pack builder, search, etymology, and manifest signing conformance vectors be sourced, verified, regenerated, and gated in CI without modifying `crates/*/src/`?
+- **Options:**
+  1. Hand-maintain abbreviated field-level JSON assertions in Rust tests and reference `wurda-ci@main`.
+  2. Build a split verbatim-plus-synthetic fixture (`tests/vectors/fixture/gem-pro-sample.jsonl` under CC BY-SA 4.0 plus strictly `test/synth-*` synthetic edge cases with `synthetic-test-work` / `fixture-test-reviewer`), compare full canonical JSON responses byte-for-byte with `#[serde(deny_unknown_fields)]` and an `--ignored` deterministic regenerator, use a fixed throwaway Ed25519 signing seed (`wurda-test-key-do-not-trust`), and pin `ci.yml` to an exact `wurda-ci` SHA.
+- **Choice:** Option 2.
+- **Reason:** Guarantees zero invented citations or fake sign-offs, locks 100% of every public response shape (full `EntryRecord`/`FormRow`/`EtymologyWalk`/`SearchResults`/`FormHit`/provenance/signing outputs) against silent regressions, keeps `morphology_table_pack` unset on the conformance pack so upstream morphology table updates do not break Lexicon reader conformance, and freezes redirect cycle lookups as `PackError::Archive` (`"pack_archive"`). `.github/workflows/ci.yml` pins `andskur/wurda-ci/.github/workflows/rust-ci.yml@a597275872ee16d328671014e26817f1cc8e2e0b` and runs `cargo test -p wurda-lexicon-builder -p wurda-lexicon --test conformance_vectors --all-features` on `ubuntu-latest`. This PR covers the Lexicon engine/reader portion of `SF-389` (with CLI JSON/conformance vectors tracked in `wurda#13`).
+- **Spec section:** `docs/spec.md` (Pack format, Lookup, Search, Etymology, Signed releases and manifest, Testing), SF-389, SF-426
+- **PR:** https://github.com/andskur/wurda-lexicon/pull/12

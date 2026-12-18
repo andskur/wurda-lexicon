@@ -16,12 +16,16 @@ These files verify `wurda-lexicon` compatibility with upstream `minisign` CLI si
 
 # Lexicon Engine Conformance Vectors
 
-`lexicon_conformance.json` defines deterministic expected outputs across `wurda-lexicon` and `wurda-lexicon-builder`, verified by `crates/wurda-lexicon/tests/conformance_vectors.rs` and `crates/wurda-lexicon-builder/tests/conformance_vectors.rs`:
+`lexicon_conformance.json` defines deterministic canonical JSON outputs across `wurda-lexicon` and `wurda-lexicon-builder`, verified byte-for-byte by `crates/wurda-lexicon/tests/conformance_vectors.rs` and `crates/wurda-lexicon-builder/tests/conformance_vectors.rs` (`#[serde(deny_unknown_fields)]`):
 
-- Term folding (`fold_term`: leading `*`, diacritics, `þ`, `ƕ`, `ǣ`, hyphens/subscripts)
-- Deterministic `.wpk` fixture size (`7102` bytes) and SHA-256 checksum
-- Entry inspection (`entry`), redirect/retired/cycle/not-found `lookup` outcomes and error codes
-- Search (`Auto`, `Headword`, `Gloss`, prefix, inflected form, 1- and 2-typo tolerance, language filter, limit truncation, `query_too_long`)
-- Etymology walk (`walk_etymology`, cognates, nested descendant tree, cycle detection, `descendants_tree_bounded`)
-- Rune key reverse index (`by_rune_key`: `HitKind::Lemma` and `HitKind::Form`)
-- Manifest validation, `DataVersion` ordering, SDK compatibility error codes, and `minisign-test.*` vector checks
+- **Real Proto-Germanic fixture (`fixture/gem-pro-sample.jsonl`):** `10` verbatim records from the pinned `2026-10-01` Wiktionary/Kaikki extract (CC BY-SA 4.0, see `fixture/LICENSE` and `fixture/ATTRIBUTION.md`), imported with `import_jsonl`, assigned deterministic IDs, equipped with attested Wiktionary forms and real `Alphabet::builtin()` Elder Futhark rune keys, and packed with `PackWriter`.
+- **Synthetic edge-case fixture (`test/synth-*`):** Clearly labeled synthetic entries (`synthetic-test-work`, `fixture-test-reviewer`) exercising multi-hop ID redirects, retired IDs, redirect cycles (`pack_archive`), etymology cycle detection, uncertain descendants, `name_elements` (`First` and `Second`), and `resolve`.
+- **Covered contracts:** `fold_term`, `DataVersion` ordering/rejection, SDK compatibility, full entry/forms/etymology records with provenance and review attribution, `resolve`, `lookup`, `by_lemma`, `by_form`, `by_rune_key`, `name_elements`, full `SearchResults` (`Auto`, `Headword`, `Gloss`, prefix, inflected form, 1- and 2-typo tolerance, `< 4`-char no-typo boundary, plural stemming, filters, limits, `query_too_long`), full `walk_etymology` and `descendants_tree_bounded`, `minisign-test.*` vectors, and deterministic `VerifiedManifest::verify_and_parse` / `verify_pack` round-trip using a fixed throwaway test-only Ed25519 seed (`wurda-test-key-do-not-trust`).
+
+## Running and Regenerating
+
+- Run conformance checks (`--all-features` and default features):
+  - `cargo test -p wurda-lexicon-builder -p wurda-lexicon --test conformance_vectors --all-features`
+  - `cargo test -p wurda-lexicon-builder -p wurda-lexicon --test conformance_vectors`
+- Regenerate `tests/vectors/lexicon_conformance.json` from deterministic engine outputs:
+  - `cargo test -p wurda-lexicon-builder --test conformance_vectors --all-features -- --ignored regenerate_lexicon_conformance_vectors`
