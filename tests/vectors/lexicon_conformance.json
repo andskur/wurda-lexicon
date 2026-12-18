@@ -1,0 +1,269 @@
+{
+  "format_version": 1,
+  "fixture": {
+    "data_version": "2026.10.01-1",
+    "language": "gem-pro",
+    "entry_count": 7,
+    "expected_pack_bytes": 7102,
+    "expected_pack_sha256": "7fdf2c9b29a15de9430bf6f51ea40ea9ca031e6c26881ce3485459cc52f6d9e2"
+  },
+  "fold_cases": [
+    { "input": "*swerdą", "expected": "swerda" },
+    { "input": "*swerdǫ̂", "expected": "swerdo" },
+    { "input": "þurisaz", "expected": "thurisaz" },
+    { "input": "Þurisaz", "expected": "thurisaz" },
+    { "input": "ƕat", "expected": "hwat" },
+    { "input": "ǣr", "expected": "aer" },
+    { "input": "hlewaz-1₂", "expected": "hlewaz1" },
+    { "input": "mēkijaz", "expected": "mekijaz" }
+  ],
+  "entry_cases": [
+    {
+      "id": "gem-pro/swerda-1",
+      "lemma": "swerdą",
+      "lang": "gem-pro",
+      "pos": "Noun",
+      "sense_count": 1,
+      "form_count": 2,
+      "first_gloss": "sword"
+    },
+    {
+      "id": "gem-pro/mekijaz-1",
+      "lemma": "mēkijaz",
+      "lang": "gem-pro",
+      "pos": "Noun",
+      "sense_count": 2,
+      "form_count": 0,
+      "first_gloss": "blade"
+    },
+    {
+      "id": "gem-pro/hlewa-1",
+      "lemma": "hlewaz",
+      "lang": "gem-pro",
+      "pos": "Noun",
+      "sense_count": 1,
+      "form_count": 0,
+      "first_gloss": "fame"
+    }
+  ],
+  "lookup_cases": [
+    {
+      "id": "gem-pro/swerda-1",
+      "outcome": "found",
+      "target_id": "gem-pro/swerda-1",
+      "lemma": "swerdą"
+    },
+    {
+      "id": "gem-pro/old-swerda-1",
+      "outcome": "redirect",
+      "target_id": "gem-pro/swerda-1",
+      "lemma": "swerdą"
+    },
+    {
+      "id": "gem-pro/retired-1",
+      "outcome": "error",
+      "error_code": "retired"
+    },
+    {
+      "id": "gem-pro/missing-99",
+      "outcome": "error",
+      "error_code": "not_found"
+    },
+    {
+      "id": "gem-pro/cycle-a-1",
+      "outcome": "error",
+      "error_code": "pack_archive"
+    }
+  ],
+  "search_cases": [
+    {
+      "query": "*swerdą",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "Headword", "score": 1000 },
+        { "id": "gem-pro/swerda-root-1", "kind": "HeadwordPrefix", "score": 696 },
+        { "id": "gem-pro/swerdakind-1", "kind": "HeadwordPrefix", "score": 694 }
+      ]
+    },
+    {
+      "query": "sword",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "Gloss:s1", "score": 900 },
+        { "id": "gem-pro/mekijaz-1", "kind": "Gloss:s2", "score": 850 },
+        { "id": "gem-pro/swerdakind-1", "kind": "Gloss:s1", "score": 600 }
+      ]
+    },
+    {
+      "query": "sword",
+      "mode": "Gloss",
+      "language": "gem-pro",
+      "limit": 1,
+      "typos": true,
+      "expected_truncated": true,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "Gloss:s1", "score": 900 }
+      ]
+    },
+    {
+      "query": "swerd",
+      "mode": "Headword",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "HeadwordPrefix", "score": 699 },
+        { "id": "gem-pro/swerda-root-1", "kind": "HeadwordPrefix", "score": 695 },
+        { "id": "gem-pro/swerdakind-1", "kind": "HeadwordPrefix", "score": 693 }
+      ]
+    },
+    {
+      "query": "swerdoi",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "Form:Case=Dat|Number=Sing", "score": 550 }
+      ]
+    },
+    {
+      "query": "swerdx",
+      "mode": "Headword",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/swerda-1", "kind": "HeadwordTypo:1", "score": 500 }
+      ]
+    },
+    {
+      "query": "durisaz",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/thurisaz-1", "kind": "HeadwordTypo:1", "score": 500 }
+      ]
+    },
+    {
+      "query": "thurasiz",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": [
+        { "id": "gem-pro/thurisaz-1", "kind": "HeadwordTypo:2", "score": 400 }
+      ]
+    },
+    {
+      "query": "thurasiz",
+      "mode": "Auto",
+      "language": null,
+      "limit": 10,
+      "typos": false,
+      "expected_truncated": false,
+      "hits": []
+    },
+    {
+      "query": "sword",
+      "mode": "Auto",
+      "language": "ang",
+      "limit": 10,
+      "typos": true,
+      "expected_truncated": false,
+      "hits": []
+    }
+  ],
+  "search_error_cases": [
+    {
+      "query_repeat_char": "a",
+      "repeat_len": 65,
+      "error_code": "query_too_long"
+    }
+  ],
+  "etymology_cases": [
+    {
+      "id": "gem-pro/old-swerda-1",
+      "max_depth": 4,
+      "root_id": "gem-pro/swerda-1",
+      "cycle_detected": true,
+      "truncated": false,
+      "steps": [
+        { "entry_id": "gem-pro/swerda-1", "depth": 0, "via_relation": null },
+        { "entry_id": "gem-pro/swerda-root-1", "depth": 1, "via_relation": "Inherited" }
+      ],
+      "cognates": [
+        { "lang": "sla-pro", "term": "*svьrdьlъ", "gloss": "drill" }
+      ],
+      "descendants": [
+        {
+          "lang": "gmw-pro",
+          "term": "*swerd",
+          "children": [
+            { "lang": "ang", "term": "sweord", "children": [] }
+          ]
+        }
+      ],
+      "bounded_limit": 1,
+      "bounded_root_count": 1,
+      "bounded_truncated": true
+    }
+  ],
+  "rune_key_cases": [
+    {
+      "key": "elder-futhark.early@1:swerda",
+      "hits": [
+        {
+          "entry_id": "gem-pro/swerda-1",
+          "form": "swerdą",
+          "kind": "Lemma",
+          "slot": null,
+          "origin": null
+        }
+      ]
+    },
+    {
+      "key": "elder-futhark.early@1:swerdoi",
+      "hits": [
+        {
+          "entry_id": "gem-pro/swerda-1",
+          "form": "swerdōi",
+          "kind": "Form",
+          "slot": "Case=Dat|Number=Sing",
+          "origin": "Overridden"
+        }
+      ]
+    }
+  ],
+  "manifest_cases": {
+    "minisign_vector_trusted_comment": "timestamp:1556193335\tfile:test",
+    "minisign_legacy_error_code": "signature",
+    "data_version_ordered": [
+      "2026.10.01-1",
+      "2027.01.15-2",
+      "2027.01.15-10"
+    ],
+    "invalid_data_versions": [
+      "2026.02.29-1",
+      "2026.10.01-0",
+      "1.0.0"
+    ],
+    "incompatible_sdk_error_code": "incompatible",
+    "invalid_manifest_error_code": "manifest"
+  }
+}
