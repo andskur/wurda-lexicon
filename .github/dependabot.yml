@@ -8,11 +8,9 @@ updates:
       github-actions:
         patterns:
           - "*"
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    groups:
-      cargo:
-        patterns:
-          - "*"
+    ignore:
+      - dependency-name: "andskur/wurda-ci*"
+  # Root Cargo.toml depends on ../wurda-alphabet and ../wurda-morphology via
+  # relative path overrides during pre-v0.1 development, which Dependabot's
+  # Cargo file fetcher rejects with path_dependencies_not_reachable before
+  # ignore rules apply. Re-enable once engine crates resolve from crates.io.
