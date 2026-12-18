@@ -1,0 +1,158 @@
+name: Cargo Deps Update
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  deps-update:
+    name: Update Cargo.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: wurda-lexicon
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wurda-lexicon
+
+      - name: Read pinned sibling refs from ci.yml
+        id: pins
+        run: |
+          set -euo pipefail
+          alphabet_ref=$(sed -nE 's/^[[:space:]]*alphabet-ref:[[:space:]]*"([0-9a-fA-F]{40})".*/\1/p' .github/workflows/ci.yml | head -n 1)
+          morphology_ref=$(sed -nE 's/^[[:space:]]*morphology-ref:[[:space:]]*"([0-9a-fA-F]{40})".*/\1/p' .github/workflows/ci.yml | head -n 1)
+          test -n "$alphabet_ref"
+          test -n "$morphology_ref"
+          {
+            echo "alphabet-ref=$alphabet_ref"
+            echo "morphology-ref=$morphology_ref"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned sibling repositories
+        uses: andskur/wurda-ci/.github/actions/checkout-siblings@97d4b9f9a5f283606e75d38b583b8a2b90b20b1d # checkout-siblings
+        with:
+          checkout-siblings: "wurda-alphabet wurda-morphology"
+          alphabet-ref: ${{ steps.pins.outputs.alphabet-ref }}
+          morphology-ref: ${{ steps.pins.outputs.morphology-ref }}
+          alphabet-key: ${{ secrets.WURDA_ALPHABET_READ_KEY }}
+          morphology-key: ${{ secrets.WURDA_MORPHOLOGY_READ_KEY }}
+
+      - name: Read toolchain pin
+        id: pin
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+
+      - name: Install cargo-outdated
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-outdated
+
+      - name: Run cargo update and collect outdated report
+        id: update
+        run: |
+          set -euo pipefail
+          cargo update --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-update.log"
+
+          cargo outdated --workspace --root-deps-only --exit-code 0 --format json > "$RUNNER_TEMP/outdated.json" 2> "$RUNNER_TEMP/outdated.err" || true
+
+          if [ -s "$RUNNER_TEMP/outdated.json" ] && jq -se 'length > 0 and all(.dependencies | type == "array")' "$RUNNER_TEMP/outdated.json" >/dev/null 2>&1; then
+            jq -sr '
+              [.[] | .dependencies[]
+                | select(.latest != null and .latest != .project and .latest != .compat)
+                | {name, project, compat: (.compat // "none"), latest}]
+              | unique_by(.name, .project, .latest)
+              | sort_by(.name)
+              | if length == 0 then
+                  "None found."
+                else
+                  map("- `\(.name)`: `\(.project)` -> `\(.latest)` (compat: `\(.compat)`)") | join("\n")
+                end
+            ' "$RUNNER_TEMP/outdated.json" > "$RUNNER_TEMP/outdated.md"
+          else
+            cargo outdated --workspace --root-deps-only --exit-code 0 > "$RUNNER_TEMP/outdated.txt" 2>&1 || true
+            if [ -s "$RUNNER_TEMP/outdated.txt" ]; then
+              {
+                echo '```text'
+                cat "$RUNNER_TEMP/outdated.txt"
+                echo '```'
+              } > "$RUNNER_TEMP/outdated.md"
+            else
+              echo "Unable to collect incompatible-update report." > "$RUNNER_TEMP/outdated.md"
+            fi
+          fi
+
+          {
+            echo "## Weekly cargo update"
+            echo
+            echo "### \`cargo update --workspace\`"
+            echo '```text'
+            cat "$RUNNER_TEMP/cargo-update.log"
+            echo '```'
+            echo
+            echo "### Semver-incompatible updates"
+            cat "$RUNNER_TEMP/outdated.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if git diff --quiet Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.lock changes; skipping PR."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push branch, open or update PR, and dispatch CI
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B deps/cargo-update
+          git add Cargo.lock
+          git commit -m "chore(deps): weekly cargo update"
+          git push --force origin HEAD:refs/heads/deps/cargo-update
+
+          {
+            echo "Automated weekly \`Cargo.lock\` update (semver-compatible only) using pinned sibling SHAs from \`.github/workflows/ci.yml\`."
+            echo
+            echo "## Changed crates"
+            echo '```text'
+            grep -E '^[[:space:]]*(Updating|Adding|Removing|Downgrading)[[:space:]]' "$RUNNER_TEMP/cargo-update.log" || cat "$RUNNER_TEMP/cargo-update.log"
+            echo '```'
+            echo
+            echo "## Semver-incompatible updates"
+            cat "$RUNNER_TEMP/outdated.md"
+            echo
+            echo "_Note: PRs created with \`GITHUB_TOKEN\` do not trigger \`pull_request\` workflows; this workflow dispatches \`ci.yml\` on \`deps/cargo-update\`._"
+          } > "$RUNNER_TEMP/pr-body.md"
+
+          PR_NUM=$(gh pr list --head deps/cargo-update --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR_NUM" ]; then
+            gh pr edit "$PR_NUM" --title "chore(deps): weekly cargo update" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create --base main --head deps/cargo-update --title "chore(deps): weekly cargo update" --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+
+          gh workflow run ci.yml --ref deps/cargo-update
