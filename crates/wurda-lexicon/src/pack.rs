@@ -437,7 +437,7 @@ impl Pack {
 
     /// Returns all `(id, entry_index)` pairs stored in `FST_ID` in sorted key order.
     ///
-    /// Test-support helper pending full public search API finalization in SF-382.
+    /// Test-support helper for inspecting FST entries.
     #[doc(hidden)]
     pub fn id_index_entries(&self) -> Result<Vec<(String, u32)>, PackError> {
         let mut out = Vec::new();
@@ -454,7 +454,7 @@ impl Pack {
 
     /// Returns all `(key, postings)` entries stored in a posting-backed FST section.
     ///
-    /// Test-support helper pending full public search API finalization in SF-382.
+    /// Test-support helper for inspecting FST entries.
     #[doc(hidden)]
     pub fn index_postings(
         &self,

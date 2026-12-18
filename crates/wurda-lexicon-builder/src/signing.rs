@@ -1,7 +1,7 @@
 //! Test-only raw-seed minisign Ed25519 signing helpers (`test-signing` feature).
 //!
 //! No production private keys are ever stored in this crate. Production release
-//! signing belongs to `SF-388` (`wurda sign` with scrypt-encrypted minisign keys
+//! signing belongs to `wurda` (`wurda sign` with scrypt-encrypted minisign keys
 //! and refusal when `CI` is set); this module exists only for automated tests using
 //! ephemeral throwaway seeds created at runtime.
 

@@ -1,6 +1,6 @@
 //! Thin standalone runner building the Lexicon pack, exports, manifest draft, and diff report.
 //!
-//! Top-level `wurda build lexicon` CLI orchestration lives in `SF-388` (`wurda`).
+//! Top-level `wurda build lexicon` CLI orchestration lives in `wurda`.
 
 use std::env;
 use std::fs;

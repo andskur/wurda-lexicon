@@ -1,4 +1,4 @@
-//! Integration tests for SF-382: Pack lookup with redirects, search (headword, form,
+//! Integration tests for Pack lookup with redirects, search (headword, form,
 //! gloss, up to 2 typos, ranking, limits), etymology/cognate/descendant walks, and
 //! real-pack latency budgets.
 
@@ -993,7 +993,7 @@ fn count_descendants(nodes: &[ResolvedDescendant]) -> usize {
 }
 
 #[test]
-#[ignore = "run with `--release`: set WURDA_GEM_PRO_EXTRACT and WURDA_DATA_DIR to verify SF-382 queries and latencies on the real PGmc pack"]
+#[ignore = "run with `--release`: set WURDA_GEM_PRO_EXTRACT and WURDA_DATA_DIR to verify queries and latencies on the real PGmc pack"]
 fn real_gem_pro_pack_reader_and_speed_budgets() {
     let Some(extract_os) = std::env::var_os("WURDA_GEM_PRO_EXTRACT") else {
         eprintln!("skipping: WURDA_GEM_PRO_EXTRACT not set");
