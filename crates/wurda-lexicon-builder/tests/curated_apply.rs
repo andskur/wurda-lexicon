@@ -55,14 +55,12 @@ reviewers:
 fn schema_validate(schema_path: &str, value: &serde_json::Value) {
     let raw = fs::read_to_string(schema_path).expect("read schema");
     let schema_json: serde_json::Value = serde_json::from_str(&raw).expect("parse schema json");
-    let compiled = jsonschema::JSONSchema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .compile(&schema_json)
-        .expect("compile schema");
-    if let Err(errors) = compiled.validate(value) {
-        let msgs: Vec<String> = errors.map(|e| e.to_string()).collect();
-        panic!("schema validation failed for {schema_path}: {msgs:?}");
-    }
+    let compiled = jsonschema::draft202012::new(&schema_json).expect("compile schema");
+    let msgs: Vec<String> = compiled.iter_errors(value).map(|e| e.to_string()).collect();
+    assert!(
+        msgs.is_empty(),
+        "schema validation failed for {schema_path}: {msgs:?}"
+    );
 }
 
 #[test]
@@ -104,11 +102,17 @@ changes:
     // Invalid ID fails schema validation; omitting `sources` on entry.add fails BOTH schema and Rust parser.
     let bad = serde_json::json!({ "id": "BAD_ID", "changes": [] });
     let raw = fs::read_to_string("../../schemas/curated.schema.json").expect("schema");
-    let compiled = jsonschema::JSONSchema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .compile(&serde_json::from_str(&raw).expect("json"))
-        .expect("compile");
+    let compiled =
+        jsonschema::draft202012::new(&serde_json::from_str(&raw).expect("json")).expect("compile");
     assert!(!compiled.is_valid(&bad));
+    let bad_paths: Vec<String> = compiled
+        .iter_errors(&bad)
+        .map(|e| e.instance_path().as_str().to_owned())
+        .collect();
+    assert!(
+        bad_paths.iter().any(|p| p == "/id"),
+        "expected useful error path '/id' for invalid id, got: {bad_paths:?}"
+    );
 
     let missing_sources_field = r#"
 id: gem-pro/custom-1

@@ -117,10 +117,7 @@ fn config_schema_validates_build_toml_and_rejects_traversal_and_empty_pairings()
     let schema_json: Value =
         serde_json::from_str(include_str!("../../../schemas/config.schema.json"))
             .expect("parse config schema");
-    let compiled = jsonschema::JSONSchema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .compile(&schema_json)
-        .expect("compile config schema");
+    let compiled = jsonschema::draft202012::new(&schema_json).expect("compile config schema");
 
     let sample = format!(
         r#"[source]
@@ -174,6 +171,14 @@ fail_on_unexplained_form_differences = true
         toml::from_str(&sample.replace("pairings = [\"gem-pro.elder-futhark\"]", "pairings = []"))
             .expect("empty pairings toml");
     assert!(!compiled.is_valid(&empty_pairings));
+    let empty_err = compiled
+        .validate(&empty_pairings)
+        .expect_err("empty pairings must fail schema validation");
+    assert_eq!(
+        empty_err.instance_path().as_str(),
+        "/language/gem-pro/pairings",
+        "expected useful error path for empty pairings, got: {empty_err}"
+    );
 }
 
 #[test]
