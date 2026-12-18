@@ -105,7 +105,7 @@ fail_on_unexplained_form_differences = {fail_on_diff}
 }
 
 const WORKS_YAML: &str = "works:\n  antonsen-2002:\n    author: Antonsen\n    title: Runes\n    year: 2002\n    publisher: Mouton\n    kind: monograph\n";
-const REVIEWERS_YAML: &str = "reviewers:\n  andskur:\n    name: Andrew\n";
+const REVIEWERS_YAML: &str = "reviewers:\n  andskur:\n    name: Maintainer\n";
 
 const SWERDA_LINE: &str = r#"{"word":"swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"forms":[{"form":"a-stem","tags":["class"]},{"form":"swerdą","tags":["nominative","singular"]},{"form":"-ą","tags":["nominative","singular"]}],"senses":[{"glosses":["sword"]}],"etymology_text":"From PIE *swerdʰom."}"#;
 const HILDIZ_LINE: &str = r#"{"word":"hildiz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"forms":[{"form":"i-stem","tags":["class"]}],"senses":[{"glosses":["battle","strife"]}]}"#;

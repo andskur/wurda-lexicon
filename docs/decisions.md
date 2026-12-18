@@ -198,3 +198,13 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Reason:** Guarantees zero invented citations or fake sign-offs, records full canonical JSON outputs (with exhaustive field destructuring in conformance tests so new public fields fail to compile unless mapped) for entry/forms/etymology records, `resolve`/`lookup`, `search`, `by_lemma`/`by_form`/`by_rune_key`, `name_elements`, and manifest verification, uses a fixed `"conformance-fixture-1"` `builder_version` and `morphology_table_pack: None` so workspace version or morphology table bumps do not drift Lexicon vectors, and freezes redirect cycle lookups as `PackError::Archive` (`"pack_archive"`). `.github/workflows/ci.yml` pins `andskur/wurda-ci/.github/workflows/rust-ci.yml@a597275872ee16d328671014e26817f1cc8e2e0b` and runs `cargo test -p wurda-lexicon-builder -p wurda-lexicon --test conformance_vectors --all-features` on `ubuntu-latest`. This PR covers the Lexicon engine/reader portion of conformance vectors (with CLI JSON/conformance vectors tracked in `wurda#13`).
 - **Spec section:** `docs/spec.md` (Pack format, Lookup, Search, Etymology, Signed releases and manifest, Testing)
 - **PR:** https://github.com/andskur/wurda-lexicon/pull/12
+
+## 2026-12-18: Dependabot configuration for private `wurda-ci` workflows and sibling path dependencies
+
+- **Question:** How should `.github/dependabot.yml` handle `git_dependencies_not_reachable` on `andskur/wurda-ci` and `path_dependencies_not_reachable` on `../wurda-alphabet` and `../wurda-morphology`?
+- **Options:**
+  1. Keep `cargo` enabled in `.github/dependabot.yml` and store a broad personal-account PAT as a Dependabot `git` registry secret for `wurda-ci`.
+  2. Ignore `andskur/wurda-ci*` under `github-actions`, and remove the root `cargo` update block while `Cargo.toml` uses sibling `path = "../..."` overrides (re-enabling `cargo` once engine crates are published to `crates.io`).
+- **Choice:** Option 2.
+- **Reason:** Dependabot's Cargo file fetcher aborts on unreachable relative `path = "../..."` dependencies before `ignore` rules are evaluated, so `cargo` updates cannot succeed while sibling path dependencies remain in `Cargo.toml`. Ignoring `andskur/wurda-ci*` keeps `github-actions` updates green without storing a broad PAT in Dependabot secrets, while shared workflow and sibling SHAs are updated explicitly.
+- **Spec section:** Repository CI / Dependabot configuration
