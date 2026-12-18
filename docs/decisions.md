@@ -218,3 +218,13 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Choice:** Option 2.
 - **Reason:** Keeps schema validation aligned on Draft 2020-12 across all four Rust repos without enabling network/file resolvers (`default-features = false` omits `resolve-http`, `resolve-file`, `tls-aws-lc-rs`, and `idna`). Transitive `borrow-or-share` (via `referencing` -> `fluent-uri`) uses `MIT-0`, which is OSI-approved and more permissive than `MIT`.
 - **Spec section:** Repository CI / Dependabot configuration, Curated YAML & Draft 2020-12 JSON Schemas
+
+## 2026-12-18: Weekly `deps-update.yml` workflow for `Cargo.lock` while using sibling path overrides
+
+- **Question:** How should third-party crate dependencies in `Cargo.lock` stay updated while `Cargo.toml` uses relative `path = "../..."` sibling overrides that block Dependabot's root `cargo` updater?
+- **Options:**
+  1. Wait until v0.1 crates are published to crates.io with no automated lockfile updates.
+  2. Add a weekly `.github/workflows/deps-update.yml` workflow (plus `workflow_dispatch`) that checks out pinned sibling SHAs from `.github/workflows/ci.yml`, runs `cargo update --workspace` and `cargo outdated --workspace --root-deps-only --exit-code 0`, opens/updates a `chore(deps): weekly cargo update` PR on `deps/cargo-update`, and dispatches `ci.yml` on that branch.
+- **Choice:** Option 2.
+- **Reason:** Keeps transitive dependencies within semver up to date and surfaces semver-incompatible updates without broad credentials. Once the engine crates resolve from crates.io, drop the `path = "../…"` overrides, restore the root `cargo` block in `.github/dependabot.yml` of wurda and wurda-lexicon, and delete `deps-update.yml`.
+- **Spec section:** Repository CI / Dependabot configuration
