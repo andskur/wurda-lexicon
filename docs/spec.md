@@ -5,11 +5,11 @@
 
 ---
 
-Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, 17 December 2026. Parent: [Wurda: high-level architecture](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
+Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, 17 December 2026. Pack format 2.0 was agreed on 2026-12-18 and replaces draft format 1.0 (which was never published). Parent: [Wurda: high-level architecture](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
 
 # Summary
 
-The Lexicon is the dictionary behind Wurda. It has four parts joined by one pack format. The data repo holds the curated layer (corrections, additions, name element data and review records, as YAML files reviewed through pull requests), the stable ID map and the builder config that pins one Wiktionary extract. The builder takes the pinned extract, maps every entry to its stable ID, applies the curated layer, refuses any fact without a source, generates every form with Morphology, compares them with Wiktionary's tables, spells every lemma and form with Alphabet to make rune keys, and writes a signed binary pack, SQLite and JSONL exports and a diff report for review. The pack is read-only and memory-mappable: rkyv records for entries and FST indexes for headwords, forms, gloss words, rune keys and IDs, so the same file serves the server, the browser and phones. The reader opens a pack and answers lookups by ID, search that ignores accents, the asterisk and small typos, English gloss search, forms, form lookups, rune key lookups, etymology and name elements, with no I/O of its own. v0.1 holds Proto-Germanic from the [kaikki.org](http://kaikki.org) extract of the 2026-10-01 English Wiktionary dump. Lemmas use Wiktionary's notation. Items marked *proposed* are not yet agreed.
+The Lexicon is the dictionary behind Wurda. It has four parts joined by one pack format. The data repo holds the curated layer (corrections, additions, name element data and review records, as YAML files reviewed through pull requests), the stable ID map and the builder config that pins one Wiktionary extract. The builder takes the pinned extract, maps every entry to its stable ID, applies the curated layer, refuses any fact without a source, generates every form with Morphology, compares them with Wiktionary's tables, spells every lemma and form with Alphabet to make rune keys, and writes a signed binary pack, SQLite and JSONL exports and a diff report for review. The pack is read-only and immutable: compact LEB128 varint records in 32 KiB zstd-compressed blocks, a deduplicated string pool, source and review reference tables, hash-consed descendant trees, and raw FST indexes for headwords, forms, gloss words, rune keys and IDs, so the same file serves the server, the browser and phones. The reader opens a pack and answers lookups by ID, search that ignores accents, the asterisk and small typos, English gloss search, forms, form lookups, rune key lookups, etymology and name elements, with no I/O of its own. v0.1 holds Proto-Germanic from the [kaikki.org](http://kaikki.org) extract of the 2026-10-01 English Wiktionary dump. Lemmas use Wiktionary's notation. Items marked *proposed* are not yet agreed.
 
 # Requirements
 
@@ -28,9 +28,10 @@ The Lexicon is the dictionary behind Wurda. It has four parts joined by one pack
 
 ## Non-functional
 
-- Reader: no I/O, no unsafe code outside the rkyv access path (*proposed*), builds for `wasm32-unknown-unknown`.
-- Reproducible: the same extract, curated layer, engine versions and config give a byte-identical pack. No timestamps beyond the configured data version.
-- Proto-Germanic pack with all forms under 5 MB (*proposed*); opening under 20 ms and search under 10 ms on a mid-range phone (*proposed*).
+- Reader: no I/O, no `unsafe` code in Wurda code (`#![forbid(unsafe_code)]`), builds for `wasm32-unknown-unknown`, `Send + Sync`, and uses a bounded decompression cache of 8 blocks.
+- Reproducible: the same extract, curated layer, engine versions and config give a byte-identical pack. No timestamps beyond the configured data version. Compression uses single-threaded zstd at a fixed level, and interning and node numbering are deterministic.
+- Size budget: the Proto-Germanic pack with all forms is at most 5,000,000 bytes on disk and as a download.
+- Speed budget (measured in `--release` on the real Proto-Germanic pack, both cold cache and warm cache): `Pack::open` under 20 ms; `search` (exact, prefix, 1-typo, 2-typo, gloss), `forms`, `by_form`, `by_rune_key`, and `walk_etymology` each under 10 ms.
 - A full build under 2 minutes on a laptop (*proposed*).
 
 # Architecture
@@ -190,36 +191,86 @@ Steps, each logged with counts:
 
 ## Pack format
 
-Little endian, read-only, every section aligned to 16 bytes.
+Format major `2` (`2.0`), little endian, read-only, every section aligned to 16 bytes. Format `1.0` was never published and is removed: the reader supports major `2` only.
 
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 8 | magic `WURDAPK\0` |
-| 8 | 2 | format major |
-| 10 | 2 | format minor |
-| 12 | 4 | flags, 0 in v1 |
-| 16 | 4 | section count |
-| 20 | 12 | reserved, 0 |
-| 32 | 56 each | section table: kind (4), flags (4), offset (8), length (8), SHA-256 (32) |
+| 8 | 2 | format major (`2`) |
+| 10 | 2 | format minor (`0`) |
+| 12 | 4 | flags (`0` in format 2.0; non-zero rejected with `pack_bounds`) |
+| 16 | 4 | section count (`u32`) |
+| 20 | 12 | reserved (`12` zero bytes; non-zero rejected with `pack_bounds`) |
+| 32 | 56 each | section table: kind (`u32`), flags (`u32`), offset (`u64`), length (`u64`), SHA-256 (`32` bytes) |
 
-| Section | Content |
-| --- | --- |
-| `META` | data version, languages, sources with licences, attribution text, builder, Alphabet rule pack, Morphology table pack and orthography majors used for rune keys, counts; postcard (*proposed*) |
-| `STRINGS` | deduplicated strings |
-| `ENTRIES` | entry records as rkyv archives, indexed by entry number |
-| `FORMS` | per entry: slot and form rows, with origin |
-| `POSTINGS` | varint lists of entry number, slot and flags, shared by the indexes |
-| `FST_ID` | ID to entry number |
-| `FST_LEMMA` | folded lemma to postings |
-| `FST_FORM` | folded form to postings |
-| `FST_GLOSS` | gloss word to postings |
-| `FST_RUNEKEY` | rune key to postings |
-| `NAMES` | name elements by position |
-| `ETYM` | etymology and descendant edges |
-| `REDIRECTS` | old ID to new ID or retired |
+Every section `offset` must be 16-byte aligned, non-overlapping, and at least `32 + section_count * 56`. `length` is the stored byte length in the file. `sha256` covers the stored bytes at `[offset..offset + length]`.
+
+Section `flags` bit 0 (`0x0000_0001`, `SECTION_FLAG_BLOCK_COMPRESSED`) marks a block-compressed section. Bits `1..=31` must be `0` on known sections `1..=16` (otherwise `pack_bounds`). Always-raw sections (`META`, the five FSTs, `NAMES`, `REDIRECTS`, `REVIEWS`) must have `flags == 0`. Unknown section kinds (`> 16`) from newer minor versions are preserved for `Pack::verify` and `Pack::verify_bytes` and otherwise ignored.
+
+All 16 sections below are required in format major `2`:
+
+| ID | Section | Storage | Content |
+| --- | --- | --- | --- |
+| 1 | `META` | raw | postcard-encoded `PackMeta` (counts still report total expanded descendants) |
+| 2 | `STRINGS` | block-compressed | deduplicated UTF-8 string pool, chunked with stride `32` |
+| 3 | `ENTRIES` | block-compressed | offset-indexed per-entry LEB128 varint records |
+| 4 | `FORMS` | block-compressed | offset-indexed per-entry LEB128 varint form rows |
+| 5 | `POSTINGS` | block-compressed | delta-encoded LEB128 varint posting lists referenced by uncompressed byte offset from the four posting FSTs |
+| 6 | `FST_ID` | raw | `fst::Map` from stable ID to entry number |
+| 7 | `FST_LEMMA` | raw | `fst::Map` from folded lemma to uncompressed byte offset in `POSTINGS` |
+| 8 | `FST_FORM` | raw | `fst::Map` from folded form to uncompressed byte offset in `POSTINGS` |
+| 9 | `FST_GLOSS` | raw | `fst::Map` from lowercased gloss word to uncompressed byte offset in `POSTINGS` |
+| 10 | `FST_RUNEKEY` | raw | `fst::Map` from full rune key string to uncompressed byte offset in `POSTINGS` |
+| 11 | `NAMES` | raw | delta-encoded LEB128 varint lists of entry numbers for first and second positions |
+| 12 | `ETYM` | block-compressed | offset-indexed per-entry LEB128 varint etymology records (prose, links, root `ETYM_NODES` IDs) |
+| 13 | `REDIRECTS` | raw | sorted LEB128 varint table of redirected and retired IDs (inline UTF-8 so `Pack::open` needs zero decompression) |
+| 14 | `ETYM_NODES` | block-compressed | chunked (stride `32`) hash-consed shared descendant DAG nodes |
+| 15 | `SOURCES` | block-compressed | offset-indexed deduplicated source citation records (Wiktionary URLs stored explicitly, never derived) |
+| 16 | `REVIEWS` | raw | deduplicated LEB128 varint review records table, eagerly decoded at `Pack::open` |
+
+### Block-compressed container
+
+When `flags & 0x0000_0001 != 0`, the section payload is:
+
+- `uncompressed_len: u32 LE`
+- `block_size: u32 LE` (must equal `32_768` = 32 KiB)
+- `block_count: u32 LE` (must equal `uncompressed_len.div_ceil(block_size)`, or `0` when `uncompressed_len == 0`)
+- `compressed_offsets: [u32 LE; block_count + 1]`, relative to `data_start = 12 + (block_count + 1) * 4`, with `compressed_offsets[0] == 0`, strictly increasing for each non-empty block, and `compressed_offsets[block_count] == section.len() - data_start`
+- `compressed_data`: concatenated RFC 8878 zstd frames, one per block
+
+Block `i` must decompress to exact length `min(32_768, uncompressed_len - i * 32_768)`. The writer compresses single-threaded at fixed zstd level `15` with `content_size_flag = true` and `checksum_flag = false`. The reader uses pure-Rust `ruzstd`, enforcing a window size cap of at most 128 KiB and a strict output length cap equal to the expected block length (at most 32,768 bytes), returning `pack_archive` on any error, truncation, bad frame, or excess output.
+
+Logical records, chunks, and posting lists are addressed by uncompressed byte offset and may straddle a 32 KiB block boundary. The reader assembles cross-block reads sequentially across consecutive blocks through the 8-block cache: if a single read spans more than 8 blocks, blocks are streamed in order and older blocks may be evicted from the cache without failing. Any read extending past `uncompressed_len`, or any block failing decompression or exact-length checks, returns `pack_archive`.
+
+### Binary record encodings
+
+Primitives:
+
+- `vu32`: unsigned LEB128 `u32` (at most 5 bytes; overflow in byte 5 `> 0x0f` or truncation returns `pack_archive`).
+- Offset-indexed section (`ENTRIES`, `FORMS`, `ETYM`, `SOURCES`): `[count: u32 LE][offsets: [u32 LE; count + 1]][payloads...]`, with `offsets[0] == 0`, monotonic offsets, and `offsets[count] == data.len()`.
+- Chunked section (`STRINGS`, `ETYM_NODES`): `[count: u32 LE][stride: u32 LE (= 32)][chunk_offsets: [u32 LE; ceil(count / 32) + 1]][chunks...]`. Each chunk holds `min(32, remaining)` items, each prefixed by `byte_len: vu32` followed by `byte_len` payload bytes, with no trailing bytes in any chunk.
+- Rune key reference (`RuneKeyRef`): pair of `(prefix: StringId, body: StringId)`. When interning a rune key, split at the first `':'` inclusive (if there is no `':'`, `prefix` is `""` and `body` is the full string) so `prefix + body` reproduces every rune key losslessly.
+
+Section payloads (logical uncompressed bytes for block-compressed sections):
+
+- `STRINGS` item: UTF-8 bytes of length `byte_len`. Every distinct string in the pack is stored once and referenced by `StringId` (`vu32`).
+- `REVIEWS` (raw): `count: vu32`, then `count` records of `flags: u8` (`bits 0..=1`: `0 = Imported`, `1 = Reviewed`, `2 = Verified`; `bit 2 = has_by`; `bit 3 = has_date`; `bits 4..=7 = 0`), optional `by: StringId`, optional `date: StringId`.
+- `SOURCES` item: `kind: u8` (`0 = Wiktionary`: `page`, `url`, `dump_date` as `StringId`; `1 = Work`: `work`, `locator` as `StringId`; `2 = Inscription`: `inscription` as `StringId`).
+- `ENTRIES` item: `id: StringId`, `lang: StringId`, `lemma: StringId`, `pos: u8` (`0..=12`), `flags: u8` (`bit 0 = has_affix`, valid only when `pos == X`; `bit 1 = has_gender`; `bit 2 = has_class`; `bit 3 = has_stems`; `bit 4 = has_name`; `bits 5..=7 = 0`), optional `affix: u8`, optional `gender: (u8, SourceId, ReviewId)`, optional `class: (StringId, SourceId, ReviewId)`, optional `stems: (count: vu32, [StringId], SourceId, ReviewId)`, `overrides: (count: vu32, [(kind_and_flags: u8, slot: StringId, optional form: StringId, SourceId, ReviewId)])`, `senses: (count: vu32, [(id: StringId, glosses: (count: vu32, [(lang: StringId, text: StringId, SourceId, ReviewId)]), tags: (count: vu32, [StringId]))])`, optional `name: (name_flags: u8, positions: (count: vu32, [u8]), optional compounding_stem: StringId, optional gender: u8, sources: (count: vu32, [SourceId]), ReviewId)`, `wiktionary_forms: (count: vu32, [(slot: StringId, form: StringId)])`, `rune_keys: (count: vu32, [RuneKeyRef])`, `sources: (count: vu32 >= 1, [SourceId])`, `review: ReviewId`.
+- `FORMS` item: `row_count: vu32`, then `row_count` rows of `(slot: StringId, form: StringId, origin: u8 (0..=3), rune_keys: (count: vu32, [RuneKeyRef]))`.
+- `ETYM_NODES` item: `flags: u8` (`bit 0 = uncertain`, `bit 1 = has_target`, `bit 2 = has_own_source`, `bits 3..=7 = 0`), `lang: StringId`, `term: StringId`, optional `target_id: StringId`, optional `source: SourceId`, `review: ReviewId`, `children: (count: vu32, [EtymNodeId])`. Nodes are hash-consed on `(lang, term, uncertain, target_id, own_source, review, children)` and assigned deterministic IDs in post-order (children before parents, first seen, entries in ascending ID order). Because children precede parents, every child ID inside node `N` must satisfy `child < N`, which prevents cycles in O(1) per edge. The writer sets `has_own_source = true` (and stores `source`) if and only if a node's source differs from its owning entry's `sources[0]`; otherwise `has_own_source = false` and expansion inherits the owning entry's `sources[0]`. This means a source-less node (and its source-less descendants) can safely be shared across entries with different `sources[0]`, because each expansion re-inherits its own entry's first source.
+- `ETYM` item: `flags: u8` (`bit 0 = has_text`, `bits 1..=7 = 0`), optional `text: StringId`, `links: (count: vu32, [(link_flags: u8 [bits 0..=2 = relation 0..=4, bit 3 = has_term, bit 4 = has_gloss, bit 5 = has_target, bits 6..=7 = 0], lang: StringId, optional term: StringId, optional gloss: StringId, optional target_id: StringId, SourceId, ReviewId)])`, `root_nodes: (count: vu32, [EtymNodeId])`.
+- `POSTINGS` list: `count: vu32`, then `count` triples `(entry_idx_delta: vu32, secondary: vu32, flags: vu32)` where `entry_idx[0] = delta[0]` and `entry_idx[i] = entry_idx[i - 1] + delta[i]`.
+- `NAMES` (raw): `first_count: vu32` plus `first_count` delta-encoded `entry_idx` values, then `second_count: vu32` plus `second_count` delta-encoded `entry_idx` values.
+- `REDIRECTS` (raw): `count: vu32`, then `count` strictly sorted records of `(old_id_len: vu32, old_id_utf8, tag: u8 [0 = Retired, 1 = Redirect + target_id_len: vu32 + target_id_utf8])`.
+
+### Versioning and validation
 
 - A minor version may add section kinds; readers ignore kinds they do not know. A major version changes records; the SDK refuses an unsupported major.
-- On open the reader checks the magic, the major, the section bounds and alignment, and validates the rkyv archive once (*proposed*: with bytecheck). Section hashes are checked by `Pack::verify`, which the SDK runs when it installs a pack.
+- `Pack::open` validates the magic, format major `2`, header and known-section flags, alignment and bounds, `META`, `NAMES`, `REDIRECTS`, `REVIEWS`, all five FST headers and CRC32C checksums, and the block index headers (plus item counts from block 0) of all block-compressed sections. It does not decompress all blocks on open so opening stays under 20 ms.
+- `Pack::verify_bytes` validates the header, directory bounds, flags and alignment, and the SHA-256 of every section's stored bytes.
+- `Pack::verify` runs `verify_bytes`, decompresses and validates every block and every record of all compressed sections, checks all string, source, review and node bounds and DAG acyclicity (`child < parent`), and validates all five FST key streams and posting offsets.
+- On-demand decompression and record decoding validate lengths, bounds, flags, UTF-8 and DAG invariants, returning `pack_archive` and never panicking.
 - Data version: release date and counter, such as `2027.01.15-1`.
 
 ## Folding and search
@@ -248,9 +299,11 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 
 ## Reader
 
-- Owns the pack bytes as a shared buffer, from memory or a memory map; immutable and safe to share across threads.
+- Owns the pack bytes as a shared buffer (`Arc<[u8]>`); immutable, `Send + Sync`, zero I/O, and zero `unsafe` in Wurda code.
 - Lookups: by ID with redirects, by exact lemma, search, forms of an entry, entries for a form, entries for a rune key, etymology and descendants, name elements by position.
-- Returns borrowed views into the pack; the SDK copies only what it returns to callers.
+- Decodes compact records on demand through a bounded 8-block LRU cache of decompressed 32 KiB blocks and returns views (`EntryView`, `FormsView`, `EtymologyView`) holding owned decoded records rather than borrowing strings from the pack bytes.
+- Keeps existing method names and semantics; `.archived()` is replaced by `.record()` / `.forms()` / `.etymology()`, `Pack::string` returns `Option<String>`, and fallible accessors (`lookup`, `lookup_forms`, `lookup_etymology`, `string_result`, `resolve_source_id`, `resolve_review_id`, `resolve_rune_key`) surface `PackError`.
+- With on-demand block decoding, infallible-typed accessors (`entry`, `forms`, `etymology`, `by_lemma`, `by_form`, `by_rune_key`, `name_elements`) return `None` or an empty `Vec` (skipping unreadable entries) on a corrupt block or invalid record and never panic. Callers that need to distinguish corruption from not-found must use the fallible `lookup*` accessors (and `Pack::search` / `Pack::walk_etymology`, which return `Result`).
 
 ## Exports
 
@@ -296,13 +349,13 @@ impl Pack {
     pub fn verify(&self) -> Result<(), PackError>;          // section hashes
     pub fn meta(&self) -> &PackMeta;
     pub fn resolve(&self, id: &str) -> Resolution;           // Found, Redirected { to }, Retired, NotFound
-    pub fn entry(&self, id: &str) -> Option<EntryView<'_>>; // follows redirects
+    pub fn entry(&self, id: &str) -> Option<EntryView>; // follows redirects
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef>;
-    pub fn search(&self, q: &SearchQuery) -> SearchResults;
-    pub fn forms(&self, id: &str) -> Option<FormsView<'_>>;
+    pub fn search(&self, q: &SearchQuery) -> Result<SearchResults, PackError>;
+    pub fn forms(&self, id: &str) -> Option<FormsView>;
     pub fn by_form(&self, form: &str) -> Vec<FormHit>;
     pub fn by_rune_key(&self, key: &str) -> Vec<FormHit>;
-    pub fn etymology(&self, id: &str) -> Option<EtymologyView<'_>>;
+    pub fn etymology(&self, id: &str) -> Option<EtymologyView>;
     pub fn name_elements(&self, position: Position) -> Vec<EntryRef>;
 }
 
@@ -345,7 +398,7 @@ fail_on_unexplained_form_differences = true
       "name": "lexicon-gem-pro",
       "kind": "lexicon",
       "language": "gem-pro",
-      "format": "1.0",
+      "format": "2.0",
       "url": "https://github.com/andskur/wurda-lexicon-data/releases/download/2027.01.15-1/wurda-lexicon-gem-pro-2027.01.15-1.wpk",
       "size": 4718592,
       "sha256": "hex",
@@ -366,7 +419,7 @@ The manifest is signed with minisign. The SDK ships the public key; `next_key` n
 | `pack_major` | unsupported format major |
 | `pack_bounds` | a section outside the file or misaligned |
 | `pack_hash` | a section hash does not match, from `verify` |
-| `pack_archive` | the rkyv archive fails validation |
+| `pack_archive` | invalid compressed block, block index, varint record, DAG cycle, or out-of-range table index |
 | `not_found` | no entry for the ID |
 | `retired` | the ID is retired |
 | `query_too_long` | over 64 characters |
@@ -455,7 +508,7 @@ wurda-lexicon-data/            CC BY-SA 4.0
 
 # Security
 
-- Packs are data. The reader validates bounds and the archive before use; a pack from outside is installed only after the SDK checks the manifest signature, the pack hash and `Pack::verify`.
+- Packs are data. The reader validates header, directory bounds, block indexes and section structure before use; a pack from outside is installed only after the SDK checks the manifest signature, the pack hash and `Pack::verify`.
 - The private signing key stays on the release signer's machine. CI and agents only build and verify.
 - The builder reads only the pinned extract and the data repo; it fetches nothing during a build.
 - YAML is parsed into typed structures with unknown fields rejected; no YAML tags or anchors are allowed (*proposed*).
