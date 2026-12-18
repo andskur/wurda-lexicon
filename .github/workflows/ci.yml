@@ -11,9 +11,10 @@ permissions:
 
 jobs:
   ci:
-    uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@main
+    uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@a597275872ee16d328671014e26817f1cc8e2e0b
     with:
       wasm-args: "-p wurda-lexicon"
+      conformance-command: "cargo test -p wurda-lexicon-builder -p wurda-lexicon --test conformance_vectors --all-features"
       checkout-siblings: "wurda-alphabet wurda-morphology"
       alphabet-ref: "95546d1ef26e511b757221f92c67d1d9e7988015"
       morphology-ref: "96005422803aac8d0bfbbb1fda9630e2ff8f394b"
