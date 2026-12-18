@@ -18,7 +18,7 @@ jobs:
   deps-update:
     name: Update Cargo.lock
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: wurda-lexicon
@@ -62,10 +62,10 @@ jobs:
         with:
           toolchain: ${{ steps.pin.outputs.channel }}
 
-      - name: Install cargo-outdated
+      - name: Install cargo-edit
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
-          tool: cargo-outdated
+          tool: cargo-edit
 
       - name: Run cargo update and collect outdated report
         id: update
@@ -73,33 +73,32 @@ jobs:
           set -euo pipefail
           cargo update --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-update.log"
 
-          cargo outdated --workspace --root-deps-only --exit-code 0 --format json > "$RUNNER_TEMP/outdated.json" 2> "$RUNNER_TEMP/outdated.err" || true
+          cargo upgrade --dry-run --incompatible --pinned --color never > "$RUNNER_TEMP/upgrade.txt" 2>&1 || true
 
-          if [ -s "$RUNNER_TEMP/outdated.json" ] && jq -se 'length > 0 and all(.dependencies | type == "array")' "$RUNNER_TEMP/outdated.json" >/dev/null 2>&1; then
-            jq -sr '
-              [.[] | .dependencies[]
-                | select(.latest != null and .latest != .project and .latest != .compat)
-                | {name, project, compat: (.compat // "none"), latest}]
-              | unique_by(.name, .project, .latest)
-              | sort_by(.name)
-              | if length == 0 then
-                  "None found."
-                else
-                  map("- `\(.name)`: `\(.project)` -> `\(.latest)` (compat: `\(.compat)`)") | join("\n")
-                end
-            ' "$RUNNER_TEMP/outdated.json" > "$RUNNER_TEMP/outdated.md"
-          else
-            cargo outdated --workspace --root-deps-only --exit-code 0 > "$RUNNER_TEMP/outdated.txt" 2>&1 || true
-            if [ -s "$RUNNER_TEMP/outdated.txt" ]; then
-              {
-                echo '```text'
-                cat "$RUNNER_TEMP/outdated.txt"
-                echo '```'
-              } > "$RUNNER_TEMP/outdated.md"
-            else
-              echo "Unable to collect incompatible-update report." > "$RUNNER_TEMP/outdated.md"
-            fi
+          awk '
+            /^[[:space:]]*$/ { next }
+            /^[[:space:]]*name[[:space:]]+old req/ { next }
+            /^[[:space:]]*=+[[:space:]]+=+/ { next }
+            /^[[:space:]]*(Checking|Upgrading|note:|warning:)/ { next }
+            NF >= 5 {
+              name=$1; old=$2; compat=$3; latest=$4; newreq=$5;
+              if (latest != compat && latest != "-" && latest != old) {
+                key = name "|" old "|" latest
+                if (!seen[key]++) {
+                  printf "- `%s`: `%s` -> `%s` (compatible: `%s`)\n", name, old, latest, compat
+                }
+              }
+            }
+          ' "$RUNNER_TEMP/upgrade.txt" | sort -u > "$RUNNER_TEMP/outdated.md"
+
+          if [ ! -s "$RUNNER_TEMP/outdated.md" ]; then
+            echo "None found." > "$RUNNER_TEMP/outdated.md"
           fi
+
+          echo "### cargo upgrade --dry-run (raw)"
+          cat "$RUNNER_TEMP/upgrade.txt"
+          echo "### Semver-incompatible updates"
+          cat "$RUNNER_TEMP/outdated.md"
 
           {
             echo "## Weekly cargo update"
