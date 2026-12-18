@@ -224,7 +224,7 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Question:** How should third-party crate dependencies in `Cargo.lock` stay updated while `Cargo.toml` uses relative `path = "../..."` sibling overrides that block Dependabot's root `cargo` updater?
 - **Options:**
   1. Wait until v0.1 crates are published to crates.io with no automated lockfile updates.
-  2. Add a weekly `.github/workflows/deps-update.yml` workflow (plus `workflow_dispatch`) that checks out pinned sibling SHAs from `.github/workflows/ci.yml`, runs `cargo update --workspace` and `cargo outdated --workspace --root-deps-only --exit-code 0`, opens/updates a `chore(deps): weekly cargo update` PR on `deps/cargo-update`, and dispatches `ci.yml` on that branch.
+  2. Add a weekly `.github/workflows/deps-update.yml` workflow (plus `workflow_dispatch`) that checks out pinned sibling SHAs from `.github/workflows/ci.yml`, runs `cargo update --workspace` and `cargo upgrade --dry-run --incompatible --pinned` (from `cargo-edit`, since `cargo-outdated` fails when stripping relative path dependencies referenced in `[features]`), opens/updates a `chore(deps): weekly cargo update` PR on `deps/cargo-update`, and dispatches `ci.yml` on that branch.
 - **Choice:** Option 2.
 - **Reason:** Keeps transitive dependencies within semver up to date and surfaces semver-incompatible updates without broad credentials. Once the engine crates resolve from crates.io, drop the `path = "../…"` overrides, restore the root `cargo` block in `.github/dependabot.yml` of wurda and wurda-lexicon, and delete `deps-update.yml`.
 - **Spec section:** Repository CI / Dependabot configuration
