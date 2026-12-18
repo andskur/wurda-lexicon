@@ -7,17 +7,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, WriteRequest};
 use wurda_lexicon::{
-    AffixKind, EntryRef, EtymologyRelation, EtymologyWalk, FormOrigin, Gender, HitKind, MatchKind,
+    AffixKind, EntryForms, EntryRecord, EntryRef, EtymologyRelation, EtymologyStep, EtymologyWalk,
+    Fact, FormHit, FormOrigin, FormOverride, FormRow, Gender, Gloss, HitKind, MatchKind, NameData,
     NameKind, Pack, PackSource, Pos, Position, RedirectRecord, RedirectTarget, ReleasePublicKey,
     Resolution, ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
-    ReviewStatus, SearchHit, SearchMode, SearchQuery, SearchResults, VerifiedManifest, sha256_hex,
+    ReviewStatus, SearchHit, SearchMode, SearchQuery, SearchResults, Sense, VerifiedManifest,
+    WiktionaryForm, sha256_hex,
 };
 use wurda_lexicon_builder::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FormInput, GlossInput, IdMap,
@@ -565,7 +566,7 @@ fn build_real_fixture_pack_bytes() -> Vec<u8> {
             }],
             licence: "CC BY-SA 4.0".to_owned(),
             attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
-            builder_version: env!("CARGO_PKG_VERSION").to_owned(),
+            builder_version: "conformance-fixture-1".to_owned(),
             alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
             morphology_table_pack: None,
             orthography_majors: BTreeMap::from([("elder-futhark.early".to_owned(), ortho_major)]),
@@ -759,7 +760,7 @@ fn build_synthetic_fixture_pack_bytes() -> Vec<u8> {
             }],
             licence: "CC0-1.0".to_owned(),
             attribution: "Wurda synthetic test fixture".to_owned(),
-            builder_version: env!("CARGO_PKG_VERSION").to_owned(),
+            builder_version: "conformance-fixture-1".to_owned(),
             alphabet_rule_pack: None,
             morphology_table_pack: None,
             orthography_majors: BTreeMap::new(),
@@ -837,27 +838,35 @@ fn canonical_source(src: &ResolvedSource) -> CanonicalSource {
 }
 
 fn canonical_review(rev: &ResolvedReview) -> CanonicalReview {
+    let ResolvedReview { status, by, date } = rev;
     CanonicalReview {
-        status: fmt_status(rev.status),
-        by: rev.by.clone(),
-        date: rev.date.clone(),
+        status: fmt_status(*status),
+        by: by.clone(),
+        date: date.clone(),
     }
 }
 
 fn canonical_entry_ref(r: &EntryRef) -> CanonicalEntryRef {
+    let EntryRef {
+        id,
+        lang,
+        lemma,
+        pos,
+    } = r;
     CanonicalEntryRef {
-        id: r.id.clone(),
-        lang: r.lang.clone(),
-        lemma: r.lemma.clone(),
-        pos: fmt_pos(r.pos),
+        id: id.clone(),
+        lang: lang.clone(),
+        lemma: lemma.clone(),
+        pos: fmt_pos(*pos),
     }
 }
 
-fn canonical_form_hit(hit: &wurda_lexicon::FormHit) -> CanonicalFormHit {
+fn canonical_form_hit(hit: &FormHit) -> CanonicalFormHit {
+    let FormHit { entry, form, kind } = hit;
     CanonicalFormHit {
-        entry: canonical_entry_ref(&hit.entry),
-        form: hit.form.clone(),
-        kind: match &hit.kind {
+        entry: canonical_entry_ref(entry),
+        form: form.clone(),
+        kind: match kind {
             HitKind::Lemma => CanonicalHitKind::Lemma,
             HitKind::Form { slot, origin } => CanonicalHitKind::Form {
                 slot: slot.clone(),
@@ -867,9 +876,25 @@ fn canonical_form_hit(hit: &wurda_lexicon::FormHit) -> CanonicalFormHit {
     }
 }
 
-fn canonical_entry(pack: &Pack, id: &str) -> CanonicalEntry {
-    let view = pack.entry(id).expect("entry exists");
-    let rec = view.to_owned().expect("owned entry record");
+fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
+    let view = pack.entry(entry_id).expect("entry exists");
+    let EntryRecord {
+        id,
+        lang,
+        lemma,
+        pos,
+        affix,
+        gender,
+        class,
+        stems,
+        overrides,
+        senses,
+        name,
+        wiktionary_forms,
+        rune_keys,
+        sources,
+        review,
+    } = view.to_owned().expect("owned entry record");
     let resolve_src = |s: &wurda_lexicon::SourceRef| {
         canonical_source(&pack.resolve_source(s).expect("resolve source"))
     };
@@ -878,118 +903,179 @@ fn canonical_entry(pack: &Pack, id: &str) -> CanonicalEntry {
     };
 
     CanonicalEntry {
-        id: rec.id,
-        lang: pack.string(rec.lang).expect("lang string").to_owned(),
-        lemma: rec.lemma,
-        pos: fmt_pos(rec.pos),
-        affix: rec.affix.map(|a| format!("{a:?}")),
-        gender: rec.gender.map(|f| CanonicalFact {
-            value: fmt_gender(f.value),
-            source: resolve_src(&f.source),
-            review: resolve_rev(&f.review),
-        }),
-        class: rec.class.map(|f| CanonicalFact {
-            value: pack.string(f.value).expect("class string").to_owned(),
-            source: resolve_src(&f.source),
-            review: resolve_rev(&f.review),
-        }),
-        stems: rec.stems.map(|f| CanonicalFact {
-            value: f.value,
-            source: resolve_src(&f.source),
-            review: resolve_rev(&f.review),
-        }),
-        overrides: rec
-            .overrides
+        id,
+        lang: pack.string(lang).expect("lang string").to_owned(),
+        lemma,
+        pos: fmt_pos(pos),
+        affix: affix.map(|a| format!("{a:?}")),
+        gender: gender.map(
+            |Fact {
+                 value,
+                 source,
+                 review,
+             }| CanonicalFact {
+                value: fmt_gender(value),
+                source: resolve_src(&source),
+                review: resolve_rev(&review),
+            },
+        ),
+        class: class.map(
+            |Fact {
+                 value,
+                 source,
+                 review,
+             }| CanonicalFact {
+                value: pack.string(value).expect("class string").to_owned(),
+                source: resolve_src(&source),
+                review: resolve_rev(&review),
+            },
+        ),
+        stems: stems.map(
+            |Fact {
+                 value,
+                 source,
+                 review,
+             }| CanonicalFact {
+                value,
+                source: resolve_src(&source),
+                review: resolve_rev(&review),
+            },
+        ),
+        overrides: overrides
             .into_iter()
-            .map(|o| CanonicalFormOverride {
-                kind: format!("{:?}", o.kind),
-                slot: pack.string(o.slot).expect("override slot").to_owned(),
-                form: o.form,
-                source: resolve_src(&o.source),
-                review: resolve_rev(&o.review),
-            })
+            .map(
+                |FormOverride {
+                     kind,
+                     slot,
+                     form,
+                     source,
+                     review,
+                 }| CanonicalFormOverride {
+                    kind: format!("{kind:?}"),
+                    slot: pack.string(slot).expect("override slot").to_owned(),
+                    form,
+                    source: resolve_src(&source),
+                    review: resolve_rev(&review),
+                },
+            )
             .collect(),
-        senses: rec
-            .senses
+        senses: senses
             .into_iter()
-            .map(|s| CanonicalSense {
-                id: s.id,
-                glosses: s
-                    .glosses
+            .map(|Sense { id, glosses, tags }| CanonicalSense {
+                id,
+                glosses: glosses
                     .into_iter()
-                    .map(|g| CanonicalGloss {
-                        lang: pack.string(g.lang).expect("gloss lang").to_owned(),
-                        text: g.text,
-                        source: resolve_src(&g.source),
-                        review: resolve_rev(&g.review),
-                    })
+                    .map(
+                        |Gloss {
+                             lang,
+                             text,
+                             source,
+                             review,
+                         }| CanonicalGloss {
+                            lang: pack.string(lang).expect("gloss lang").to_owned(),
+                            text,
+                            source: resolve_src(&source),
+                            review: resolve_rev(&review),
+                        },
+                    )
                     .collect(),
-                tags: s
-                    .tags
+                tags: tags
                     .into_iter()
                     .map(|t| pack.string(t).expect("tag string").to_owned())
                     .collect(),
             })
             .collect(),
-        name: rec.name.map(|n| CanonicalNameData {
-            kind: format!("{:?}", n.kind),
-            positions: n.positions.into_iter().map(|p| format!("{p:?}")).collect(),
-            compounding_stem: n.compounding_stem,
-            gender: n.gender.map(fmt_gender),
-            sources: n.sources.iter().map(resolve_src).collect(),
-            review: resolve_rev(&n.review),
-        }),
-        wiktionary_forms: rec
-            .wiktionary_forms
+        name: name.map(
+            |NameData {
+                 kind,
+                 positions,
+                 compounding_stem,
+                 gender,
+                 sources,
+                 review,
+             }| CanonicalNameData {
+                kind: format!("{kind:?}"),
+                positions: positions.into_iter().map(|p| format!("{p:?}")).collect(),
+                compounding_stem,
+                gender: gender.map(fmt_gender),
+                sources: sources.iter().map(resolve_src).collect(),
+                review: resolve_rev(&review),
+            },
+        ),
+        wiktionary_forms: wiktionary_forms
             .into_iter()
-            .map(|wf| CanonicalWiktionaryForm {
-                slot: pack.string(wf.slot).expect("wikt slot").to_owned(),
-                form: wf.form,
+            .map(|WiktionaryForm { slot, form }| CanonicalWiktionaryForm {
+                slot: pack.string(slot).expect("wikt slot").to_owned(),
+                form,
             })
             .collect(),
-        rune_keys: rec.rune_keys,
-        sources: rec.sources.iter().map(resolve_src).collect(),
-        review: resolve_rev(&rec.review),
+        rune_keys,
+        sources: sources.iter().map(resolve_src).collect(),
+        review: resolve_rev(&review),
     }
 }
 
 fn canonical_descendant(d: &ResolvedDescendant) -> CanonicalDescendant {
+    let ResolvedDescendant {
+        lang,
+        term,
+        target_id,
+        uncertain,
+        source,
+        review,
+        children,
+    } = d;
     CanonicalDescendant {
-        lang: d.lang.clone(),
-        term: d.term.clone(),
-        target_id: d.target_id.clone(),
-        uncertain: d.uncertain,
-        source: canonical_source(&d.source),
-        review: canonical_review(&d.review),
-        children: d.children.iter().map(canonical_descendant).collect(),
+        lang: lang.clone(),
+        term: term.clone(),
+        target_id: target_id.clone(),
+        uncertain: *uncertain,
+        source: canonical_source(source),
+        review: canonical_review(review),
+        children: children.iter().map(canonical_descendant).collect(),
     }
 }
 
 fn canonical_link(l: &ResolvedEtymologyLink) -> CanonicalEtymologyLink {
+    let ResolvedEtymologyLink {
+        relation,
+        lang,
+        term,
+        gloss,
+        target_id,
+        source,
+        review,
+    } = l;
     CanonicalEtymologyLink {
-        relation: fmt_relation(l.relation),
-        lang: l.lang.clone(),
-        term: l.term.clone(),
-        gloss: l.gloss.clone(),
-        target_id: l.target_id.clone(),
-        source: canonical_source(&l.source),
-        review: canonical_review(&l.review),
+        relation: fmt_relation(*relation),
+        lang: lang.clone(),
+        term: term.clone(),
+        gloss: gloss.clone(),
+        target_id: target_id.clone(),
+        source: canonical_source(source),
+        review: canonical_review(review),
     }
 }
 
 fn canonical_entry_bundle(pack: &Pack, id: &str) -> CanonicalEntryBundle {
     let entry = canonical_entry(pack, id);
     let forms_view = pack.forms(id).expect("forms view");
-    let owned_forms = forms_view.to_owned().expect("owned forms");
-    let forms = owned_forms
-        .rows
+    let EntryForms { rows } = forms_view.to_owned().expect("owned forms");
+    let forms = rows
         .into_iter()
-        .map(|row| CanonicalFormRow {
-            slot: pack.string(row.slot).expect("slot string").to_owned(),
-            form: row.form,
-            origin: fmt_origin(row.origin),
-            rune_keys: row.rune_keys,
-        })
+        .map(
+            |FormRow {
+                 slot,
+                 form,
+                 origin,
+                 rune_keys,
+             }| CanonicalFormRow {
+                slot: pack.string(slot).expect("slot string").to_owned(),
+                form,
+                origin: fmt_origin(origin),
+                rune_keys,
+            },
+        )
         .collect();
 
     let etym_view = pack.etymology(id).expect("etymology view");
@@ -1023,48 +1109,73 @@ fn canonical_entry_bundle(pack: &Pack, id: &str) -> CanonicalEntryBundle {
 }
 
 fn canonical_walk(walk: &EtymologyWalk) -> CanonicalEtymologyWalk {
+    let EtymologyWalk {
+        root,
+        steps,
+        cognates,
+        descendants,
+        truncated,
+        cycle_detected,
+    } = walk;
     CanonicalEtymologyWalk {
-        root: canonical_entry_ref(&walk.root),
-        steps: walk
-            .steps
+        root: canonical_entry_ref(root),
+        steps: steps
             .iter()
-            .map(|s| CanonicalEtymologyStep {
-                entry: canonical_entry_ref(&s.entry),
-                depth: s.depth,
-                via_relation: s.via_relation.map(fmt_relation),
-                text: s.text.clone(),
-                links: s.links.iter().map(canonical_link).collect(),
-                descendants: s.descendants.iter().map(canonical_descendant).collect(),
-            })
+            .map(
+                |EtymologyStep {
+                     entry,
+                     depth,
+                     via_relation,
+                     text,
+                     links,
+                     descendants,
+                 }| CanonicalEtymologyStep {
+                    entry: canonical_entry_ref(entry),
+                    depth: *depth,
+                    via_relation: via_relation.map(fmt_relation),
+                    text: text.clone(),
+                    links: links.iter().map(canonical_link).collect(),
+                    descendants: descendants.iter().map(canonical_descendant).collect(),
+                },
+            )
             .collect(),
-        cognates: walk.cognates.iter().map(canonical_link).collect(),
-        descendants: walk.descendants.iter().map(canonical_descendant).collect(),
-        truncated: walk.truncated,
-        cycle_detected: walk.cycle_detected,
+        cognates: cognates.iter().map(canonical_link).collect(),
+        descendants: descendants.iter().map(canonical_descendant).collect(),
+        truncated: *truncated,
+        cycle_detected: *cycle_detected,
     }
 }
 
 fn canonical_search_results(res: &SearchResults) -> CanonicalSearchResults {
+    let SearchResults { hits, truncated } = res;
     CanonicalSearchResults {
-        hits: res
-            .hits
+        hits: hits
             .iter()
-            .map(|h: &SearchHit| CanonicalSearchHit {
-                entry: canonical_entry_ref(&h.entry),
-                matched: match &h.matched {
-                    MatchKind::Headword => CanonicalMatchKind::Headword,
-                    MatchKind::HeadwordPrefix => CanonicalMatchKind::HeadwordPrefix,
-                    MatchKind::HeadwordTypo(n) => CanonicalMatchKind::HeadwordTypo { edits: *n },
-                    MatchKind::Gloss { sense } => CanonicalMatchKind::Gloss {
-                        sense: sense.clone(),
+            .map(
+                |SearchHit {
+                     entry,
+                     matched,
+                     score,
+                     gloss_preview,
+                 }| CanonicalSearchHit {
+                    entry: canonical_entry_ref(entry),
+                    matched: match matched {
+                        MatchKind::Headword => CanonicalMatchKind::Headword,
+                        MatchKind::HeadwordPrefix => CanonicalMatchKind::HeadwordPrefix,
+                        MatchKind::HeadwordTypo(n) => {
+                            CanonicalMatchKind::HeadwordTypo { edits: *n }
+                        }
+                        MatchKind::Gloss { sense } => CanonicalMatchKind::Gloss {
+                            sense: sense.clone(),
+                        },
+                        MatchKind::Form { slot } => CanonicalMatchKind::Form { slot: slot.clone() },
                     },
-                    MatchKind::Form { slot } => CanonicalMatchKind::Form { slot: slot.clone() },
+                    score: *score,
+                    gloss_preview: gloss_preview.clone(),
                 },
-                score: h.score,
-                gloss_preview: h.gloss_preview.clone(),
-            })
+            )
             .collect(),
-        truncated: res.truncated,
+        truncated: *truncated,
     }
 }
 
@@ -1241,6 +1352,8 @@ fn generate_conformance_doc(stored: Option<&ConformanceDoc>) -> ConformanceDoc {
         ("thurasiz", "Auto", None, 10, true),
         ("thurasiz", "Auto", None, 10, false),
         ("hlw", "Auto", None, 10, true),
+        ("hsa", "Auto", None, 10, true),
+        ("husx", "Auto", None, 10, true),
         ("horses", "Auto", None, 10, true),
         ("houses", "Auto", None, 10, true),
         ("berries", "Auto", None, 10, true),
@@ -1516,6 +1629,27 @@ fn serialize_doc(doc: &ConformanceDoc) -> String {
     s
 }
 
+fn assert_json_eq_concise(actual_json: &str, expected_json: &str) {
+    if actual_json == expected_json {
+        return;
+    }
+    let mut actual_lines = actual_json.lines();
+    let mut expected_lines = expected_json.lines();
+    let mut line_no = 1usize;
+    loop {
+        match (actual_lines.next(), expected_lines.next()) {
+            (Some(a), Some(e)) if a == e => {
+                line_no += 1;
+            }
+            (a, e) => {
+                panic!(
+                    "lexicon_conformance.json drift at line {line_no} (regenerate with `--all-features -- --ignored regenerate_lexicon_conformance_vectors`):\n  actual:   {a:?}\n  expected: {e:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn lexicon_pack_and_reader_conformance_vectors() {
     let expected: ConformanceDoc = serde_json::from_str(STORED_CONFORMANCE_JSON)
@@ -1523,16 +1657,18 @@ fn lexicon_pack_and_reader_conformance_vectors() {
     let actual = generate_conformance_doc(Some(&expected));
     let actual_json = serialize_doc(&actual);
 
-    assert_eq!(actual, expected, "conformance struct mismatch");
-    assert_eq!(
-        actual_json, STORED_CONFORMANCE_JSON,
-        "lexicon_conformance.json byte-for-byte drift detected; regenerate with --ignored regenerate_lexicon_conformance_vectors if intentional"
+    assert_json_eq_concise(&actual_json, STORED_CONFORMANCE_JSON);
+    assert!(
+        actual == expected,
+        "parsed ConformanceDoc mismatch after JSON equality check"
     );
 }
 
+#[cfg(feature = "test-signing")]
 #[test]
-#[ignore = "run manually with --ignored when regenerating tests/vectors/lexicon_conformance.json"]
+#[ignore = "run manually with --all-features -- --ignored when regenerating tests/vectors/lexicon_conformance.json"]
 fn regenerate_lexicon_conformance_vectors() {
+    use std::path::PathBuf;
     let doc = generate_conformance_doc(None);
     let json = serialize_doc(&doc);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -13,4 +13,4 @@
 - `swerdą`
 - `þurisaz`
 
-All content in `gem-pro-sample.jsonl` is licensed under the Creative Commons Attribution-ShareAlike 4.0 International Licence (CC BY-SA 4.0), attributed to English Wiktionary contributors (https://en.wiktionary.org/). See [LICENSE](LICENSE).
+`../lexicon_conformance.json` also embeds Wiktionary-derived content generated from `gem-pro-sample.jsonl` (glosses, `etymology_text` such as the `mēkijaz` paragraph, descendant reflex trees, and inflected forms). That Wiktionary-derived material in both `gem-pro-sample.jsonl` and `../lexicon_conformance.json` is adapted under the Creative Commons Attribution-ShareAlike 4.0 International Licence (CC BY-SA 4.0), attributed to English Wiktionary contributors (https://en.wiktionary.org/) via `kaikki.org` (Wiktextract). See [LICENSE](LICENSE).
