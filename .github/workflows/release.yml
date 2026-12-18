@@ -9,4 +9,4 @@ permissions:
 
 jobs:
   release-pr:
-    uses: andskur/wurda-ci/.github/workflows/rust-release.yml@97d4b9f9a5f283606e75d38b583b8a2b90b20b1d
+    uses: andskur/wurda-ci/.github/workflows/rust-release.yml@97df496bdfb74bf51fddba7985879f854dae3af8
