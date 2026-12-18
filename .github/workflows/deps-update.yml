@@ -73,15 +73,15 @@ jobs:
           set -euo pipefail
           cargo update --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-update.log"
 
-          cargo upgrade --dry-run --incompatible --pinned --color never > "$RUNNER_TEMP/upgrade.txt" 2>&1 || true
+          CARGO_TERM_COLOR=never cargo upgrade --dry-run --incompatible --pinned > "$RUNNER_TEMP/upgrade.txt"
 
           awk '
             /^[[:space:]]*$/ { next }
             /^[[:space:]]*name[[:space:]]+old req/ { next }
             /^[[:space:]]*=+[[:space:]]+=+/ { next }
             /^[[:space:]]*(Checking|Upgrading|note:|warning:)/ { next }
-            NF >= 5 {
-              name=$1; old=$2; compat=$3; latest=$4; newreq=$5;
+            NF >= 5 && $1 != "error:" && $1 != "Usage:" && $1 != "For" {
+              name=$1; old=$2; compat=$3; latest=$4;
               if (latest != compat && latest != "-" && latest != old) {
                 key = name "|" old "|" latest
                 if (!seen[key]++) {
