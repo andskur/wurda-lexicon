@@ -1294,6 +1294,83 @@ changes:
     assert_eq!(ids, BTreeSet::from(["gem-pro/hildiz-1", "gem-pro/nyjaz-1"]));
 }
 
+#[test]
+fn entry_move_new_lemma_updates_entry_lemma_first_run_and_idempotently() {
+    let dump = r#"{"word":"ginn(ij)az","original_title":"Reconstruction:Proto-Germanic/ginn(ij)az","lang_code":"gem-pro","pos":"adj","head_templates":[{"name":"gem-adj","args":{}}],"senses":[{"glosses":["wide, spacious"]}],"forms":[]}"#;
+    let mut imp = import_jsonl(
+        dump.as_bytes(),
+        &ImportConfig {
+            dump_date: "2026-10-01".to_owned(),
+            lang_code: "gem-pro".to_owned(),
+        },
+    )
+    .expect("import")
+    .imported;
+    let mut id_map = IdMap::default();
+    id_map
+        .assign_ids(&mut imp, "gem-pro", "2026-10-30")
+        .expect("assign");
+    let assigned_id = imp[0].entry.id.clone();
+    assert_eq!(imp[0].entry.lemma, "ginn(ij)az");
+
+    let yaml = format!(
+        r#"
+id: {assigned_id}
+changes:
+  - op: entry.move
+    new_page: "Reconstruction:Proto-Germanic/ginn(ij)az"
+    new_lemma: "ginnaz"
+    reason: "Use canonical Wiktionary lemma without optional parentheses"
+    review: {{ status: reviewed, by: maintainer-1, date: 2026-12-19 }}
+"#
+    );
+    let file = CuratedFile::from_yaml_str(&yaml, "ginn-ij-az-1.yaml").expect("yaml");
+    let works = WorksFile::from_yaml_str("works: {}\n", "works.yaml").expect("works");
+    let reviewers = ReviewersFile::from_yaml_str(
+        "reviewers:\n  maintainer-1:\n    role: maintainer\n",
+        "reviewers.yaml",
+    )
+    .expect("reviewers");
+
+    // First run (updates id_map + entry.lemma)
+    let (entries1, _) = apply_curated_on_import(
+        std::slice::from_ref(&file),
+        &mut imp,
+        &mut id_map,
+        &works,
+        &reviewers,
+        "2026-12-19",
+        BuildMode::Release,
+    )
+    .expect("first release run");
+    assert_eq!(entries1[0].id, assigned_id);
+    assert_eq!(entries1[0].lemma, "ginnaz");
+    assert_eq!(id_map.get(&assigned_id).unwrap().lemma, "ginnaz");
+
+    // Second run (idempotent with updated id_map)
+    let mut imp2 = import_jsonl(
+        dump.as_bytes(),
+        &ImportConfig {
+            dump_date: "2026-10-01".to_owned(),
+            lang_code: "gem-pro".to_owned(),
+        },
+    )
+    .expect("reimport")
+    .imported;
+    let (entries2, _) = apply_curated_on_import(
+        &[file],
+        &mut imp2,
+        &mut id_map,
+        &works,
+        &reviewers,
+        "2026-12-19",
+        BuildMode::Release,
+    )
+    .expect("second idempotent release run");
+    assert_eq!(entries2[0].id, assigned_id);
+    assert_eq!(entries2[0].lemma, "ginnaz");
+}
+
 fn build_pack(entries: &[wurda_lexicon_builder::EntryInput], id_map: &IdMap) -> Vec<u8> {
     PackWriter::write(&PackInput {
         meta: PackMetaInput {

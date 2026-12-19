@@ -20,7 +20,7 @@ jobs:
       wasm-args: "-p wurda-lexicon"
       checkout-siblings: "wurda-alphabet wurda-morphology"
       alphabet-ref: "ad68ca31cc801e2780edbc814ddc553ea5183132"
-      morphology-ref: "d008bfb2c67737b161c15a73b77396b20a323902"
+      morphology-ref: "55e021fdb6ff558ca2c02cf5b2a27ec571e5e051"
     secrets:
       WURDA_ALPHABET_READ_KEY: ${{ secrets.WURDA_ALPHABET_READ_KEY }}
       WURDA_MORPHOLOGY_READ_KEY: ${{ secrets.WURDA_MORPHOLOGY_READ_KEY }}

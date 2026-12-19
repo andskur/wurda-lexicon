@@ -962,6 +962,7 @@ pub fn apply_curated_on_import(
     let mut report = ApplyReport::default();
 
     // Phase 1: ID lifecycle transitions (`entry.move`, `entry.retire`).
+    let mut lemma_overrides: BTreeMap<&str, &str> = BTreeMap::new();
     for file in files {
         for change in &file.changes {
             if matches!(
@@ -977,6 +978,13 @@ pub fn apply_curated_on_import(
                     mode,
                     &mut report,
                 )?;
+                if let CuratedChange::EntryMove {
+                    new_lemma: Some(new_lemma),
+                    ..
+                } = change
+                {
+                    lemma_overrides.insert(file.id.as_str(), new_lemma.as_str());
+                }
             }
         }
     }
@@ -1052,7 +1060,11 @@ pub fn apply_curated_on_import(
             if !seen_entry_ids.insert(item.entry.id.clone()) {
                 return Err(CuratedError::DuplicateTargetId(item.entry.id.clone()));
             }
-            working_entries.push(item.entry.clone());
+            let mut entry = item.entry.clone();
+            if let Some(new_lemma) = lemma_overrides.get(entry.id.as_str()) {
+                entry.lemma = (*new_lemma).to_owned();
+            }
+            working_entries.push(entry);
         }
     }
 

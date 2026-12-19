@@ -96,6 +96,10 @@ pub struct LanguageConfig {
     /// Wiktionary form in the same inflection cell.
     #[serde(default)]
     pub sibling_suffix_endings: Vec<String>,
+    /// When `true`, assign deterministic 1-based `etymology_number` ordinals to records
+    /// sharing the same `(page, pos, "")` key in file order before ID assignment.
+    #[serde(default)]
+    pub disambiguate_duplicate_keys: bool,
 }
 
 /// `[release]` section from `config/build.toml`.
