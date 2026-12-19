@@ -3,6 +3,7 @@
 
 //! Wurda Lexicon pack format, entry model, and pure Rust reader.
 
+#[doc(hidden)]
 pub mod blocks;
 pub mod error;
 pub mod etymology;

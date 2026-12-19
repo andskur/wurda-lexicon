@@ -184,3 +184,110 @@ fn rejects_corrupt_truncated_oversized_and_large_window_frames() {
         Err(PackError::Archive(_))
     ));
 }
+
+#[test]
+fn lru_eviction_section_isolation_and_multithreaded_reads() {
+    let bs = BLOCK_SIZE as usize;
+    let data_a = pattern_bytes(bs * 9);
+    let data_b = pattern_bytes(bs * 2)
+        .into_iter()
+        .map(|b| b ^ 0x55)
+        .collect::<Vec<u8>>();
+    let comp_a = compress_block_section(&data_a).expect("compress a");
+    let comp_b = compress_block_section(&data_b).expect("compress b");
+    let backing_a = SectionBacking::Compressed {
+        range: 0..comp_a.len(),
+        index: BlockIndex::parse(&comp_a).expect("index a"),
+    };
+    let backing_b = SectionBacking::Compressed {
+        range: 0..comp_b.len(),
+        index: BlockIndex::parse(&comp_b).expect("index b"),
+    };
+    let cache = Mutex::new(BlockCache::new());
+    let reader_a = SectionReader::new(&comp_a, 2, &backing_a, &cache);
+    let reader_b = SectionReader::new(&comp_b, 3, &backing_b, &cache);
+
+    // Fill cache with blocks 0..8 of section 2, refresh block 0, load block 8 -> block 1 evicted.
+    for b in 0..8u32 {
+        reader_a.load_block(b).expect("load");
+    }
+    reader_a.load_block(0).expect("refresh block 0");
+    reader_a.load_block(8).expect("load block 8");
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), BLOCK_CACHE_CAPACITY);
+        assert!(guard.contains_block(2, 0), "block 0 must stay cached");
+        assert!(!guard.contains_block(2, 1), "LRU block 1 must be evicted");
+        assert!(guard.contains_block(2, 8), "block 8 must be cached");
+    }
+
+    // Same block_idx across distinct section kinds must not collide.
+    let blk_a0 = reader_a.load_block(0).expect("a0");
+    let blk_b0 = reader_b.load_block(0).expect("b0");
+    assert_eq!(&blk_a0[..], &data_a[..bs]);
+    assert_eq!(&blk_b0[..], &data_b[..bs]);
+
+    // Concurrent reads through a single shared Mutex<BlockCache>.
+    std::thread::scope(|s| {
+        for t in 0..4usize {
+            let r_a = SectionReader::new(&comp_a, 2, &backing_a, &cache);
+            let expected = &data_a;
+            s.spawn(move || {
+                for step in 0..16usize {
+                    let b = (t + step) % 9;
+                    let start = b * bs + 123;
+                    let slice = r_a.read_range(start, start + 64).expect("concurrent read");
+                    assert_eq!(slice, expected[start..start + 64]);
+                }
+            });
+        }
+    });
+    assert!(cache.lock().unwrap().len() <= BLOCK_CACHE_CAPACITY);
+}
+
+#[test]
+fn raw_section_reader_and_huge_length_guards() {
+    let mut raw = vec![0xaa, 0xbb, 0xcc, 0xdd];
+    encode_varint_u32(42_000, &mut raw);
+    encode_varint_u32(7, &mut raw);
+    let backing = SectionBacking::Raw {
+        range: 0..raw.len(),
+    };
+    let cache = Mutex::new(BlockCache::new());
+    let reader = SectionReader::new(&raw, 16, &backing, &cache);
+    assert_eq!(reader.read_range(0, 4).expect("raw range"), &raw[0..4]);
+    assert_eq!(
+        reader.read_u32_le(0).expect("raw u32"),
+        u32::from_le_bytes([0xaa, 0xbb, 0xcc, 0xdd])
+    );
+    let mut cursor = reader.cursor(4).expect("raw cursor");
+    assert_eq!(cursor.read_varint_u32().expect("varint 1"), 42_000);
+    assert_eq!(cursor.read_varint_u32().expect("varint 2"), 7);
+    assert!(cursor.is_eof());
+    assert!(matches!(
+        cursor.read_exact(usize::MAX / 2),
+        Err(PackError::Archive(_))
+    ));
+
+    // Crafted compressed section claiming multi-block uncompressed_len with corrupt frames:
+    // read_range must cap upfront allocation and return PackError::Archive cleanly.
+    let bs = BLOCK_SIZE as usize;
+    let fake_blocks = 128u32;
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&(fake_blocks * BLOCK_SIZE).to_le_bytes());
+    crafted.extend_from_slice(&BLOCK_SIZE.to_le_bytes());
+    crafted.extend_from_slice(&fake_blocks.to_le_bytes());
+    for i in 0..=fake_blocks {
+        crafted.extend_from_slice(&i.to_le_bytes());
+    }
+    crafted.extend(std::iter::repeat_n(0xffu8, fake_blocks as usize));
+    let c_backing = SectionBacking::Compressed {
+        range: 0..crafted.len(),
+        index: BlockIndex::parse(&crafted).expect("crafted index parses"),
+    };
+    let c_reader = SectionReader::new(&crafted, 2, &c_backing, &cache);
+    assert!(matches!(
+        c_reader.read_range(0, bs * fake_blocks as usize),
+        Err(PackError::Archive(_))
+    ));
+}

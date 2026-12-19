@@ -293,6 +293,14 @@ impl BlockCache {
         self.entries.is_empty()
     }
 
+    /// Returns `true` when `(section_kind, block_idx)` is currently cached.
+    #[doc(hidden)]
+    pub fn contains_block(&self, section_kind: u32, block_idx: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.section_kind == section_kind && e.block_idx == block_idx)
+    }
+
     /// Returns a cached block or decompresses and inserts it, evicting the least recently used entry if full.
     pub fn get_or_load(
         &mut self,
@@ -345,10 +353,10 @@ pub enum SectionBacking {
 
 impl SectionBacking {
     /// Returns the logical uncompressed byte length of this section.
-    pub fn uncompressed_len(&self) -> u32 {
+    pub fn uncompressed_len(&self) -> usize {
         match self {
-            Self::Raw { range } => range.len() as u32,
-            Self::Compressed { index, .. } => index.uncompressed_len(),
+            Self::Raw { range } => range.len(),
+            Self::Compressed { index, .. } => index.uncompressed_len() as usize,
         }
     }
 }
@@ -379,7 +387,7 @@ impl<'a> SectionReader<'a> {
 
     /// Returns the logical uncompressed byte length of the section.
     pub fn uncompressed_len(&self) -> usize {
-        self.backing.uncompressed_len() as usize
+        self.backing.uncompressed_len()
     }
 
     /// Loads and caches decompressed block `block_idx` from a block-compressed section.
@@ -428,7 +436,7 @@ impl<'a> SectionReader<'a> {
                 let block_size = BLOCK_SIZE as usize;
                 let first_block = start / block_size;
                 let last_block = (end - 1) / block_size;
-                let mut out = Vec::with_capacity(end - start);
+                let mut out = Vec::with_capacity((end - start).min(block_size));
                 for block_idx in first_block..=last_block {
                     let block = self.load_block(block_idx as u32)?;
                     let block_start = block_idx * block_size;
