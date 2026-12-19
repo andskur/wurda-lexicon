@@ -173,7 +173,7 @@ pub struct V2EntryEtymology {
 
 /// Hash-consed shared descendant DAG node stored in `ETYM_NODES`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SharedDescendantNode {
+pub struct V2DescendantNode {
     /// Daughter language code in `STRINGS`.
     pub lang: StringId,
     /// Reflex term in `STRINGS`.
@@ -643,7 +643,7 @@ pub fn decode_forms_record(bytes: &[u8]) -> Result<V2EntryForms, PackError> {
 }
 
 /// Encodes a single `ETYM_NODES` DAG node.
-pub fn encode_etym_node(node: &SharedDescendantNode) -> Result<Vec<u8>, PackError> {
+pub fn encode_etym_node(node: &V2DescendantNode) -> Result<Vec<u8>, PackError> {
     let mut out = Vec::new();
     let flags = u8::from(node.uncertain)
         | (u8::from(node.target_id.is_some()) << 1)
@@ -666,7 +666,7 @@ pub fn encode_etym_node(node: &SharedDescendantNode) -> Result<Vec<u8>, PackErro
 }
 
 /// Decodes a single `ETYM_NODES` node, enforcing `child < node_id` to prevent cycles.
-pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<SharedDescendantNode, PackError> {
+pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<V2DescendantNode, PackError> {
     let mut r = SliceReader::new(bytes);
     let flags = r.u8()?;
     if flags & 0xf8 != 0 {
@@ -694,7 +694,7 @@ pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<SharedDescendantNo
         children.push(EtymNodeId(cid));
     }
     r.finish()?;
-    Ok(SharedDescendantNode {
+    Ok(V2DescendantNode {
         lang,
         term,
         target_id,
@@ -894,19 +894,90 @@ mod tests {
             Err(PackError::Archive(_))
         ));
 
-        // Reserved flags, invalid Pos, empty sources, overlong varint.
-        let mut bad_flags = encode_entry_record(&minimal_entry()).unwrap();
-        bad_flags[4] = 0x80;
-        assert!(matches!(
-            decode_entry_record(&bad_flags),
-            Err(PackError::Archive(_))
-        ));
-        let mut bad_pos = encode_entry_record(&minimal_entry()).unwrap();
+        // Reserved flags (every bit), invalid Pos, empty sources, overlong varint.
+        let min_bytes = encode_entry_record(&minimal_entry()).unwrap();
+        for bit in 5..8 {
+            let mut bad_flags = min_bytes.clone();
+            bad_flags[4] |= 1 << bit;
+            assert!(matches!(
+                decode_entry_record(&bad_flags),
+                Err(PackError::Archive(_))
+            ));
+        }
+        let mut bad_pos = min_bytes.clone();
         bad_pos[3] = 13;
         assert!(matches!(
             decode_entry_record(&bad_pos),
             Err(PackError::Archive(_))
         ));
+
+        // Out-of-range affix (2) and gender (3) in whole ENTRIES records.
+        let mut with_affix = minimal_entry();
+        with_affix.pos = Pos::X;
+        with_affix.affix = Some(AffixKind::Prefix);
+        let mut bad_affix_val = encode_entry_record(&with_affix).unwrap();
+        assert_eq!(bad_affix_val[5], 0);
+        bad_affix_val[5] = 2;
+        assert!(matches!(
+            decode_entry_record(&bad_affix_val),
+            Err(PackError::Archive(_))
+        ));
+
+        let mut with_gender = minimal_entry();
+        with_gender.gender = Some(V2Fact {
+            value: Gender::Masc,
+            source: SourceId(0),
+            review: ReviewId(0),
+        });
+        let mut bad_gender_val = encode_entry_record(&with_gender).unwrap();
+        assert_eq!(bad_gender_val[5], 0);
+        bad_gender_val[5] = 3;
+        assert!(matches!(
+            decode_entry_record(&bad_gender_val),
+            Err(PackError::Archive(_))
+        ));
+
+        // Every reserved bit in override kind_and_flags (bits 3..=7).
+        let mut with_override = minimal_entry();
+        with_override.overrides.push(V2FormOverride {
+            kind: OverrideKind::Defective,
+            slot: StringId(6),
+            form: None,
+            source: SourceId(0),
+            review: ReviewId(0),
+        });
+        let ov_bytes = encode_entry_record(&with_override).unwrap();
+        assert_eq!(ov_bytes[6], override_to_u8(OverrideKind::Defective));
+        for bit in 3..8 {
+            let mut bad_ov = ov_bytes.clone();
+            bad_ov[6] |= 1 << bit;
+            assert!(matches!(
+                decode_entry_record(&bad_ov),
+                Err(PackError::Archive(_))
+            ));
+        }
+
+        // Every reserved bit in name_flags (bits 3..=7).
+        let mut with_name = minimal_entry();
+        with_name.name = Some(V2NameData {
+            kind: NameKind::Element,
+            positions: vec![Position::First],
+            compounding_stem: None,
+            gender: Some(Gender::Masc),
+            sources: vec![SourceId(0)],
+            review: ReviewId(0),
+        });
+        let name_bytes = encode_entry_record(&with_name).unwrap();
+        assert_eq!(name_bytes[7], 0x05);
+        for bit in 3..8 {
+            let mut bad_nf = name_bytes.clone();
+            bad_nf[7] |= 1 << bit;
+            assert!(matches!(
+                decode_entry_record(&bad_nf),
+                Err(PackError::Archive(_))
+            ));
+        }
+
         let mut empty_src = minimal_entry();
         empty_src.sources.clear();
         assert!(matches!(
@@ -962,7 +1033,7 @@ mod tests {
             Err(PackError::Archive(_))
         ));
 
-        let node_min = SharedDescendantNode {
+        let node_min = V2DescendantNode {
             lang: StringId(1),
             term: StringId(2),
             target_id: None,
@@ -971,7 +1042,7 @@ mod tests {
             review: ReviewId(0),
             children: Vec::new(),
         };
-        let node_full = SharedDescendantNode {
+        let node_full = V2DescendantNode {
             lang: StringId(1),
             term: StringId(2),
             target_id: Some(StringId(3)),
@@ -995,12 +1066,14 @@ mod tests {
             decode_etym_node(&nb, 0),
             Err(PackError::Archive(_))
         ));
-        let mut bad_nf = nb.clone();
-        bad_nf[0] |= 0x80;
-        assert!(matches!(
-            decode_etym_node(&bad_nf, 2),
-            Err(PackError::Archive(_))
-        ));
+        for bit in 3..8 {
+            let mut bad_nf = nb.clone();
+            bad_nf[0] |= 1 << bit;
+            assert!(matches!(
+                decode_etym_node(&bad_nf, 2),
+                Err(PackError::Archive(_))
+            ));
+        }
         let mut tr_n = nb;
         tr_n.push(0);
         assert!(matches!(
@@ -1037,10 +1110,35 @@ mod tests {
                 Err(PackError::Archive(_))
             ));
         }
-        assert!(matches!(
-            decode_etym_record(&[0x02, 0, 0]),
-            Err(PackError::Archive(_))
-        ));
+        for bit in 1..8 {
+            assert!(matches!(
+                decode_etym_record(&[1 << bit, 0, 0]),
+                Err(PackError::Archive(_))
+            ));
+        }
+        let one_link = V2EntryEtymology {
+            text: None,
+            links: vec![V2EtymologyLink {
+                relation: EtymologyRelation::Inherited,
+                lang: StringId(2),
+                term: None,
+                gloss: None,
+                target_id: None,
+                source: SourceId(0),
+                review: ReviewId(0),
+            }],
+            root_nodes: Vec::new(),
+        };
+        let link_bytes = encode_etym_record(&one_link).unwrap();
+        assert_eq!(link_bytes[2], rel_to_u8(EtymologyRelation::Inherited));
+        for bit in 6..8 {
+            let mut bad_lf = link_bytes.clone();
+            bad_lf[2] |= 1 << bit;
+            assert!(matches!(
+                decode_etym_record(&bad_lf),
+                Err(PackError::Archive(_))
+            ));
+        }
         assert!(matches!(
             decode_etym_record(&[0, 1, 5, 0, 0, 0, 0]),
             Err(PackError::Archive(_))
