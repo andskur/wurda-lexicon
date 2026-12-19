@@ -3,6 +3,7 @@
 
 //! Wurda Lexicon builder, importer, validator, and pack writer crate.
 
+pub mod block_writer;
 pub mod build;
 pub mod curated;
 pub mod export;
