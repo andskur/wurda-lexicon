@@ -613,6 +613,167 @@ fn fixture_pack_v2_lossless_size_and_determinism() {
 }
 
 #[test]
+fn verify_pack_matches_jsonl_rejects_mutations_and_line_count_mismatches() {
+    use wurda_lexicon_builder::ExportError;
+
+    let src = SourceInput::Wiktionary {
+        page: "swerda".to_owned(),
+        url: "https://en.wiktionary.org/wiki/Reconstruction:Proto-Germanic/swerda".to_owned(),
+        dump_date: "2026-10-01".to_owned(),
+    };
+    let rev = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+    let child_a = DescendantInput {
+        lang: "enm".to_owned(),
+        term: "swerd".to_owned(),
+        target_id: None,
+        uncertain: false,
+        source: src.clone(),
+        review: rev.clone(),
+        children: Vec::new(),
+    };
+    let child_b = DescendantInput {
+        lang: "non".to_owned(),
+        term: "sverd".to_owned(),
+        target_id: None,
+        uncertain: false,
+        source: src.clone(),
+        review: rev.clone(),
+        children: Vec::new(),
+    };
+    let make_input = |gloss: &str, page: &str, c1: DescendantInput, c2: DescendantInput| {
+        let gsrc = SourceInput::Wiktionary {
+            page: page.to_owned(),
+            url: format!("https://en.wiktionary.org/wiki/Reconstruction:Proto-Germanic/{page}"),
+            dump_date: "2026-10-01".to_owned(),
+        };
+        PackInput {
+            meta: PackMetaInput {
+                data_version: "2026.10.01-1".to_owned(),
+                languages: vec!["gem-pro".to_owned()],
+                sources: Vec::new(),
+                licence: "CC BY-SA 4.0".to_owned(),
+                attribution: "Wiktionary contributors".to_owned(),
+                builder_version: "test".to_owned(),
+                alphabet_rule_pack: None,
+                morphology_table_pack: None,
+                orthography_majors: BTreeMap::new(),
+            },
+            entries: vec![EntryInput {
+                id: "gem-pro/swerda-1".to_owned(),
+                lang: "gem-pro".to_owned(),
+                lemma: "swerdą".to_owned(),
+                pos: Pos::Noun,
+                affix: None,
+                gender: None,
+                class: None,
+                stems: None,
+                overrides: Vec::new(),
+                senses: vec![SenseInput {
+                    id: "s1".to_owned(),
+                    tags: Vec::new(),
+                    glosses: vec![GlossInput {
+                        lang: "en".to_owned(),
+                        text: gloss.to_owned(),
+                        source: gsrc,
+                        review: rev.clone(),
+                    }],
+                }],
+                name: None,
+                wiktionary_forms: Vec::new(),
+                rune_keys: Vec::new(),
+                sources: vec![src.clone()],
+                review: rev.clone(),
+                forms: Vec::new(),
+                etymology: EtymologyInput {
+                    text: None,
+                    links: Vec::new(),
+                    descendants: vec![DescendantInput {
+                        lang: "ang".to_owned(),
+                        term: "sweord".to_owned(),
+                        target_id: None,
+                        uncertain: false,
+                        source: src.clone(),
+                        review: rev.clone(),
+                        children: vec![c1, c2],
+                    }],
+                },
+            }],
+            redirects: Vec::new(),
+        }
+    };
+
+    let base_input = make_input("sword", "swerda", child_a.clone(), child_b.clone());
+    let pack = Pack::open(Arc::from(
+        PackWriter::write(&base_input).expect("write base"),
+    ))
+    .expect("open base");
+    let mut base_jsonl = Vec::new();
+    write_jsonl_export(&mut base_jsonl, &base_input).expect("write base jsonl");
+    assert_eq!(verify_pack_matches_jsonl(&pack, &base_jsonl).unwrap(), 1);
+
+    let assert_line2_mismatch = |label: &str, bad_input: &PackInput| {
+        let mut bad_jsonl = Vec::new();
+        write_jsonl_export(&mut bad_jsonl, bad_input).expect("write bad jsonl");
+        match verify_pack_matches_jsonl(&pack, &bad_jsonl) {
+            Err(ExportError::LosslessMismatch(msg)) => {
+                assert!(msg.contains("line 2"), "{label}: expected line 2 in {msg}");
+            }
+            other => panic!("{label}: expected LosslessMismatch, got {other:?}"),
+        }
+    };
+
+    // Changed gloss.
+    assert_line2_mismatch(
+        "changed gloss",
+        &make_input("blade", "swerda", child_a.clone(), child_b.clone()),
+    );
+    // Changed source page.
+    assert_line2_mismatch(
+        "changed source",
+        &make_input("sword", "other", child_a.clone(), child_b.clone()),
+    );
+    // Changed descendant term.
+    let mut renamed_child = child_a.clone();
+    renamed_child.term = "swerdt".to_owned();
+    assert_line2_mismatch(
+        "changed descendant term",
+        &make_input("sword", "swerda", renamed_child, child_b.clone()),
+    );
+    // Swapped child order.
+    assert_line2_mismatch(
+        "swapped children",
+        &make_input("sword", "swerda", child_b, child_a),
+    );
+
+    // Extra line.
+    let mut extra_line = base_jsonl.clone();
+    extra_line.extend_from_slice(b"{}\n");
+    match verify_pack_matches_jsonl(&pack, &extra_line) {
+        Err(ExportError::LosslessMismatch(msg)) => {
+            assert!(msg.contains("line count mismatch"), "got {msg}");
+        }
+        other => panic!("extra line: expected LosslessMismatch, got {other:?}"),
+    }
+
+    // Missing entry line (meta line only).
+    let meta_only = base_jsonl
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("meta line")
+        .to_vec();
+    match verify_pack_matches_jsonl(&pack, &meta_only) {
+        Err(ExportError::LosslessMismatch(msg)) => {
+            assert!(msg.contains("line count mismatch"), "got {msg}");
+        }
+        other => panic!("missing line: expected LosslessMismatch, got {other:?}"),
+    }
+}
+
+#[test]
 #[ignore = "set WURDA_REAL_JSONL to the exported .jsonl or .jsonl.zst path to run full real-pack lossless, size, determinism, and --release speed checks"]
 fn real_draft_pack_v2_lossless_size_determinism_and_speed() {
     let Some(path_os) = std::env::var_os("WURDA_REAL_JSONL") else {

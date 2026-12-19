@@ -1440,3 +1440,51 @@ fn verify_real_gem_pro_build_pipeline() {
     );
     assert!(result.report.form_differences.len() < 5000);
 }
+
+#[test]
+fn run_build_rejects_pack_exceeding_size_budget() {
+    let tmp = TempDirGuard::new("size-gate");
+    let entry = r#"{"word":"swerdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"senses":[{"glosses":["sword"]}]}"#;
+    let (extract_path, csha, uha) = write_extract_fixture(tmp.path(), &[entry]);
+    let repo = write_repo_files(
+        &tmp.path().join("repo"),
+        &csha,
+        &uha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let out_dir = tmp.path().join("out");
+    let err = wurda_lexicon_builder::run_build_with_max_pack_bytes(
+        &BuildRequest {
+            language: "gem-pro",
+            data_version: "2027.01.15-1",
+            build_date: "2027-01-15",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: &extract_path,
+            output_dir: &out_dir,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        100,
+    )
+    .expect_err("pack exceeding lowered limit must fail");
+    assert_eq!(err.code(), "pack_too_large");
+    match err {
+        wurda_lexicon_builder::BuildError::PackTooLarge { actual, max } => {
+            assert_eq!(max, 100);
+            assert!(actual > 100);
+        }
+        other => panic!("expected PackTooLarge, got {other:?}"),
+    }
+    assert!(out_dir.join("report.json").exists());
+    assert!(
+        !out_dir
+            .join("wurda-lexicon-gem-pro-2027.01.15-1.wpk")
+            .exists()
+    );
+}

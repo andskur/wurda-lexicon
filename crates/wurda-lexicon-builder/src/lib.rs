@@ -15,7 +15,10 @@ pub mod report;
 #[cfg(feature = "test-signing")]
 pub mod signing;
 
-pub use build::{BuildError, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES, run_build};
+pub use build::{
+    BuildError, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES, run_build,
+    run_build_with_max_pack_bytes,
+};
 pub use export::{
     ExportError, compress_asset_zst, reconstruct_pack_input_from_pack, verify_pack_matches_jsonl,
     write_jsonl_export, write_jsonl_export_file, write_sqlite_export_file,

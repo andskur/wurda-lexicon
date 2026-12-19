@@ -342,5 +342,5 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
     - `by_rune_key(sample)`: `1.800 ms` cold / `0.009 ms` warm
     - `walk_etymology("gem-pro/swerda-1", 4)`: `3.056 ms` cold / `0.039 ms` warm
     - `walk_etymology("gem-pro/ertho-2", 4)`: `1.742 ms` cold / `0.035 ms` warm
-- **Reason:** Prevents size regressions in every build, proves losslessness directly through the public Format 2.0 reader API, and records reproducible measurements alongside the specification.
+- **Reason:** Prevents size regressions in every build, proves losslessness directly through the public Format 2.0 reader API, and records reproducible measurements alongside the specification. `MAX_PACK_BYTES = 5_000_000` is a global builder default while Proto-Germanic is the only language; when a second language is added, move it to a per-language setting in `config/build.toml` (defaulting to `5_000_000` for `gem-pro`).
 - **Spec section:** `docs/spec.md` (Non-functional, Pack format, Exports)

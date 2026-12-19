@@ -248,8 +248,16 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Executes all nine steps of the Wurda Lexicon builder pipeline.
+/// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
+    run_build_with_max_pack_bytes(req, MAX_PACK_BYTES)
+}
+
+/// Executes all nine steps of the Wurda Lexicon builder pipeline with an explicit pack size limit.
+pub fn run_build_with_max_pack_bytes(
+    req: &BuildRequest<'_>,
+    max_pack_bytes: usize,
+) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
@@ -536,10 +544,10 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
-    if pack_arc.len() > MAX_PACK_BYTES {
+    if pack_arc.len() > max_pack_bytes {
         return Err(BuildError::PackTooLarge {
             actual: pack_arc.len(),
-            max: MAX_PACK_BYTES,
+            max: max_pack_bytes,
         });
     }
     write_atomic(&pack_path, &pack_arc)?;
