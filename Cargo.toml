@@ -32,8 +32,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.1.0", path = "../wurda-alphabet" }
-wurda-morphology = { version = "0.1.0", path = "../wurda-morphology" }
+wurda-alphabet = "0.1.0"
+wurda-morphology = "0.1.0"
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]
