@@ -13,6 +13,8 @@ pub mod format;
 pub mod manifest;
 pub mod model;
 pub mod pack;
+#[doc(hidden)]
+pub mod record_codec;
 pub mod search;
 
 pub use error::PackError;
