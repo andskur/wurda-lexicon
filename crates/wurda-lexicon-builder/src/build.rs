@@ -40,6 +40,9 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
 };
 
+/// Maximum allowed size in bytes for a generated `.wpk` lexicon pack (5,000,000 bytes).
+pub const MAX_PACK_BYTES: usize = 5_000_000;
+
 /// Errors returned by the builder pipeline.
 #[derive(Debug, Error)]
 pub enum BuildError {
@@ -83,6 +86,15 @@ pub enum BuildError {
     #[error("invalid build request: {0}")]
     InvalidRequest(String),
 
+    /// Generated `.wpk` pack exceeded the 5,000,000-byte size budget.
+    #[error("generated pack size {actual} bytes exceeds maximum budget of {max} bytes")]
+    PackTooLarge {
+        /// Measured `.wpk` byte length.
+        actual: usize,
+        /// Maximum allowed `.wpk` byte length.
+        max: usize,
+    },
+
     /// Release build stopped due to validation, form difference, morphology, spelling, or lifecycle errors.
     #[error("release build blocked with {} diagnostic error(s): {:?}", .0.errors.len(), .0.error_counts)]
     ReleaseBlocked(Box<BuildReport>),
@@ -94,6 +106,7 @@ impl BuildError {
         match self {
             Self::Extract(ExtractError::HashMismatch { .. }) => "extract_hash",
             Self::Curated(err) => err.code(),
+            Self::PackTooLarge { .. } => "pack_too_large",
             Self::ReleaseBlocked(report) => report
                 .errors
                 .first()
@@ -235,8 +248,16 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Executes all nine steps of the Wurda Lexicon builder pipeline.
+/// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
+    run_build_with_max_pack_bytes(req, MAX_PACK_BYTES)
+}
+
+/// Executes all nine steps of the Wurda Lexicon builder pipeline with an explicit pack size limit.
+pub fn run_build_with_max_pack_bytes(
+    req: &BuildRequest<'_>,
+    max_pack_bytes: usize,
+) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
@@ -523,6 +544,12 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
+    if pack_arc.len() > max_pack_bytes {
+        return Err(BuildError::PackTooLarge {
+            actual: pack_arc.len(),
+            max: max_pack_bytes,
+        });
+    }
     write_atomic(&pack_path, &pack_arc)?;
     let pack_sha256 = sha256_hex(&pack_arc);
 

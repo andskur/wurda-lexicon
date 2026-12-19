@@ -297,3 +297,50 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
   - `report.compute_diff` (5,760 unchanged entries with structural bottom-up SHA-256 node digests): `705.73 ms` (down from about 56 s).
 - **Reason:** 2 MiB is still compact for desktop, mobile, and `wasm32`, eliminates cross-section cache thrashing, and brings every required lookup, search, and walk well under budget with zero format change.
 - **Spec section:** `docs/spec.md` (Non-functional, Pack format, Reader)
+
+## 2026-12-19: Real-pack Format 2.0 size gate, lossless verification, and per-section measurements
+
+- **Question:** How are the 5,000,000-byte size limit, lossless Pack-vs-JSONL parity, determinism, and cold/warm speed gates enforced for Format 2.0, and what are the final measured section sizes on the draft Proto-Germanic pack `2026.10.01-1`?
+- **Options:**
+  1. Keep size and lossless verification as one-off manual scripts outside the repository.
+  2. Enforce `MAX_PACK_BYTES = 5_000_000` directly in `run_build` (`BuildError::PackTooLarge`, code `"pack_too_large"`), add `reconstruct_pack_input_from_pack` and `verify_pack_matches_jsonl` (plus `Pack::redirects()`), run lossless/size/determinism checks on every commit in `build_pipeline` and `real_pack_v2`, and add the ignored `--release` `real_draft_pack_v2_lossless_size_determinism_and_speed` suite for full real-pack verification via `WURDA_REAL_JSONL`.
+- **Choice:** Option 2.
+- **Measured real draft Proto-Germanic pack (`2026.10.01-1`, 5,760 entries, built from exported JSONL):**
+  - Total pack size: `4,703,602` bytes (under `5,000,000` bytes; Format 1.0 draft was `115,986,808` bytes).
+  - Determinism: two consecutive `PackWriter::write` builds are byte-identical.
+  - Lossless verification: `verify_pack_matches_jsonl` passed for all `5,760` entries with `0` differences across entries, senses, glosses, facts, sources, reviews, forms, rune keys, Wiktionary forms, etymology links, fully expanded descendant trees with per-node sources and reviews, name elements, and redirects.
+  - Table counts: `349,706` strings, `5,783` sources, `1` review, `133,654` unique `ETYM_NODES` representing `480,269` expanded descendants.
+  - Per-section sizes (bytes, stored vs logical uncompressed):
+
+| Section | Stored | Uncompressed | Compressed |
+| --- | ---: | ---: | --- |
+| `Meta` | 468 | 468 | false |
+| `Strings` | 1,540,180 | 4,835,904 | true |
+| `Entries` | 543,943 | 1,339,314 | true |
+| `Forms` | 800,435 | 1,937,662 | true |
+| `Postings` | 565,431 | 1,786,948 | true |
+| `FstId` | 32,504 | 32,504 | false |
+| `FstLemma` | 31,487 | 31,487 | false |
+| `FstForm` | 91,362 | 91,362 | false |
+| `FstGloss` | 39,886 | 39,886 | false |
+| `FstRunekey` | 107,951 | 107,951 | false |
+| `Names` | 2 | 2 | false |
+| `Etym` | 116,953 | 187,527 | true |
+| `Redirects` | 1 | 1 | false |
+| `EtymNodes` | 798,485 | 1,946,474 | true |
+| `Sources` | 33,455 | 80,391 | true |
+| `Reviews` | 2 | 2 | false |
+
+  - Cold and warm `--release` timings from `real_draft_pack_v2_lossless_size_determinism_and_speed`:
+    - `Pack::open` median: `1.667 ms` (budget `< 20 ms`)
+    - `search("sword")`: `3.455 ms` cold / `0.519 ms` warm
+    - `search("swerda")`: `1.815 ms` cold / `0.555 ms` warm
+    - 1-typo `search("swerdx")`: `1.754 ms` cold / `0.698 ms` warm
+    - 2-typo `search("thurasiz")`: `1.415 ms` cold / `0.705 ms` warm
+    - `forms("gem-pro/swerda-1")`: `0.215 ms` cold / `0.001 ms` warm
+    - `by_form(sample)`: `0.936 ms` cold / `0.008 ms` warm
+    - `by_rune_key(sample)`: `1.800 ms` cold / `0.009 ms` warm
+    - `walk_etymology("gem-pro/swerda-1", 4)`: `3.056 ms` cold / `0.039 ms` warm
+    - `walk_etymology("gem-pro/ertho-2", 4)`: `1.742 ms` cold / `0.035 ms` warm
+- **Reason:** Prevents size regressions in every build, proves losslessness directly through the public Format 2.0 reader API, and records reproducible measurements alongside the specification. `MAX_PACK_BYTES = 5_000_000` is a global builder default while Proto-Germanic is the only language; when a second language is added, move it to a per-language setting in `config/build.toml` (defaulting to `5_000_000` for `gem-pro`).
+- **Spec section:** `docs/spec.md` (Non-functional, Pack format, Exports)

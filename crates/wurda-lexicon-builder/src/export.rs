@@ -9,13 +9,16 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use thiserror::Error;
 use wurda_lexicon::{
-    AffixKind, EtymologyRelation, FormOrigin, Gender, NameKind, OverrideKind, PackCounts,
-    PackSource, Pos, Position, RedirectRecord, RedirectTarget, ReviewStatus,
+    AffixKind, EtymologyRelation, FormOrigin, Gender, NameKind, OverrideKind, Pack, PackCounts,
+    PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget, Resolution,
+    ResolvedDescendant, ResolvedReview, ResolvedSource, ReviewStatus,
 };
 
 use crate::extract::{ZSTD_COMPRESSION_LEVEL, sha256_file};
 use crate::pack_writer::{
-    DescendantInput, EntryInput, EtymologyLinkInput, FactInput, PackInput, ReviewInput, SourceInput,
+    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
+    FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, ReviewInput, SenseInput,
+    SourceInput, WiktionaryFormInput,
 };
 
 /// Errors returned while writing SQLite or JSONL exports.
@@ -32,6 +35,14 @@ pub enum ExportError {
     /// JSON serialization failure.
     #[error("JSONL export error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Reader error while reconstructing pack contents for lossless verification.
+    #[error("pack reader error: {0}")]
+    Pack(#[from] PackError),
+
+    /// Reconstructed pack output differed from the expected JSONL export.
+    #[error("lossless verification mismatch: {0}")]
+    LosslessMismatch(String),
 }
 
 #[derive(Serialize)]
@@ -232,6 +243,328 @@ pub fn write_jsonl_export<W: Write>(
     }
     writer.flush()?;
     Ok(entries.len())
+}
+
+fn source_from_resolved(src: ResolvedSource) -> SourceInput {
+    match src {
+        ResolvedSource::Wiktionary {
+            page,
+            url,
+            dump_date,
+        } => SourceInput::Wiktionary {
+            page,
+            url,
+            dump_date,
+        },
+        ResolvedSource::Work { work, locator } => SourceInput::Work { work, locator },
+        ResolvedSource::Inscription { inscription } => SourceInput::Inscription { inscription },
+    }
+}
+
+fn review_from_resolved(rev: ResolvedReview) -> ReviewInput {
+    ReviewInput {
+        status: rev.status,
+        by: rev.by,
+        date: rev.date,
+    }
+}
+
+fn descendant_from_resolved(d: ResolvedDescendant) -> DescendantInput {
+    DescendantInput {
+        lang: d.lang,
+        term: d.term,
+        target_id: d.target_id,
+        uncertain: d.uncertain,
+        source: source_from_resolved(d.source),
+        review: review_from_resolved(d.review),
+        children: d
+            .children
+            .into_iter()
+            .map(descendant_from_resolved)
+            .collect(),
+    }
+}
+
+/// Reconstructs a full [`PackInput`] using only public Format 2.0 [`Pack`] reader APIs.
+pub fn reconstruct_pack_input_from_pack(pack: &Pack) -> Result<PackInput, PackError> {
+    let meta = pack.meta();
+    let entry_count = meta.counts.entries;
+    let mut entries = Vec::with_capacity(entry_count as usize);
+    for idx in 0..entry_count {
+        let view = pack.entry_by_index_result(idx)?;
+        let rec = view.record();
+        let forms_view = pack.forms_by_index_result(idx)?;
+        let etym_view = pack.etymology_by_index_result(idx)?;
+
+        let gender = match &rec.gender {
+            Some(f) => Some(FactInput {
+                value: f.value,
+                source: source_from_resolved(pack.resolve_source_id(f.source)?),
+                review: review_from_resolved(pack.resolve_review_id(f.review)?),
+            }),
+            None => None,
+        };
+        let class = match &rec.class {
+            Some(f) => Some(FactInput {
+                value: pack.string_result(f.value)?,
+                source: source_from_resolved(pack.resolve_source_id(f.source)?),
+                review: review_from_resolved(pack.resolve_review_id(f.review)?),
+            }),
+            None => None,
+        };
+        let stems = match &rec.stems {
+            Some(f) => Some(FactInput {
+                value: f
+                    .value
+                    .iter()
+                    .map(|&sid| pack.string_result(sid))
+                    .collect::<Result<Vec<_>, _>>()?,
+                source: source_from_resolved(pack.resolve_source_id(f.source)?),
+                review: review_from_resolved(pack.resolve_review_id(f.review)?),
+            }),
+            None => None,
+        };
+
+        let overrides = rec
+            .overrides
+            .iter()
+            .map(|ov| {
+                Ok(FormOverrideInput {
+                    kind: ov.kind,
+                    slot: pack.string_result(ov.slot)?,
+                    form: ov.form.map(|sid| pack.string_result(sid)).transpose()?,
+                    source: source_from_resolved(pack.resolve_source_id(ov.source)?),
+                    review: review_from_resolved(pack.resolve_review_id(ov.review)?),
+                })
+            })
+            .collect::<Result<Vec<_>, PackError>>()?;
+
+        let senses = rec
+            .senses
+            .iter()
+            .map(|s| {
+                let glosses = s
+                    .glosses
+                    .iter()
+                    .map(|g| {
+                        Ok(GlossInput {
+                            lang: pack.string_result(g.lang)?,
+                            text: pack.string_result(g.text)?,
+                            source: source_from_resolved(pack.resolve_source_id(g.source)?),
+                            review: review_from_resolved(pack.resolve_review_id(g.review)?),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, PackError>>()?;
+                let tags = s
+                    .tags
+                    .iter()
+                    .map(|&sid| pack.string_result(sid))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SenseInput {
+                    id: pack.string_result(s.id)?,
+                    glosses,
+                    tags,
+                })
+            })
+            .collect::<Result<Vec<_>, PackError>>()?;
+
+        let name = match &rec.name {
+            Some(n) => Some(NameInput {
+                kind: n.kind,
+                positions: n.positions.clone(),
+                compounding_stem: n
+                    .compounding_stem
+                    .map(|sid| pack.string_result(sid))
+                    .transpose()?,
+                gender: n.gender,
+                sources: n
+                    .sources
+                    .iter()
+                    .map(|&sid| Ok(source_from_resolved(pack.resolve_source_id(sid)?)))
+                    .collect::<Result<Vec<_>, PackError>>()?,
+                review: review_from_resolved(pack.resolve_review_id(n.review)?),
+            }),
+            None => None,
+        };
+
+        let wiktionary_forms = rec
+            .wiktionary_forms
+            .iter()
+            .map(|wf| {
+                Ok(WiktionaryFormInput {
+                    slot: pack.string_result(wf.slot)?,
+                    form: pack.string_result(wf.form)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PackError>>()?;
+
+        let rune_keys = rec
+            .rune_keys
+            .iter()
+            .map(|&rk| pack.resolve_rune_key(rk))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let sources = rec
+            .sources
+            .iter()
+            .map(|&sid| Ok(source_from_resolved(pack.resolve_source_id(sid)?)))
+            .collect::<Result<Vec<_>, PackError>>()?;
+        let review = review_from_resolved(pack.resolve_review_id(rec.review)?);
+
+        let forms = forms_view
+            .forms()
+            .rows
+            .iter()
+            .map(|row| {
+                Ok(FormInput {
+                    slot: pack.string_result(row.slot)?,
+                    form: pack.string_result(row.form)?,
+                    origin: row.origin,
+                    rune_keys: row
+                        .rune_keys
+                        .iter()
+                        .map(|&rk| pack.resolve_rune_key(rk))
+                        .collect::<Result<Vec<_>, _>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>, PackError>>()?;
+
+        let etym_text = etym_view
+            .etymology()
+            .text
+            .map(|sid| pack.string_result(sid))
+            .transpose()?;
+        let etym_links = etym_view
+            .resolved_links()?
+            .into_iter()
+            .map(|l| EtymologyLinkInput {
+                relation: l.relation,
+                lang: l.lang,
+                term: l.term,
+                gloss: l.gloss,
+                target_id: l.target_id,
+                source: source_from_resolved(l.source),
+                review: review_from_resolved(l.review),
+            })
+            .collect();
+        let (desc_tree, truncated) = etym_view.descendants_tree_bounded(usize::MAX)?;
+        if truncated {
+            return Err(PackError::Archive(format!(
+                "descendant tree truncated while reconstructing entry {}",
+                view.id()
+            )));
+        }
+        let descendants = desc_tree
+            .into_iter()
+            .map(descendant_from_resolved)
+            .collect();
+
+        entries.push(EntryInput {
+            id: view.id().to_owned(),
+            lang: pack.string_result(rec.lang)?,
+            lemma: view.lemma().to_owned(),
+            pos: rec.pos,
+            affix: rec.affix,
+            gender,
+            class,
+            stems,
+            overrides,
+            senses,
+            name,
+            wiktionary_forms,
+            rune_keys,
+            sources,
+            review,
+            forms,
+            etymology: EtymologyInput {
+                text: etym_text,
+                links: etym_links,
+                descendants,
+            },
+        });
+    }
+
+    Ok(PackInput {
+        meta: PackMetaInput {
+            data_version: meta.data_version.clone(),
+            languages: meta.languages.clone(),
+            sources: meta.sources.clone(),
+            licence: meta.licence.clone(),
+            attribution: meta.attribution.clone(),
+            builder_version: meta.builder_version.clone(),
+            alphabet_rule_pack: meta.alphabet_rule_pack.clone(),
+            morphology_table_pack: meta.morphology_table_pack.clone(),
+            orthography_majors: meta.orthography_majors.clone(),
+        },
+        entries,
+        redirects: pack.redirects().to_vec(),
+    })
+}
+
+/// Verifies that `pack` reproduces `expected_jsonl`, name element lists, and redirects losslessly.
+pub fn verify_pack_matches_jsonl(pack: &Pack, expected_jsonl: &[u8]) -> Result<usize, ExportError> {
+    let reconstructed = reconstruct_pack_input_from_pack(pack)?;
+
+    for (pos, label) in [(Position::First, "first"), (Position::Second, "second")] {
+        let mut expected_ids: Vec<String> = reconstructed
+            .entries
+            .iter()
+            .filter(|e| e.name.as_ref().is_some_and(|n| n.positions.contains(&pos)))
+            .map(|e| e.id.clone())
+            .collect();
+        expected_ids.sort();
+        let actual_ids: Vec<String> = pack.name_elements(pos).into_iter().map(|r| r.id).collect();
+        if actual_ids != expected_ids {
+            return Err(ExportError::LosslessMismatch(format!(
+                "name_elements({label}) mismatch: expected {} entries, got {}",
+                expected_ids.len(),
+                actual_ids.len()
+            )));
+        }
+    }
+
+    for rec in pack.redirects() {
+        let res = pack.resolve(&rec.old_id);
+        let ok = match &rec.target {
+            RedirectTarget::Retired => matches!(res, Resolution::Retired),
+            RedirectTarget::Redirect(target) => match res {
+                Resolution::Redirected { to, .. } => to == *target,
+                _ => false,
+            },
+        };
+        if !ok {
+            return Err(ExportError::LosslessMismatch(format!(
+                "redirect resolution mismatch for '{}'",
+                rec.old_id
+            )));
+        }
+    }
+
+    let mut actual_jsonl = Vec::new();
+    let count = write_jsonl_export(&mut actual_jsonl, &reconstructed)?;
+    let expected_str = std::str::from_utf8(expected_jsonl)
+        .map_err(|e| ExportError::LosslessMismatch(format!("expected JSONL invalid UTF-8: {e}")))?;
+    let actual_str = std::str::from_utf8(&actual_jsonl)
+        .map_err(|e| ExportError::LosslessMismatch(format!("actual JSONL invalid UTF-8: {e}")))?;
+
+    let expected_lines: Vec<&str> = expected_str.lines().collect();
+    let actual_lines: Vec<&str> = actual_str.lines().collect();
+    if expected_lines.len() != actual_lines.len() {
+        return Err(ExportError::LosslessMismatch(format!(
+            "line count mismatch: expected {}, got {}",
+            expected_lines.len(),
+            actual_lines.len()
+        )));
+    }
+    for (idx, (exp, act)) in expected_lines.iter().zip(actual_lines.iter()).enumerate() {
+        if exp != act {
+            return Err(ExportError::LosslessMismatch(format!(
+                "JSONL line {} differs:\n  expected: {exp}\n  actual:   {act}",
+                idx + 1
+            )));
+        }
+    }
+    Ok(count)
 }
 
 /// Writes the JSONL export atomically to `path`.

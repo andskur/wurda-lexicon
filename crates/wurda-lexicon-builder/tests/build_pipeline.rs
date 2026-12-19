@@ -423,6 +423,17 @@ changes:
             "output '{label}' must be byte-identical across identical builds"
         );
     }
+
+    let v2_pack_bytes = fs::read(&res2.pack_path).expect("read v2 pack");
+    assert!(
+        v2_pack_bytes.len() <= wurda_lexicon_builder::MAX_PACK_BYTES,
+        "pack exceeds 5 MB budget"
+    );
+    let v2_pack = Pack::open(Arc::from(v2_pack_bytes)).expect("open v2 pack");
+    v2_pack.verify().expect("verify v2 pack");
+    let v2_jsonl_bytes = fs::read(&res2.jsonl_path).expect("read v2 jsonl");
+    wurda_lexicon_builder::verify_pack_matches_jsonl(&v2_pack, &v2_jsonl_bytes)
+        .expect("v2 pack must match JSONL export losslessly");
 }
 
 #[test]
@@ -1330,10 +1341,40 @@ fn verify_real_gem_pro_build_pipeline() {
     })
     .expect("preview build on real extract runs");
 
-    // Verify pack opens cleanly and passes SHA-256 verification.
+    // Verify pack opens cleanly, passes SHA-256/record verification, stays <= 5 MB,
+    // matches JSONL export losslessly, and rebuilds byte-identically.
     let pack_bytes = fs::read(&result.pack_path).expect("read pack");
-    let opened = Pack::open(Arc::from(pack_bytes)).expect("open real pack");
+    assert!(
+        pack_bytes.len() <= wurda_lexicon_builder::MAX_PACK_BYTES,
+        "real pack {} bytes exceeds 5,000,000-byte limit",
+        pack_bytes.len()
+    );
+    let opened = Pack::open(Arc::from(pack_bytes.clone())).expect("open real pack");
     opened.verify().expect("verify real pack");
+    let jsonl_bytes = fs::read(&result.jsonl_path).expect("read jsonl bytes");
+    let verified_entries = wurda_lexicon_builder::verify_pack_matches_jsonl(&opened, &jsonl_bytes)
+        .expect("real pack must match JSONL export losslessly");
+    assert_eq!(verified_entries, 5759);
+    let tmp2 = TempDirGuard::new("real-gem-pro-repeat");
+    let repeat = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.10.01-1",
+        build_date: "2026-10-30",
+        mode: BuildMode::Preview,
+        repo: &repo,
+        extract_path: &extract_path,
+        output_dir: tmp2.path(),
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("repeat preview build succeeds");
+    assert_eq!(
+        pack_bytes,
+        fs::read(&repeat.pack_path).expect("read repeat pack"),
+        "real pack must be byte-identical across identical builds"
+    );
     assert_eq!(opened.meta().counts.entries, 5759);
     assert_eq!(result.report.counts.entries, 5759);
     assert_eq!(result.report.counts.senses, 7784);
@@ -1398,4 +1439,52 @@ fn verify_real_gem_pro_build_pipeline() {
         Some(&result.report.form_differences.len())
     );
     assert!(result.report.form_differences.len() < 5000);
+}
+
+#[test]
+fn run_build_rejects_pack_exceeding_size_budget() {
+    let tmp = TempDirGuard::new("size-gate");
+    let entry = r#"{"word":"swerdą","original_title":"Reconstruction:Proto-Germanic/swerdą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"n"}}],"senses":[{"glosses":["sword"]}]}"#;
+    let (extract_path, csha, uha) = write_extract_fixture(tmp.path(), &[entry]);
+    let repo = write_repo_files(
+        &tmp.path().join("repo"),
+        &csha,
+        &uha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    let out_dir = tmp.path().join("out");
+    let err = wurda_lexicon_builder::run_build_with_max_pack_bytes(
+        &BuildRequest {
+            language: "gem-pro",
+            data_version: "2027.01.15-1",
+            build_date: "2027-01-15",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: &extract_path,
+            output_dir: &out_dir,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        100,
+    )
+    .expect_err("pack exceeding lowered limit must fail");
+    assert_eq!(err.code(), "pack_too_large");
+    match err {
+        wurda_lexicon_builder::BuildError::PackTooLarge { actual, max } => {
+            assert_eq!(max, 100);
+            assert!(actual > 100);
+        }
+        other => panic!("expected PackTooLarge, got {other:?}"),
+    }
+    assert!(out_dir.join("report.json").exists());
+    assert!(
+        !out_dir
+            .join("wurda-lexicon-gem-pro-2027.01.15-1.wpk")
+            .exists()
+    );
 }
