@@ -2,9 +2,13 @@
 name = "wurda-lexicon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Lexicon pack format and pure Rust reader for Wurda"
+keywords = ["lexicon", "dictionary", "proto-germanic", "linguistics", "fst"]
+categories = ["text-processing", "encoding", "wasm"]
 
 [dependencies]
 fst.workspace = true
