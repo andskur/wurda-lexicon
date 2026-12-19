@@ -291,3 +291,69 @@ fn raw_section_reader_and_huge_length_guards() {
         Err(PackError::Archive(_))
     ));
 }
+
+#[test]
+fn codecs_round_trip_over_compressed_backing() {
+    use wurda_lexicon::codec::{
+        STRING_CHUNK_STRIDE, decode_delta_postings_at, encode_chunked_blobs, encode_delta_postings,
+        read_chunked_item, read_indexed_item, validate_delta_postings_section,
+    };
+    use wurda_lexicon::format::{Posting, encode_indexed_blobs};
+
+    let cache = Mutex::new(BlockCache::new());
+    let items: Vec<Vec<u8>> = (0..40).map(|i| format!("str-{i}").into_bytes()).collect();
+
+    let chunked = compress_block_section(
+        &encode_chunked_blobs(&items, STRING_CHUNK_STRIDE).expect("encode chunked"),
+    )
+    .expect("compress chunked");
+    let ch_backing = SectionBacking::Compressed {
+        range: 0..chunked.len(),
+        index: BlockIndex::parse(&chunked).expect("index"),
+    };
+    let ch_reader = SectionReader::new(&chunked, 2, &ch_backing, &cache);
+    assert_eq!(
+        read_chunked_item(&ch_reader, 32, 35).expect("ch 35"),
+        b"str-35"
+    );
+
+    let indexed =
+        compress_block_section(&encode_indexed_blobs(&items).expect("encode indexed")).expect("c");
+    let ix_backing = SectionBacking::Compressed {
+        range: 0..indexed.len(),
+        index: BlockIndex::parse(&indexed).expect("index"),
+    };
+    let ix_reader = SectionReader::new(&indexed, 3, &ix_backing, &cache);
+    assert_eq!(read_indexed_item(&ix_reader, 12).expect("ix 12"), b"str-12");
+
+    let postings = vec![
+        Posting {
+            entry_idx: 3,
+            secondary: 0,
+            flags: 0,
+        },
+        Posting {
+            entry_idx: 3,
+            secondary: 2,
+            flags: 1,
+        },
+        Posting {
+            entry_idx: 11,
+            secondary: u32::MAX,
+            flags: 0,
+        },
+    ];
+    let mut pb = Vec::new();
+    encode_delta_postings(&postings, &mut pb).expect("encode postings");
+    let comp_p = compress_block_section(&pb).expect("compress postings");
+    let p_backing = SectionBacking::Compressed {
+        range: 0..comp_p.len(),
+        index: BlockIndex::parse(&comp_p).expect("index"),
+    };
+    let p_reader = SectionReader::new(&comp_p, 5, &p_backing, &cache);
+    assert_eq!(
+        decode_delta_postings_at(&p_reader, 0, 20).expect("postings"),
+        postings
+    );
+    validate_delta_postings_section(&p_reader, 20).expect("validate postings");
+}

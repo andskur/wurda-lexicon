@@ -174,8 +174,8 @@ fn status_from_u8(v: u8) -> Result<ReviewStatus, PackError> {
 
 /// Encodes a chunked blob section (`STRINGS` or `ETYM_NODES`).
 pub fn encode_chunked_blobs(items: &[Vec<u8>], stride: u32) -> Result<Vec<u8>, PackError> {
-    if stride == 0 {
-        return Err(arch_err("chunk stride must be non-zero"));
+    if stride != STRING_CHUNK_STRIDE {
+        return Err(arch_err("chunk stride must equal 32"));
     }
     let count = u32::try_from(items.len())
         .map_err(|_| PackError::Bounds("chunk item count overflow".into()))?;
@@ -224,6 +224,13 @@ fn chunk_header(
         .ok_or_else(|| arch_err("chunk data start overflow"))?;
     if data_start > reader.uncompressed_len() {
         return Err(arch_err("truncated chunk offset table"));
+    }
+    if reader.read_u32_le(8)? != 0 {
+        return Err(arch_err("first chunk offset must be zero"));
+    }
+    let last_off = reader.read_u32_le(8 + chunk_count * 4)? as usize;
+    if last_off != reader.uncompressed_len() - data_start {
+        return Err(arch_err("trailing bytes in chunked section"));
     }
     Ok((count, data_start))
 }
@@ -341,6 +348,13 @@ fn indexed_header(reader: &SectionReader<'_>) -> Result<(u32, usize), PackError>
         .ok_or_else(|| arch_err("indexed data start overflow"))?;
     if data_start > reader.uncompressed_len() {
         return Err(arch_err("truncated indexed offset table"));
+    }
+    if reader.read_u32_le(4)? != 0 {
+        return Err(arch_err("first indexed offset must be zero"));
+    }
+    let last_off = reader.read_u32_le(4 + count as usize * 4)? as usize;
+    if last_off != reader.uncompressed_len() - data_start {
+        return Err(arch_err("trailing bytes in indexed section"));
     }
     Ok((count, data_start))
 }
@@ -573,8 +587,10 @@ fn encode_delta_u32_list(vals: &[u32], out: &mut Vec<u8>) -> Result<(), PackErro
         let d = if i == 0 {
             v
         } else {
-            v.checked_sub(prev)
-                .ok_or_else(|| arch_err("delta list must be non-decreasing"))?
+            if v <= prev {
+                return Err(arch_err("NAMES delta list must be strictly increasing"));
+            }
+            v - prev
         };
         encode_varint_u32(d, out);
         prev = v;
@@ -591,6 +607,9 @@ fn decode_delta_u32_list(r: &mut SliceReader<'_>, limit: u32) -> Result<Vec<u32>
         let v = if i == 0 {
             d
         } else {
+            if d == 0 {
+                return Err(arch_err("NAMES delta list must not contain duplicates"));
+            }
             acc.checked_add(d)
                 .ok_or_else(|| arch_err("delta list overflow"))?
         };
@@ -735,6 +754,19 @@ mod tests {
             decode_reviews_section(&bad),
             Err(PackError::Archive(_))
         ));
+        // Status 3, overlong varint, and byte-5 varint overflow.
+        assert!(matches!(
+            decode_reviews_section(&[1, 3]),
+            Err(PackError::Archive(_))
+        ));
+        assert!(matches!(
+            decode_reviews_section(&[0x81, 0x00, 0x00]),
+            Err(PackError::Archive(_))
+        ));
+        assert!(matches!(
+            decode_reviews_section(&[0x80, 0x80, 0x80, 0x80, 0x10]),
+            Err(PackError::Archive(_))
+        ));
 
         for src in [
             V2SourceRef::Wiktionary {
@@ -750,11 +782,23 @@ mod tests {
                 inscription: StringId(6),
             },
         ] {
-            assert_eq!(
-                decode_source_record(&encode_source_record(&src)).unwrap(),
-                src
-            );
+            let encoded = encode_source_record(&src);
+            assert_eq!(decode_source_record(&encoded).unwrap(), src);
+            assert!(matches!(
+                decode_source_record(&encoded[..encoded.len() - 1]),
+                Err(PackError::Archive(_))
+            ));
+            let mut tr = encoded;
+            tr.push(0);
+            assert!(matches!(
+                decode_source_record(&tr),
+                Err(PackError::Archive(_))
+            ));
         }
+        assert!(matches!(
+            decode_source_record(&[2, 0x85, 0x80, 0x00]),
+            Err(PackError::Archive(_))
+        ));
         assert!(matches!(
             decode_source_record(&[9]),
             Err(PackError::Archive(_))
@@ -879,6 +923,18 @@ mod tests {
             decode_names_section(&trail_names, 10),
             Err(PackError::Archive(_))
         ));
+        // Duplicate entry index in NAMES rejected on both encode and decode.
+        assert!(matches!(
+            encode_names_section(&NamesSection {
+                first_position: vec![5, 5],
+                second_position: vec![],
+            }),
+            Err(PackError::Archive(_))
+        ));
+        assert!(matches!(
+            decode_names_section(&[2, 5, 0, 0], 10),
+            Err(PackError::Archive(_))
+        ));
     }
 
     #[test]
@@ -931,8 +987,69 @@ mod tests {
                 Err(PackError::Archive(_))
             ));
         }
+        // Negative lazy read_indexed_item paths: non-zero offset[0], index >= count, rel_end < rel_start, past end.
+        let mut bad_first = idx_raw.clone();
+        bad_first[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let bf_bk = SectionBacking::Raw {
+            range: 0..bad_first.len(),
+        };
+        assert!(matches!(
+            read_indexed_item(&SectionReader::new(&bad_first, 3, &bf_bk, &cache), 0),
+            Err(PackError::Archive(_))
+        ));
+        assert!(matches!(
+            read_indexed_item(&idx_reader, 2),
+            Err(PackError::Archive(_))
+        ));
+        let mut bad_rev = idx_raw.clone();
+        bad_rev[8..12].copy_from_slice(&4u32.to_le_bytes());
+        bad_rev[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let br_bk = SectionBacking::Raw {
+            range: 0..bad_rev.len(),
+        };
+        assert!(matches!(
+            read_indexed_item(&SectionReader::new(&bad_rev, 3, &br_bk, &cache), 1),
+            Err(PackError::Archive(_))
+        ));
+        let mut bad_past = idx_raw.clone();
+        bad_past[12..16].copy_from_slice(&999u32.to_le_bytes());
+        let bp_bk = SectionBacking::Raw {
+            range: 0..bad_past.len(),
+        };
+        assert!(matches!(
+            read_indexed_item(&SectionReader::new(&bad_past, 3, &bp_bk, &cache), 1),
+            Err(PackError::Archive(_))
+        ));
 
+        assert!(matches!(
+            encode_chunked_blobs(&blobs, 16),
+            Err(PackError::Archive(_))
+        ));
         let ch_raw = encode_chunked_blobs(&blobs, 32).unwrap();
+        let ch_bk = SectionBacking::Raw {
+            range: 0..ch_raw.len(),
+        };
+        let ch_rd = SectionReader::new(&ch_raw, 2, &ch_bk, &cache);
+        assert!(matches!(
+            read_chunked_item(&ch_rd, 32, 2),
+            Err(PackError::Archive(_))
+        ));
+        // Extra item inside chunk beyond min(32, remaining).
+        let mut extra_item = ch_raw.clone();
+        extra_item.extend_from_slice(&[1, b'z']);
+        let new_end = (extra_item.len() - 16) as u32;
+        extra_item[12..16].copy_from_slice(&new_end.to_le_bytes());
+        let ex_bk = SectionBacking::Raw {
+            range: 0..extra_item.len(),
+        };
+        assert!(matches!(
+            validate_chunked_section(
+                &SectionReader::new(&extra_item, 2, &ex_bk, &cache),
+                32,
+                |_, _| Ok(())
+            ),
+            Err(PackError::Archive(_))
+        ));
         for bad in [
             {
                 let mut b = ch_raw.clone();
@@ -956,6 +1073,10 @@ mod tests {
             let rd = SectionReader::new(&bad, 2, &bk, &cache);
             assert!(matches!(
                 validate_chunked_section(&rd, 32, |_, _| Ok(())),
+                Err(PackError::Archive(_))
+            ));
+            assert!(matches!(
+                read_chunked_item(&rd, 32, 0),
                 Err(PackError::Archive(_))
             ));
         }

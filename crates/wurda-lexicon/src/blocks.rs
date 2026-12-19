@@ -572,6 +572,11 @@ impl BlockCursor<'_> {
             if shift == 28 && (byte & 0x7f) > 0x0f {
                 return Err(PackError::Archive("varint u32 overflow".to_owned()));
             }
+            if shift > 0 && byte == 0 {
+                return Err(PackError::Archive(
+                    "non-canonical overlong varint".to_owned(),
+                ));
+            }
             result |= low << shift;
             if byte & 0x80 == 0 {
                 return Ok(result);
