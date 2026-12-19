@@ -188,7 +188,8 @@ fn rejects_corrupt_truncated_oversized_and_large_window_frames() {
 #[test]
 fn lru_eviction_section_isolation_and_multithreaded_reads() {
     let bs = BLOCK_SIZE as usize;
-    let data_a = pattern_bytes(bs * 9);
+    let total_blocks = BLOCK_CACHE_CAPACITY + 1;
+    let data_a = pattern_bytes(bs * total_blocks);
     let data_b = pattern_bytes(bs * 2)
         .into_iter()
         .map(|b| b ^ 0x55)
@@ -207,18 +208,25 @@ fn lru_eviction_section_isolation_and_multithreaded_reads() {
     let reader_a = SectionReader::new(&comp_a, 2, &backing_a, &cache);
     let reader_b = SectionReader::new(&comp_b, 3, &backing_b, &cache);
 
-    // Fill cache with blocks 0..8 of section 2, refresh block 0, load block 8 -> block 1 evicted.
-    for b in 0..8u32 {
+    // Fill cache with blocks 0..BLOCK_CACHE_CAPACITY of section 2, refresh block 0,
+    // load block BLOCK_CACHE_CAPACITY -> block 1 evicted.
+    let overflow_block = BLOCK_CACHE_CAPACITY as u32;
+    for b in 0..overflow_block {
         reader_a.load_block(b).expect("load");
     }
     reader_a.load_block(0).expect("refresh block 0");
-    reader_a.load_block(8).expect("load block 8");
+    reader_a
+        .load_block(overflow_block)
+        .expect("load overflow block");
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.len(), BLOCK_CACHE_CAPACITY);
         assert!(guard.contains_block(2, 0), "block 0 must stay cached");
         assert!(!guard.contains_block(2, 1), "LRU block 1 must be evicted");
-        assert!(guard.contains_block(2, 8), "block 8 must be cached");
+        assert!(
+            guard.contains_block(2, overflow_block),
+            "overflow block must be cached"
+        );
     }
 
     // Same block_idx across distinct section kinds must not collide.
@@ -234,7 +242,7 @@ fn lru_eviction_section_isolation_and_multithreaded_reads() {
             let expected = &data_a;
             s.spawn(move || {
                 for step in 0..16usize {
-                    let b = (t + step) % 9;
+                    let b = (t + step) % total_blocks;
                     let start = b * bs + 123;
                     let slice = r_a.read_range(start, start + 64).expect("concurrent read");
                     assert_eq!(slice, expected[start..start + 64]);

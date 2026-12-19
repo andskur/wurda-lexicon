@@ -380,8 +380,8 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
     assert!(matches!(json_err, ManifestError::Json(_)));
     assert_eq!(json_err.code(), "manifest");
 
-    // Mixed-major manifest ("1.0" + "2.0") parses cleanly, selects supported v1 pack,
-    // and rejects `verify_pack` on the v2 pack with UnsupportedPackFormat ("pack_major").
+    // Mixed-major manifest ("2.0" + "1.0") parses cleanly, selects supported v2 pack,
+    // and rejects `verify_pack` on the v1 pack with UnsupportedPackFormat ("pack_major").
     let mut mixed = ReleaseManifest::new(
         "2027.01.15-1",
         "0.2.0",
@@ -389,20 +389,20 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
             build_manifest_pack(
                 "lexicon-gem-pro",
                 "gem-pro",
-                "https://example.invalid/pack-v1.wpk",
-                &pack_bytes,
-                "pack-v1.wpk.minisig",
-            ),
-            build_manifest_pack(
-                "lexicon-gem-pro-v2",
-                "gem-pro",
                 "https://example.invalid/pack-v2.wpk",
                 &pack_bytes,
                 "pack-v2.wpk.minisig",
             ),
+            build_manifest_pack(
+                "lexicon-gem-pro-v1",
+                "gem-pro",
+                "https://example.invalid/pack-v1.wpk",
+                &pack_bytes,
+                "pack-v1.wpk.minisig",
+            ),
         ],
     );
-    mixed.packs[1].format = "2.0".to_owned();
+    mixed.packs[1].format = "1.0".to_owned();
     let (mixed_json, mixed_sig) =
         sign_manifest(&mixed, &key1, "wurda-test-key-do-not-trust", "mixed").expect("sign mixed");
     let verified_mixed =
@@ -415,9 +415,9 @@ fn rejects_wrong_key_wrong_key_id_non_ed25519_legacy_and_incompatible_versions()
     assert_eq!(supported, vec!["lexicon-gem-pro"]);
     verified_mixed
         .verify_pack("lexicon-gem-pro", &pack_bytes, &pack_sig)
-        .expect("supported 1.0 pack inside mixed-major manifest verifies");
+        .expect("supported 2.0 pack inside mixed-major manifest verifies");
     let fmt_err = verified_mixed
-        .verify_pack("lexicon-gem-pro-v2", &pack_bytes, &pack_sig)
+        .verify_pack("lexicon-gem-pro-v1", &pack_bytes, &pack_sig)
         .expect_err("unsupported pack major must fail on verify_pack");
     assert!(matches!(
         fmt_err,

@@ -1,14 +1,14 @@
-//! Attribution-preserving etymology, cognate, and descendant tree walks over [`Pack`].
+//! Attribution-preserving etymology, cognate, and shared-DAG descendant walks over [`Pack`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::error::PackError;
 use crate::model::{
-    ArchivedDescendantNode, ArchivedEtymologyLink, EntryRef, EtymologyLink, EtymologyRelation,
-    ReviewRecord, ReviewStatus, SourceRef, StringId,
+    EntryRef, EtymNodeId, EtymologyLink, EtymologyRelation, ReviewId, ReviewRecord, ReviewStatus,
+    SourceId, SourceRef,
 };
-use crate::pack::{EtymologyView, Pack, RedirectLookupError, deserialize_archived};
+use crate::pack::{EtymologyView, Pack, RedirectLookupError};
 
 /// Hard maximum traversal depth for [`Pack::walk_etymology`].
 pub const MAX_ETYMOLOGY_WALK_DEPTH: u8 = 16;
@@ -139,51 +139,43 @@ pub struct EtymologyWalk {
 impl Pack {
     /// Resolves a [`SourceRef`] into human-readable strings from `STRINGS`.
     pub fn resolve_source(&self, src: &SourceRef) -> Result<ResolvedSource, PackError> {
-        Ok(match src {
+        Ok(match *src {
             SourceRef::Wiktionary(w) => ResolvedSource::Wiktionary {
-                page: w.page.clone(),
-                url: w.url.clone(),
-                dump_date: w.dump_date.clone(),
+                page: self.string_result(w.page)?,
+                url: self.string_result(w.url)?,
+                dump_date: self.string_result(w.dump_date)?,
             },
-            SourceRef::Work(w) => {
-                let work = self
-                    .string(w.work)
-                    .ok_or_else(|| {
-                        PackError::Archive("work source string ID out of range".to_owned())
-                    })?
-                    .to_owned();
-                ResolvedSource::Work {
-                    work,
-                    locator: w.locator.clone(),
-                }
-            }
-            SourceRef::Inscription(i) => {
-                let inscription = self
-                    .string(i.inscription)
-                    .ok_or_else(|| {
-                        PackError::Archive("inscription source string ID out of range".to_owned())
-                    })?
-                    .to_owned();
-                ResolvedSource::Inscription { inscription }
-            }
+            SourceRef::Work(w) => ResolvedSource::Work {
+                work: self.string_result(w.work)?,
+                locator: self.string_result(w.locator)?,
+            },
+            SourceRef::Inscription(i) => ResolvedSource::Inscription {
+                inscription: self.string_result(i.inscription)?,
+            },
         })
+    }
+
+    /// Resolves a [`SourceId`] through `SOURCES` and `STRINGS`.
+    pub fn resolve_source_id(&self, id: SourceId) -> Result<ResolvedSource, PackError> {
+        let src = self.source(id)?;
+        self.resolve_source(&src)
     }
 
     /// Resolves a [`ReviewRecord`] into human-readable strings from `STRINGS`.
     pub fn resolve_review(&self, rev: &ReviewRecord) -> Result<ResolvedReview, PackError> {
-        let by = rev
-            .by
-            .map(|id| {
-                self.string(id)
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| PackError::Archive("reviewer string ID out of range".to_owned()))
-            })
-            .transpose()?;
+        let by = rev.by.map(|id| self.string_result(id)).transpose()?;
+        let date = rev.date.map(|id| self.string_result(id)).transpose()?;
         Ok(ResolvedReview {
             status: rev.status,
             by,
-            date: rev.date.clone(),
+            date,
         })
+    }
+
+    /// Resolves a [`ReviewId`] through `REVIEWS` and `STRINGS`.
+    pub fn resolve_review_id(&self, id: ReviewId) -> Result<ResolvedReview, PackError> {
+        let rev = self.review(id)?;
+        self.resolve_review(&rev)
     }
 
     /// Walks etymology links, cognates, and descendant trees starting at `id`.
@@ -216,22 +208,26 @@ impl Pack {
                 truncated = true;
                 break;
             }
-            let entry_view = self.entry_by_index(entry_idx).ok_or_else(|| {
-                PackError::Archive("missing entry during etymology walk".to_owned())
-            })?;
+            let entry_view = self.entry_by_index_result(entry_idx)?;
             let entry_ref = entry_view.to_ref();
-            let etym_view = self.etymology_by_index(entry_idx).ok_or_else(|| {
-                PackError::Archive("missing etymology section during walk".to_owned())
-            })?;
-            let archived_etym = etym_view.archived();
-            let text = archived_etym.text.as_ref().map(|s| s.as_str().to_owned());
-            let links = self.resolve_archived_links(archived_etym.links.as_slice())?;
+            let etym_view = self.etymology_by_index_result(entry_idx)?;
+            let etym = etym_view.etymology();
+            let text = etym.text.map(|sid| self.string_result(sid)).transpose()?;
+            let links = self.resolve_links(&etym.links)?;
             let mut step_budget = remaining_descendants.min(MAX_STEP_DESCENDANTS);
             let before_step = step_budget;
-            let (descendants_vec, desc_truncated) = self.build_archived_descendants_tree_bounded(
-                archived_etym.descendants.as_slice(),
-                &mut step_budget,
-            )?;
+            let (descendants_vec, desc_truncated) = if etym.root_nodes.is_empty() {
+                (Vec::new(), false)
+            } else {
+                let inherited_source = *entry_view.record().sources.first().ok_or_else(|| {
+                    PackError::Archive("entry missing required sources[0]".to_owned())
+                })?;
+                self.build_descendants_tree_bounded(
+                    &etym.root_nodes,
+                    inherited_source,
+                    &mut step_budget,
+                )?
+            };
             remaining_descendants -= before_step - step_budget;
             if desc_truncated {
                 truncated = true;
@@ -313,100 +309,142 @@ impl Pack {
         })
     }
 
-    pub(crate) fn resolve_archived_links(
+    pub(crate) fn resolve_links(
         &self,
-        raw_links: &[ArchivedEtymologyLink],
+        raw_links: &[EtymologyLink],
     ) -> Result<Vec<ResolvedEtymologyLink>, PackError> {
         let mut out = Vec::with_capacity(raw_links.len());
-        for raw in raw_links {
-            let link = deserialize_archived::<EtymologyLink>(raw)?;
-            let lang = self
-                .string(link.lang)
-                .ok_or_else(|| {
-                    PackError::Archive("etymology link lang string ID invalid".to_owned())
-                })?
-                .to_owned();
+        for link in raw_links {
             out.push(ResolvedEtymologyLink {
                 relation: link.relation,
-                lang,
-                term: link.term,
-                gloss: link.gloss,
-                target_id: link.target_id,
-                source: self.resolve_source(&link.source)?,
-                review: self.resolve_review(&link.review)?,
+                lang: self.string_result(link.lang)?,
+                term: link.term.map(|s| self.string_result(s)).transpose()?,
+                gloss: link.gloss.map(|s| self.string_result(s)).transpose()?,
+                target_id: link.target_id.map(|s| self.string_result(s)).transpose()?,
+                source: self.resolve_source_id(link.source)?,
+                review: self.resolve_review_id(link.review)?,
             });
         }
         Ok(out)
     }
 
-    pub(crate) fn build_archived_descendants_tree_bounded(
+    /// Expands `root_nodes` from the hash-consed `ETYM_NODES` DAG in exact pre-order DFS,
+    /// inheriting `inherited_source` whenever a node has `own_source == None`.
+    pub(crate) fn build_descendants_tree_bounded(
         &self,
-        flat: &[ArchivedDescendantNode],
+        root_nodes: &[EtymNodeId],
+        inherited_source: SourceId,
         remaining_budget: &mut usize,
     ) -> Result<(Vec<ResolvedDescendant>, bool), PackError> {
-        if flat.is_empty() {
+        if root_nodes.is_empty() {
             return Ok((Vec::new(), false));
         }
         if *remaining_budget == 0 {
             return Ok((Vec::new(), true));
         }
 
-        let take = flat.len().min(*remaining_budget);
-        let was_truncated = take < flat.len();
-        *remaining_budget -= take;
-
-        let slice = &flat[..take];
-        let mut nodes: Vec<Option<ResolvedDescendant>> = Vec::with_capacity(take);
-        let mut depths: Vec<usize> = Vec::with_capacity(take);
-
-        for (idx, item) in slice.iter().enumerate() {
-            let parent_idx = item.parent_index.as_ref().map(|p| p.to_native());
-            let depth = if let Some(p_idx) = parent_idx {
-                if (p_idx as usize) >= idx {
-                    return Err(PackError::Archive(
-                        "descendant node parent_index must precede child index".to_owned(),
-                    ));
-                }
-                let d = depths[p_idx as usize] + 1;
-                if d >= MAX_DESCENDANT_TREE_DEPTH {
-                    return Err(PackError::Archive(format!(
-                        "descendant tree depth {d} exceeds maximum of {MAX_DESCENDANT_TREE_DEPTH}"
-                    )));
-                }
-                d
-            } else {
-                0
-            };
-            depths.push(depth);
-
-            let lang_id = StringId(item.lang.0.to_native());
-            let lang = self
-                .string(lang_id)
-                .ok_or_else(|| PackError::Archive("descendant lang string ID invalid".to_owned()))?
-                .to_owned();
-            let src = deserialize_archived::<SourceRef>(&item.source)?;
-            let rev = deserialize_archived::<ReviewRecord>(&item.review)?;
-
-            nodes.push(Some(ResolvedDescendant {
-                lang,
-                term: item.term.as_str().to_owned(),
-                target_id: item.target_id.as_ref().map(|s| s.as_str().to_owned()),
-                uncertain: item.uncertain,
-                source: self.resolve_source(&src)?,
-                review: self.resolve_review(&rev)?,
-                children: Vec::new(),
-            }));
+        struct CachedDescNode {
+            lang: String,
+            term: String,
+            target_id: Option<String>,
+            uncertain: bool,
+            source: ResolvedSource,
+            review: ResolvedReview,
+            children: Vec<EtymNodeId>,
         }
 
-        // Attach children bottom-up so every child attaches after its own descendants.
+        let mut source_cache: HashMap<SourceId, ResolvedSource> = HashMap::new();
+        source_cache.insert(inherited_source, self.resolve_source_id(inherited_source)?);
+        let mut review_cache: HashMap<ReviewId, ResolvedReview> = HashMap::new();
+        let mut node_cache: HashMap<EtymNodeId, CachedDescNode> = HashMap::new();
+
+        // Pre-order DFS frame: `(node_id, parent_slot_in_flat, depth)`.
+        let mut stack: Vec<(EtymNodeId, Option<usize>, usize)> =
+            Vec::with_capacity(root_nodes.len());
+        for &nid in root_nodes.iter().rev() {
+            stack.push((nid, None, 0));
+        }
+
+        let mut flat: Vec<(Option<usize>, ResolvedDescendant)> = Vec::new();
+        let mut was_truncated = false;
+
+        while let Some((node_id, parent_slot, depth)) = stack.pop() {
+            if *remaining_budget == 0 {
+                was_truncated = true;
+                break;
+            }
+            if depth >= MAX_DESCENDANT_TREE_DEPTH {
+                return Err(PackError::Archive(format!(
+                    "descendant tree depth {depth} exceeds maximum of {MAX_DESCENDANT_TREE_DEPTH}"
+                )));
+            }
+            *remaining_budget -= 1;
+
+            let cached = match node_cache.entry(node_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let node = self.etym_node(node_id)?;
+                    let src_id = node.own_source.unwrap_or(inherited_source);
+                    let source = match source_cache.get(&src_id) {
+                        Some(s) => s.clone(),
+                        None => {
+                            let s = self.resolve_source_id(src_id)?;
+                            source_cache.insert(src_id, s.clone());
+                            s
+                        }
+                    };
+                    let review = match review_cache.get(&node.review) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let r = self.resolve_review_id(node.review)?;
+                            review_cache.insert(node.review, r.clone());
+                            r
+                        }
+                    };
+                    e.insert(CachedDescNode {
+                        lang: self.string_result(node.lang)?,
+                        term: self.string_result(node.term)?,
+                        target_id: node.target_id.map(|s| self.string_result(s)).transpose()?,
+                        uncertain: node.uncertain,
+                        source,
+                        review,
+                        children: node.children,
+                    })
+                }
+            };
+
+            let my_slot = flat.len();
+            flat.push((
+                parent_slot,
+                ResolvedDescendant {
+                    lang: cached.lang.clone(),
+                    term: cached.term.clone(),
+                    target_id: cached.target_id.clone(),
+                    uncertain: cached.uncertain,
+                    source: cached.source.clone(),
+                    review: cached.review.clone(),
+                    children: Vec::new(),
+                },
+            ));
+
+            for &child in cached.children.iter().rev() {
+                stack.push((child, Some(my_slot), depth + 1));
+            }
+        }
+
+        // Attach children bottom-up in reverse slot order, then reverse child lists once.
+        let mut nodes: Vec<Option<ResolvedDescendant>> = flat
+            .iter_mut()
+            .map(|(_, n)| Some(std::mem::replace(n, empty_desc())))
+            .collect();
         let mut roots = Vec::new();
-        for idx in (0..take).rev() {
-            let node = nodes[idx]
-                .take()
-                .ok_or_else(|| PackError::Archive("duplicate descendant take".to_owned()))?;
-            if let Some(p_idx) = slice[idx].parent_index.as_ref().map(|p| p.to_native()) {
+        for idx in (0..flat.len()).rev() {
+            let Some(node) = nodes[idx].take() else {
+                return Err(PackError::Archive("duplicate descendant take".to_owned()));
+            };
+            if let Some(p_idx) = flat[idx].0 {
                 let parent = nodes
-                    .get_mut(p_idx as usize)
+                    .get_mut(p_idx)
                     .and_then(Option::as_mut)
                     .ok_or_else(|| {
                         PackError::Archive("missing descendant parent node".to_owned())
@@ -417,13 +455,12 @@ impl Pack {
             }
         }
 
-        // Reverse root and child lists iteratively (bottom-up attachment pushed in reverse).
         roots.reverse();
-        let mut stack: Vec<&mut ResolvedDescendant> = roots.iter_mut().collect();
-        while let Some(node) = stack.pop() {
+        let mut rev_stack: Vec<&mut ResolvedDescendant> = roots.iter_mut().collect();
+        while let Some(node) = rev_stack.pop() {
             node.children.reverse();
             for child in &mut node.children {
-                stack.push(child);
+                rev_stack.push(child);
             }
         }
 
@@ -431,11 +468,28 @@ impl Pack {
     }
 }
 
-impl<'a> EtymologyView<'a> {
+fn empty_desc() -> ResolvedDescendant {
+    ResolvedDescendant {
+        lang: String::new(),
+        term: String::new(),
+        target_id: None,
+        uncertain: false,
+        source: ResolvedSource::Inscription {
+            inscription: String::new(),
+        },
+        review: ResolvedReview {
+            status: ReviewStatus::Imported,
+            by: None,
+            date: None,
+        },
+        children: Vec::new(),
+    }
+}
+
+impl EtymologyView {
     /// Returns outgoing etymology links with resolved language, source, and review strings.
     pub fn resolved_links(&self) -> Result<Vec<ResolvedEtymologyLink>, PackError> {
-        self.pack()
-            .resolve_archived_links(self.archived().links.as_slice())
+        self.pack.resolve_links(&self.etym.links)
     }
 
     /// Reconstructs up to [`MAX_ETYMOLOGY_WALK_DESCENDANTS`] nested descendant reflex nodes
@@ -451,9 +505,21 @@ impl<'a> EtymologyView<'a> {
         &self,
         max_nodes: usize,
     ) -> Result<(Vec<ResolvedDescendant>, bool), PackError> {
+        if self.etym.root_nodes.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        if max_nodes == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let entry_rec = self.pack.entry_record_by_index_result(self.entry_index)?;
+        let inherited_source = *entry_rec
+            .sources
+            .first()
+            .ok_or_else(|| PackError::Archive("entry missing required sources[0]".to_owned()))?;
         let mut budget = max_nodes;
-        self.pack().build_archived_descendants_tree_bounded(
-            self.archived().descendants.as_slice(),
+        self.pack.build_descendants_tree_bounded(
+            &self.etym.root_nodes,
+            inherited_source,
             &mut budget,
         )
     }

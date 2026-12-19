@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use wurda_alphabet::{Alphabet, WriteRequest};
 use wurda_lexicon::{
-    DescendantNode, EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
-    ReviewRecord, ReviewStatus, SourceRef,
+    EtymNodeId, EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
+    ResolvedDescendant, ResolvedSource, ReviewId, ReviewStatus, SourceId,
 };
+
+const MAX_REPORT_DESCENDANTS: usize = 65_536;
 
 use crate::curated::CuratedChangeRecord;
 use crate::import::UnmappedRecord;
@@ -373,67 +376,65 @@ impl BuildReport {
         let prev_rule_pack = prev.meta().alphabet_rule_pack.as_deref();
         let cur_rule_pack = self.alphabet_rule_pack.as_deref();
 
+        // Compute structural SHA-256 digests once per unique ETYM_NODES node so
+        // unchanged descendant trees never need full expansion during diffing.
+        let node_hashes = compute_prev_node_hashes(prev)?;
+
         let mut prev_by_id: BTreeMap<String, PrevEntrySummary> = BTreeMap::new();
         let prev_count = prev.meta().counts.entries;
         for idx in 0..prev_count {
             let view = prev.entry_by_index(idx).ok_or_else(|| {
                 PackError::Archive(format!("missing previous pack entry at index {idx}"))
             })?;
-            let record = view.to_owned()?;
-            let entry_forms = prev
-                .forms_by_index(idx)
-                .ok_or_else(|| {
-                    PackError::Archive(format!("missing previous pack forms at index {idx}"))
-                })?
-                .to_owned()?;
-            let entry_etym = prev
-                .etymology_by_index(idx)
-                .ok_or_else(|| {
-                    PackError::Archive(format!("missing previous pack etymology at index {idx}"))
-                })?
-                .to_owned()?;
+            let record = view.record();
+            let entry_forms_view = prev.forms_by_index_result(idx)?;
+            let entry_forms = entry_forms_view.forms();
+            let entry_etym_view = prev.etymology_by_index_result(idx)?;
+            let entry_etym = entry_etym_view.etymology();
 
             let entry_sources: Vec<String> = record
                 .sources
                 .iter()
-                .map(|s| format_source_ref(s, prev))
+                .map(|&s| format_source_id(s, prev))
                 .collect();
             let gender_val = record.gender.as_ref().map(|g| format!("{:?}", g.value));
             let gender_sources = record
                 .gender
                 .as_ref()
-                .map(|g| vec![format_source_ref(&g.source, prev)])
+                .map(|g| vec![format_source_id(g.source, prev)])
                 .unwrap_or_default();
             let gender_sources_cmp = record
                 .gender
                 .as_ref()
-                .map(|g| vec![format_source_ref_comparable(&g.source, prev)])
+                .map(|g| vec![format_source_id_comparable(g.source, prev)])
                 .unwrap_or_default();
-            let class_val = record
-                .class
-                .as_ref()
-                .and_then(|c| prev.string(c.value))
-                .map(ToOwned::to_owned);
+            let class_val = record.class.as_ref().and_then(|c| prev.string(c.value));
             let class_sources = record
                 .class
                 .as_ref()
-                .map(|c| vec![format_source_ref(&c.source, prev)])
+                .map(|c| vec![format_source_id(c.source, prev)])
                 .unwrap_or_default();
             let class_sources_cmp = record
                 .class
                 .as_ref()
-                .map(|c| vec![format_source_ref_comparable(&c.source, prev)])
+                .map(|c| vec![format_source_id_comparable(c.source, prev)])
                 .unwrap_or_default();
-            let stems_val = record.stems.as_ref().map(|s| s.value.join(", "));
+            let stems_val = record.stems.as_ref().map(|s| {
+                s.value
+                    .iter()
+                    .map(|&id| prev.string(id).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
             let stems_sources = record
                 .stems
                 .as_ref()
-                .map(|s| vec![format_source_ref(&s.source, prev)])
+                .map(|s| vec![format_source_id(s.source, prev)])
                 .unwrap_or_default();
             let stems_sources_cmp = record
                 .stems
                 .as_ref()
-                .map(|s| vec![format_source_ref_comparable(&s.source, prev)])
+                .map(|s| vec![format_source_id_comparable(s.source, prev)])
                 .unwrap_or_default();
             let overrides_val: Vec<String> = record
                 .overrides
@@ -443,31 +444,30 @@ impl BuildReport {
             let override_sources: Vec<String> = record
                 .overrides
                 .iter()
-                .map(|ov| format_source_ref(&ov.source, prev))
+                .map(|ov| format_source_id(ov.source, prev))
                 .collect();
             let glosses: Vec<String> = record
                 .senses
                 .iter()
                 .flat_map(|s| {
                     s.glosses.iter().map(|g| {
-                        let glang = prev.string(g.lang).unwrap_or("");
-                        format!("{glang}:{}", g.text)
+                        let glang = prev.string(g.lang).unwrap_or_default();
+                        let gtext = prev.string(g.text).unwrap_or_default();
+                        format!("{glang}:{gtext}")
                     })
                 })
                 .collect();
             let gloss_sources: Vec<String> = record
                 .senses
                 .iter()
-                .flat_map(|s| s.glosses.iter().map(|g| format_source_ref(&g.source, prev)))
+                .flat_map(|s| s.glosses.iter().map(|g| format_source_id(g.source, prev)))
                 .collect();
 
             let mut forms_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in &entry_forms.rows {
-                let slot = prev.string(row.slot).unwrap_or("").to_owned();
-                forms_by_slot
-                    .entry(slot)
-                    .or_default()
-                    .push(row.form.clone());
+                let slot = prev.string(row.slot).unwrap_or_default();
+                let form = prev.string(row.form).unwrap_or_default();
+                forms_by_slot.entry(slot).or_default().push(form);
             }
             for vals in forms_by_slot.values_mut() {
                 vals.sort();
@@ -481,25 +481,34 @@ impl BuildReport {
             let etym_sources: Vec<String> = entry_etym
                 .links
                 .iter()
-                .map(|l| format_source_ref(&l.source, prev))
+                .map(|l| format_source_id(l.source, prev))
                 .collect();
-            let descendants: Vec<String> = entry_etym
-                .descendants
+            let root_hashes: Vec<&[u8; 32]> = entry_etym
+                .root_nodes
                 .iter()
-                .map(|d| format_packed_descendant(d, prev))
-                .collect();
-            let desc_sources: Vec<String> = entry_etym
-                .descendants
-                .iter()
-                .map(|d| format_source_ref(&d.source, prev))
-                .collect();
+                .map(|nid| {
+                    node_hashes.get(nid.0 as usize).ok_or_else(|| {
+                        PackError::Archive(format!(
+                            "ETYM root node id {} out of range ({})",
+                            nid.0,
+                            node_hashes.len()
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let descendants_digest = hash_root_list(root_hashes.into_iter());
 
-            let mut rune_keys = record.rune_keys.clone();
+            let mut rune_keys: Vec<String> = record
+                .rune_keys
+                .iter()
+                .filter_map(|&rk| prev.resolve_rune_key(rk).ok())
+                .collect();
             rune_keys.sort();
             prev_by_id.insert(
-                record.id.clone(),
+                view.id().to_owned(),
                 PrevEntrySummary {
-                    lemma: record.lemma.clone(),
+                    entry_idx: idx,
+                    lemma: view.lemma().to_owned(),
                     pos: format!("{:?}", record.pos),
                     gender: gender_val,
                     gender_sources,
@@ -517,9 +526,8 @@ impl BuildReport {
                     forms_by_slot,
                     etym_links,
                     etym_sources,
-                    descendants,
-                    desc_sources,
-                    review: format_review_record(&record.review, prev),
+                    descendants_digest,
+                    review: format_review_id(record.review, prev),
                     rune_keys,
                     sources: entry_sources,
                 },
@@ -768,22 +776,44 @@ impl BuildReport {
                 });
             }
 
-            let mut cur_desc = Vec::new();
-            let mut cur_desc_sources = Vec::new();
-            flatten_input_descendants(
-                &entry.etymology.descendants,
-                None,
-                &mut cur_desc,
-                &mut cur_desc_sources,
-            );
-            if prev_sum.descendants != cur_desc {
+            let cur_desc_digest = hash_input_roots(&entry.etymology.descendants);
+            if prev_sum.descendants_digest != cur_desc_digest {
+                let prev_etym_view = prev.etymology_by_index_result(prev_sum.entry_idx)?;
+                let (prev_tree, prev_truncated) =
+                    prev_etym_view.descendants_tree_bounded(MAX_REPORT_DESCENDANTS)?;
+                let mut prev_desc = Vec::new();
+                let mut prev_desc_sources = Vec::new();
+                flatten_resolved_descendants(
+                    &prev_tree,
+                    None,
+                    &mut prev_desc,
+                    &mut prev_desc_sources,
+                );
+                if prev_truncated {
+                    prev_desc.push("... (truncated)".to_owned());
+                }
+
+                let mut cur_desc = Vec::new();
+                let mut cur_desc_sources = Vec::new();
+                let mut cur_budget = MAX_REPORT_DESCENDANTS;
+                let cur_truncated = flatten_input_descendants_bounded(
+                    &entry.etymology.descendants,
+                    None,
+                    &mut cur_budget,
+                    &mut cur_desc,
+                    &mut cur_desc_sources,
+                );
+                if cur_truncated {
+                    cur_desc.push("... (truncated)".to_owned());
+                }
+
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
                     field: "etymology.descendants".to_owned(),
-                    old_value: prev_sum.descendants.join("; "),
+                    old_value: prev_desc.join("; "),
                     new_value: cur_desc.join("; "),
-                    old_sources: prev_sum.desc_sources.clone(),
+                    old_sources: prev_desc_sources,
                     new_sources: cur_desc_sources,
                 });
             }
@@ -1128,6 +1158,7 @@ fn write_curated_list(out: &mut String, heading: &str, items: &[CuratedDiffRecor
 }
 
 struct PrevEntrySummary {
+    entry_idx: u32,
     lemma: String,
     pos: String,
     gender: Option<String>,
@@ -1146,15 +1177,138 @@ struct PrevEntrySummary {
     forms_by_slot: BTreeMap<String, Vec<String>>,
     etym_links: Vec<String>,
     etym_sources: Vec<String>,
-    descendants: Vec<String>,
-    desc_sources: Vec<String>,
+    descendants_digest: [u8; 32],
     review: String,
     rune_keys: Vec<String>,
     sources: Vec<String>,
 }
 
-fn flatten_input_descendants(
+fn update_len_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_descendant_node<'a>(
+    lang: &str,
+    term: &str,
+    target_id: Option<&str>,
+    uncertain: bool,
+    children: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    update_len_str(&mut h, lang);
+    update_len_str(&mut h, term);
+    match target_id {
+        Some(tid) => {
+            h.update([1u8]);
+            update_len_str(&mut h, tid);
+        }
+        None => h.update([0u8]),
+    }
+    h.update([u8::from(uncertain)]);
+    h.update((children.len() as u64).to_le_bytes());
+    for c in children {
+        h.update(c);
+    }
+    h.finalize().into()
+}
+
+fn hash_root_list<'a>(roots: impl ExactSizeIterator<Item = &'a [u8; 32]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update((roots.len() as u64).to_le_bytes());
+    for r in roots {
+        h.update(r);
+    }
+    h.finalize().into()
+}
+
+fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
+    let count = pack.etym_node_count();
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity((count as usize).min(4096));
+    for i in 0..count {
+        let node = pack.etym_node(EtymNodeId(i))?;
+        let lang = pack.string_result(node.lang)?;
+        let term = pack.string_result(node.term)?;
+        let target_id = node
+            .target_id
+            .map(|sid| pack.string_result(sid))
+            .transpose()?;
+        let child_hashes: Vec<&[u8; 32]> = node
+            .children
+            .iter()
+            .map(|c| {
+                hashes.get(c.0 as usize).ok_or_else(|| {
+                    PackError::Archive(format!(
+                        "ETYM_NODES child id {} out of range for node {i}",
+                        c.0
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        hashes.push(hash_descendant_node(
+            &lang,
+            &term,
+            target_id.as_deref(),
+            node.uncertain,
+            child_hashes.into_iter(),
+        ));
+    }
+    Ok(hashes)
+}
+
+fn hash_input_node(node: &DescendantInput) -> [u8; 32] {
+    let child_hashes: Vec<[u8; 32]> = node.children.iter().map(hash_input_node).collect();
+    hash_descendant_node(
+        &node.lang,
+        &node.term,
+        node.target_id.as_deref(),
+        node.uncertain,
+        child_hashes.iter(),
+    )
+}
+
+fn hash_input_roots(roots: &[DescendantInput]) -> [u8; 32] {
+    let hashes: Vec<[u8; 32]> = roots.iter().map(hash_input_node).collect();
+    hash_root_list(hashes.iter())
+}
+
+fn flatten_input_descendants_bounded(
     nodes: &[DescendantInput],
+    parent_idx: Option<usize>,
+    remaining: &mut usize,
+    out_vals: &mut Vec<String>,
+    out_sources: &mut Vec<String>,
+) -> bool {
+    for node in nodes {
+        if *remaining == 0 {
+            return true;
+        }
+        *remaining -= 1;
+        let my_idx = out_vals.len();
+        out_vals.push(format!(
+            "{:?}:{}:{}:{}:{}",
+            parent_idx,
+            node.lang,
+            node.term,
+            node.target_id.as_deref().unwrap_or(""),
+            node.uncertain
+        ));
+        out_sources.push(format_source_input(&node.source));
+        if flatten_input_descendants_bounded(
+            &node.children,
+            Some(my_idx),
+            remaining,
+            out_vals,
+            out_sources,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn flatten_resolved_descendants(
+    nodes: &[ResolvedDescendant],
     parent_idx: Option<usize>,
     out_vals: &mut Vec<String>,
     out_sources: &mut Vec<String>,
@@ -1169,33 +1323,20 @@ fn flatten_input_descendants(
             node.target_id.as_deref().unwrap_or(""),
             node.uncertain
         ));
-        out_sources.push(format_source_input(&node.source));
-        flatten_input_descendants(&node.children, Some(my_idx), out_vals, out_sources);
+        out_sources.push(format_resolved_source(&node.source));
+        flatten_resolved_descendants(&node.children, Some(my_idx), out_vals, out_sources);
     }
 }
 
-fn format_packed_descendant(node: &DescendantNode, pack: &Pack) -> String {
-    let lang = pack.string(node.lang).unwrap_or("");
-    format!(
-        "{:?}:{}:{}:{}:{}",
-        node.parent_index,
-        lang,
-        node.term,
-        node.target_id.as_deref().unwrap_or(""),
-        node.uncertain
-    )
-}
-
 fn format_packed_link(link: &EtymologyLink, pack: &Pack) -> String {
-    let lang = pack.string(link.lang).unwrap_or("");
-    format!(
-        "{:?}:{}:{}:{}:{}",
-        link.relation,
-        lang,
-        link.term.as_deref().unwrap_or(""),
-        link.gloss.as_deref().unwrap_or(""),
-        link.target_id.as_deref().unwrap_or("")
-    )
+    let lang = pack.string(link.lang).unwrap_or_default();
+    let term = link.term.and_then(|s| pack.string(s)).unwrap_or_default();
+    let gloss = link.gloss.and_then(|s| pack.string(s)).unwrap_or_default();
+    let target = link
+        .target_id
+        .and_then(|s| pack.string(s))
+        .unwrap_or_default();
+    format!("{:?}:{lang}:{term}:{gloss}:{target}", link.relation)
 }
 
 fn format_input_link(link: &EtymologyLinkInput) -> String {
@@ -1210,8 +1351,9 @@ fn format_input_link(link: &EtymologyLinkInput) -> String {
 }
 
 fn format_packed_override(ov: &FormOverride, pack: &Pack) -> String {
-    let slot = pack.string(ov.slot).unwrap_or("");
-    format!("{:?}:{slot}:{}", ov.kind, ov.form.as_deref().unwrap_or(""))
+    let slot = pack.string(ov.slot).unwrap_or_default();
+    let form = ov.form.and_then(|s| pack.string(s)).unwrap_or_default();
+    format!("{:?}:{slot}:{form}", ov.kind)
 }
 
 fn format_input_override(ov: &FormOverrideInput) -> String {
@@ -1223,13 +1365,16 @@ fn format_input_override(ov: &FormOverrideInput) -> String {
     )
 }
 
-fn format_review_record(rev: &ReviewRecord, pack: &Pack) -> String {
-    format!(
-        "{}:{}:{}",
-        review_status_str(rev.status),
-        rev.by.and_then(|id| pack.string(id)).unwrap_or(""),
-        rev.date.as_deref().unwrap_or("")
-    )
+fn format_review_id(rev_id: ReviewId, pack: &Pack) -> String {
+    match pack.resolve_review_id(rev_id) {
+        Ok(rev) => format!(
+            "{}:{}:{}",
+            review_status_str(rev.status),
+            rev.by.as_deref().unwrap_or(""),
+            rev.date.as_deref().unwrap_or("")
+        ),
+        Err(_) => String::new(),
+    }
 }
 
 fn format_review_input(rev: &ReviewInput) -> String {
@@ -1267,17 +1412,22 @@ fn format_source_input_comparable(src: &SourceInput) -> String {
     }
 }
 
-fn format_source_ref_comparable(src: &SourceRef, pack: &Pack) -> String {
+fn format_resolved_source(src: &ResolvedSource) -> String {
     match src {
-        SourceRef::Wiktionary(w) => format!("enwiktionary:{}", w.page),
-        SourceRef::Work(w) => {
-            let work = pack.string(w.work).unwrap_or("");
-            format!("work:{work}:{}", w.locator)
-        }
-        SourceRef::Inscription(i) => {
-            let id = pack.string(i.inscription).unwrap_or("");
-            format!("inscription:{id}")
-        }
+        ResolvedSource::Wiktionary {
+            page, dump_date, ..
+        } => format!("enwiktionary:{dump_date}:{page}"),
+        ResolvedSource::Work { work, locator } => format!("work:{work}:{locator}"),
+        ResolvedSource::Inscription { inscription } => format!("inscription:{inscription}"),
+    }
+}
+
+fn format_source_id_comparable(src: SourceId, pack: &Pack) -> String {
+    match pack.resolve_source_id(src) {
+        Ok(ResolvedSource::Wiktionary { page, .. }) => format!("enwiktionary:{page}"),
+        Ok(ResolvedSource::Work { work, locator }) => format!("work:{work}:{locator}"),
+        Ok(ResolvedSource::Inscription { inscription }) => format!("inscription:{inscription}"),
+        Err(_) => String::new(),
     }
 }
 
@@ -1313,18 +1463,9 @@ fn decode_old_runes_from_keys(
     }
 }
 
-fn format_source_ref(src: &SourceRef, pack: &Pack) -> String {
-    match src {
-        SourceRef::Wiktionary(w) => {
-            format!("enwiktionary:{}:{}", w.dump_date, w.page)
-        }
-        SourceRef::Work(w) => {
-            let work = pack.string(w.work).unwrap_or("");
-            format!("work:{work}:{}", w.locator)
-        }
-        SourceRef::Inscription(i) => {
-            let id = pack.string(i.inscription).unwrap_or("");
-            format!("inscription:{id}")
-        }
+fn format_source_id(src: SourceId, pack: &Pack) -> String {
+    match pack.resolve_source_id(src) {
+        Ok(resolved) => format_resolved_source(&resolved),
+        Err(_) => String::new(),
     }
 }

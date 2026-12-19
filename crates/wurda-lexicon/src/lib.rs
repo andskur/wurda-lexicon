@@ -17,6 +17,7 @@ pub mod pack;
 pub mod record_codec;
 pub mod search;
 
+pub use blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 pub use error::PackError;
 pub use etymology::{
     EtymologyStep, EtymologyWalk, MAX_DESCENDANT_TREE_DEPTH, MAX_ETYMOLOGY_WALK_DEPTH,
@@ -32,12 +33,12 @@ pub use manifest::{
     ManifestPack, ReleaseManifest, ReleasePublicKey, VerifiedManifest, sha256_hex,
 };
 pub use model::{
-    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymologyLink,
-    EtymologyRelation, Fact, FormHit, FormOrigin, FormOverride, FormRow, Gender, Gloss, HitKind,
-    InscriptionSource, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackMeta,
-    PackSource, Pos, Position, RedirectRecord, RedirectTarget, RedirectsSection, Resolution,
-    ReviewRecord, ReviewStatus, Sense, SourceRef, StringId, WiktionaryForm, WiktionarySource,
-    WorkSource,
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EntryRef, EtymNodeId,
+    EtymologyLink, EtymologyRelation, Fact, FormHit, FormOrigin, FormOverride, FormRow, Gender,
+    Gloss, HitKind, InscriptionSource, NameData, NameKind, NamesSection, OverrideKind, PackCounts,
+    PackMeta, PackSource, Pos, Position, RedirectRecord, RedirectTarget, RedirectsSection,
+    Resolution, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef,
+    StringId, WiktionaryForm, WiktionarySource, WorkSource,
 };
 pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
 pub use search::{
