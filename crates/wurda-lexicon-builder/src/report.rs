@@ -483,12 +483,20 @@ impl BuildReport {
                 .iter()
                 .map(|l| format_source_id(l.source, prev))
                 .collect();
-            let descendants_digest = hash_root_list(
-                entry_etym
-                    .root_nodes
-                    .iter()
-                    .map(|nid| &node_hashes[nid.0 as usize]),
-            );
+            let root_hashes: Vec<&[u8; 32]> = entry_etym
+                .root_nodes
+                .iter()
+                .map(|nid| {
+                    node_hashes.get(nid.0 as usize).ok_or_else(|| {
+                        PackError::Archive(format!(
+                            "ETYM root node id {} out of range ({})",
+                            nid.0,
+                            node_hashes.len()
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let descendants_digest = hash_root_list(root_hashes.into_iter());
 
             let mut rune_keys: Vec<String> = record
                 .rune_keys
@@ -1216,7 +1224,7 @@ fn hash_root_list<'a>(roots: impl ExactSizeIterator<Item = &'a [u8; 32]>) -> [u8
 
 fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
     let count = pack.etym_node_count();
-    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(count as usize);
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity((count as usize).min(4096));
     for i in 0..count {
         let node = pack.etym_node(EtymNodeId(i))?;
         let lang = pack.string_result(node.lang)?;
@@ -1228,8 +1236,15 @@ fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
         let child_hashes: Vec<&[u8; 32]> = node
             .children
             .iter()
-            .map(|c| &hashes[c.0 as usize])
-            .collect();
+            .map(|c| {
+                hashes.get(c.0 as usize).ok_or_else(|| {
+                    PackError::Archive(format!(
+                        "ETYM_NODES child id {} out of range for node {i}",
+                        c.0
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
         hashes.push(hash_descendant_node(
             &lang,
             &term,

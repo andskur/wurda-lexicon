@@ -1492,3 +1492,111 @@ fn verify_rejects_deep_dag_descendant_count_mismatch_and_forged_postings_len() {
         .expect_err("forged uncompressed_len must fail open without OOM/panic");
     assert_eq!(err.code(), "pack_archive");
 }
+
+fn rewrite_section_bytes(pack_bytes: &[u8], kind: SectionKind, new_payload: &[u8]) -> Vec<u8> {
+    let header = PackHeader::decode(pack_bytes).expect("header");
+    let count = header.section_count as usize;
+    let table_end = HEADER_SIZE + count * SECTION_ENTRY_SIZE;
+    let mut entries = Vec::with_capacity(count);
+    let mut payloads = Vec::with_capacity(count);
+    for i in 0..count {
+        let dir_off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+        let entry = SectionEntry::decode(
+            &pack_bytes[dir_off..dir_off + SECTION_ENTRY_SIZE],
+            table_end,
+            pack_bytes.len(),
+        )
+        .expect("section entry");
+        let range = entry.byte_range().expect("section range");
+        let data = if entry.kind == Some(kind) {
+            new_payload.to_vec()
+        } else {
+            pack_bytes[range].to_vec()
+        };
+        entries.push(entry);
+        payloads.push(data);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&pack_bytes[..table_end]);
+    for (i, (mut entry, data)) in entries.into_iter().zip(payloads).enumerate() {
+        let aligned = align_up_16(out.len());
+        out.resize(aligned, 0);
+        let offset = out.len() as u64;
+        out.extend_from_slice(&data);
+        entry.offset = offset;
+        entry.length = data.len() as u64;
+        entry.sha256 = Sha256::digest(&data).into();
+        let dir_off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+        out[dir_off..dir_off + SECTION_ENTRY_SIZE].copy_from_slice(&entry.encode());
+    }
+    out
+}
+
+#[test]
+fn rejects_offset_table_bombs_and_unverified_diff_out_of_range_root() {
+    use wurda_lexicon::EtymNodeId;
+    use wurda_lexicon::record_codec::encode_etym_record;
+    use wurda_lexicon_builder::BuildReport;
+    use wurda_lexicon_builder::block_writer::compress_block_section;
+
+    let base_bytes = PackWriter::write(&sample_pack_input()).expect("write sample");
+
+    // 1. Compressed SOURCES offset-table bomb: count = 200_000 with zero offsets.
+    let mut sources_raw = Vec::new();
+    sources_raw.extend_from_slice(&200_000u32.to_le_bytes());
+    sources_raw.resize(4 + 200_001 * 4, 0);
+    let sources_comp = compress_block_section(&sources_raw).expect("compress sources bomb");
+    let bomb_sources = rewrite_section_bytes(&base_bytes, SectionKind::Sources, &sources_comp);
+    let err = Pack::open(Arc::from(bomb_sources))
+        .expect_err("SOURCES offset-table bomb must fail open without large allocation");
+    assert_eq!(err.code(), "pack_archive");
+
+    // 2. Compressed ETYM_NODES offset-table bomb: count = 50_000, stride = 32, zero offsets.
+    let mut nodes_raw = Vec::new();
+    nodes_raw.extend_from_slice(&50_000u32.to_le_bytes());
+    nodes_raw.extend_from_slice(&32u32.to_le_bytes());
+    let chunk_count = 50_000u32.div_ceil(32) as usize;
+    nodes_raw.resize(8 + (chunk_count + 1) * 4, 0);
+    let nodes_comp = compress_block_section(&nodes_raw).expect("compress etym_nodes bomb");
+    let bomb_nodes = rewrite_section_bytes(&base_bytes, SectionKind::EtymNodes, &nodes_comp);
+    let err = Pack::open(Arc::from(bomb_nodes))
+        .expect_err("ETYM_NODES offset-table bomb must fail open without large allocation");
+    assert_eq!(err.code(), "pack_archive");
+
+    // 3. Unverified pack with an out-of-range ETYM root_node ID must return Err from compute_diff.
+    let base_pack = Pack::open(Arc::from(base_bytes.clone())).expect("open sample");
+    let entry_count = base_pack.meta().counts.entries;
+    let mut etym_blobs = Vec::with_capacity(entry_count as usize);
+    for idx in 0..entry_count {
+        let mut rec = base_pack
+            .etymology_by_index_result(idx)
+            .expect("etym view")
+            .etymology()
+            .clone();
+        if idx == 0 {
+            rec.root_nodes = vec![EtymNodeId(base_pack.etym_node_count() + 10)];
+        }
+        let blob = encode_etym_record(&rec).expect("encode etym");
+        etym_blobs.push(blob);
+    }
+    let mut etym_raw = Vec::new();
+    etym_raw.extend_from_slice(&entry_count.to_le_bytes());
+    let mut offset = 0u32;
+    etym_raw.extend_from_slice(&offset.to_le_bytes());
+    for blob in &etym_blobs {
+        offset += blob.len() as u32;
+        etym_raw.extend_from_slice(&offset.to_le_bytes());
+    }
+    for blob in &etym_blobs {
+        etym_raw.extend_from_slice(blob);
+    }
+    let etym_comp = compress_block_section(&etym_raw).expect("compress patched etym");
+    let bad_etym_bytes = rewrite_section_bytes(&base_bytes, SectionKind::Etym, &etym_comp);
+    let bad_pack = Pack::open(Arc::from(bad_etym_bytes)).expect("open unverified bad etym pack");
+    let mut report = BuildReport::default();
+    let err = report
+        .compute_diff(&[], &BTreeMap::new(), &[], Some(&bad_pack), None)
+        .expect_err("compute_diff on unverified out-of-range root must return Err");
+    assert_eq!(err.code(), "pack_archive");
+}

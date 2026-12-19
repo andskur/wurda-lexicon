@@ -155,7 +155,7 @@ impl Pack {
         let open_chunked = |kind: SectionKind, stride: u32| -> Result<TableBacking, PackError> {
             let backing = build_backing(kind)?;
             let reader = SectionReader::new(&bytes, kind.as_u32(), &backing, &cache);
-            let (count, data_start, offsets) = read_chunked_offsets(&reader, stride)?;
+            let (count, data_start, offsets) = read_chunked_offsets(&reader, stride, bytes.len())?;
             Ok(TableBacking {
                 kind: kind.as_u32(),
                 backing,
@@ -168,7 +168,7 @@ impl Pack {
         let open_indexed = |kind: SectionKind| -> Result<TableBacking, PackError> {
             let backing = build_backing(kind)?;
             let reader = SectionReader::new(&bytes, kind.as_u32(), &backing, &cache);
-            let (count, data_start, offsets) = read_indexed_offsets(&reader)?;
+            let (count, data_start, offsets) = read_indexed_offsets(&reader, bytes.len())?;
             Ok(TableBacking {
                 kind: kind.as_u32(),
                 backing,
@@ -320,8 +320,9 @@ impl Pack {
         })?;
 
         let mut etym_node_count = 0u32;
-        let mut subtree_size: Vec<u64> = Vec::with_capacity(inner.etym_nodes.count as usize);
-        let mut subtree_height: Vec<u32> = Vec::with_capacity(inner.etym_nodes.count as usize);
+        let prealloc = (inner.etym_nodes.count as usize).min(4096);
+        let mut subtree_size: Vec<u64> = Vec::with_capacity(prealloc);
+        let mut subtree_height: Vec<u32> = Vec::with_capacity(prealloc);
         with_flat(
             &inner.etym_nodes.backing,
             inner.etym_nodes.kind,

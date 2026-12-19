@@ -176,6 +176,7 @@ fn chunk_header(
 pub fn read_chunked_offsets(
     reader: &SectionReader<'_>,
     expected_stride: u32,
+    max_bytes: usize,
 ) -> Result<(u32, usize, Vec<u32>), PackError> {
     if reader.uncompressed_len() < 12 {
         return Err(arch_err("truncated chunked section header"));
@@ -185,6 +186,9 @@ pub fn read_chunked_offsets(
     if stride != expected_stride || stride == 0 {
         return Err(arch_err("invalid chunk stride"));
     }
+    if count as usize > max_bytes {
+        return Err(arch_err("chunked item count exceeds pack size"));
+    }
     let chunk_count = count.div_ceil(stride) as usize;
     let offsets_count = chunk_count
         .checked_add(1)
@@ -192,18 +196,24 @@ pub fn read_chunked_offsets(
     let offsets_bytes = offsets_count
         .checked_mul(4)
         .ok_or_else(|| arch_err("chunk offset table overflow"))?;
+    if offsets_bytes > max_bytes {
+        return Err(arch_err("chunk offset table exceeds pack size"));
+    }
     let data_start = 8usize
         .checked_add(offsets_bytes)
         .ok_or_else(|| arch_err("chunk data start overflow"))?;
     if data_start > reader.uncompressed_len() {
         return Err(arch_err("truncated chunk offset table"));
     }
+    let data_len = reader.uncompressed_len() - data_start;
+    if data_len < count as usize {
+        return Err(arch_err("chunked section payload shorter than item count"));
+    }
     let raw = reader.read_range(8, data_start)?;
     let mut offsets = Vec::with_capacity(offsets_count);
     for chunk in raw.as_chunks::<4>().0 {
         offsets.push(u32::from_le_bytes(*chunk));
     }
-    let data_len = reader.uncompressed_len() - data_start;
     if offsets[0] != 0 {
         return Err(arch_err("first chunk offset must be zero"));
     }
@@ -416,29 +426,39 @@ fn indexed_header(reader: &SectionReader<'_>) -> Result<(u32, usize), PackError>
 /// Reads and validates an offset-indexed section header and offset table into memory.
 pub fn read_indexed_offsets(
     reader: &SectionReader<'_>,
+    max_bytes: usize,
 ) -> Result<(u32, usize, Vec<u32>), PackError> {
     if reader.uncompressed_len() < 8 {
         return Err(arch_err("truncated indexed section header"));
     }
     let count = reader.read_u32_le(0)?;
+    if count as usize > max_bytes {
+        return Err(arch_err("indexed item count exceeds pack size"));
+    }
     let offsets_count = (count as usize)
         .checked_add(1)
         .ok_or_else(|| arch_err("indexed offset table overflow"))?;
     let offsets_bytes = offsets_count
         .checked_mul(4)
         .ok_or_else(|| arch_err("indexed offset table overflow"))?;
+    if offsets_bytes > max_bytes {
+        return Err(arch_err("indexed offset table exceeds pack size"));
+    }
     let data_start = 4usize
         .checked_add(offsets_bytes)
         .ok_or_else(|| arch_err("indexed data start overflow"))?;
     if data_start > reader.uncompressed_len() {
         return Err(arch_err("truncated indexed offset table"));
     }
+    let data_len = reader.uncompressed_len() - data_start;
+    if data_len < count as usize {
+        return Err(arch_err("indexed section payload shorter than item count"));
+    }
     let raw = reader.read_range(4, data_start)?;
     let mut offsets = Vec::with_capacity(offsets_count);
     for chunk in raw.as_chunks::<4>().0 {
         offsets.push(u32::from_le_bytes(*chunk));
     }
-    let data_len = reader.uncompressed_len() - data_start;
     if offsets[0] != 0 {
         return Err(arch_err("first indexed offset must be zero"));
     }
