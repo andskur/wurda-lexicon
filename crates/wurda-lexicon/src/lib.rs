@@ -5,6 +5,8 @@
 
 #[doc(hidden)]
 pub mod blocks;
+#[doc(hidden)]
+pub mod codec;
 pub mod error;
 pub mod etymology;
 pub mod format;

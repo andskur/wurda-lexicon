@@ -311,6 +311,11 @@ pub fn decode_varint_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, PackEr
         if shift == 28 && (byte & 0x7f) > 0x0f {
             return Err(PackError::Archive("varint u32 overflow".to_owned()));
         }
+        if shift > 0 && byte == 0 {
+            return Err(PackError::Archive(
+                "non-canonical overlong varint".to_owned(),
+            ));
+        }
         result |= low << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
