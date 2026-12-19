@@ -448,6 +448,11 @@ impl Pack {
         &self.inner.sections
     }
 
+    /// Returns all historical redirect and retirement records in sorted `old_id` order.
+    pub fn redirects(&self) -> &[RedirectRecord] {
+        &self.inner.redirects
+    }
+
     /// Returns the total number of active entries in `ENTRIES`.
     pub fn entry_count(&self) -> u32 {
         self.inner.entries.count

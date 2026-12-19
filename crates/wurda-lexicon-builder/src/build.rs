@@ -40,6 +40,9 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
 };
 
+/// Maximum allowed size in bytes for a generated `.wpk` lexicon pack (5,000,000 bytes).
+pub const MAX_PACK_BYTES: usize = 5_000_000;
+
 /// Errors returned by the builder pipeline.
 #[derive(Debug, Error)]
 pub enum BuildError {
@@ -83,6 +86,15 @@ pub enum BuildError {
     #[error("invalid build request: {0}")]
     InvalidRequest(String),
 
+    /// Generated `.wpk` pack exceeded the 5,000,000-byte size budget.
+    #[error("generated pack size {actual} bytes exceeds maximum budget of {max} bytes")]
+    PackTooLarge {
+        /// Measured `.wpk` byte length.
+        actual: usize,
+        /// Maximum allowed `.wpk` byte length.
+        max: usize,
+    },
+
     /// Release build stopped due to validation, form difference, morphology, spelling, or lifecycle errors.
     #[error("release build blocked with {} diagnostic error(s): {:?}", .0.errors.len(), .0.error_counts)]
     ReleaseBlocked(Box<BuildReport>),
@@ -94,6 +106,7 @@ impl BuildError {
         match self {
             Self::Extract(ExtractError::HashMismatch { .. }) => "extract_hash",
             Self::Curated(err) => err.code(),
+            Self::PackTooLarge { .. } => "pack_too_large",
             Self::ReleaseBlocked(report) => report
                 .errors
                 .first()
@@ -523,6 +536,12 @@ pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
+    if pack_arc.len() > MAX_PACK_BYTES {
+        return Err(BuildError::PackTooLarge {
+            actual: pack_arc.len(),
+            max: MAX_PACK_BYTES,
+        });
+    }
     write_atomic(&pack_path, &pack_arc)?;
     let pack_sha256 = sha256_hex(&pack_arc);
 
