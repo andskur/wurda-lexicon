@@ -1,23 +1,32 @@
-//! Deterministic binary pack writer for Wurda lexicon packs.
+//! Deterministic Format 2.0 binary pack writer for Wurda lexicon packs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rkyv::rancor::Error as RkyvError;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use wurda_lexicon::blocks::SECTION_FLAG_BLOCK_COMPRESSED;
+use wurda_lexicon::codec::{
+    ETYM_NODE_CHUNK_STRIDE, STRING_CHUNK_STRIDE, encode_chunked_blobs, encode_delta_postings,
+    encode_names_section, encode_redirects_section, encode_reviews_section, encode_source_record,
+    split_rune_key,
+};
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
-    SectionKind, align_up_16, encode_indexed_blobs, encode_postings, encode_string_table,
-    fold_term,
+    SectionKind, align_up_16, encode_indexed_blobs, fold_term,
+};
+use wurda_lexicon::record_codec::{
+    encode_entry_record, encode_etym_node, encode_etym_record, encode_forms_record,
 };
 use wurda_lexicon::{
-    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymologyLink,
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymNodeId, EtymologyLink,
     EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, InscriptionSource,
     LEMMA_POSTING_SLOT, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackError,
-    PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord, RedirectsSection,
-    ReviewRecord, ReviewStatus, Sense, SourceRef, StringId, WiktionaryForm, WiktionarySource,
-    WorkSource,
+    PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord, ReviewId, ReviewRecord,
+    ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef, StringId, WiktionaryForm,
+    WiktionarySource, WorkSource,
 };
+
+use crate::block_writer::compress_block_section;
 
 /// Errors produced when validating and writing a lexicon pack.
 #[derive(Debug, Error)]
@@ -38,10 +47,6 @@ pub enum WriterError {
         /// Human-readable validation failure reason.
         reason: String,
     },
-
-    /// Failed to serialize a record with rkyv.
-    #[error("rkyv serialization failed: {0}")]
-    Rkyv(String),
 
     /// Failed to serialize metadata with postcard.
     #[error("postcard serialization failed: {0}")]
@@ -305,29 +310,42 @@ pub struct PackInput {
 }
 
 #[derive(Default)]
-struct StringInterner {
-    map: BTreeMap<String, StringId>,
-    list: Vec<String>,
+struct Interners {
+    str_map: HashMap<String, StringId>,
+    strings: Vec<Vec<u8>>,
+    src_map: HashMap<SourceRef, SourceId>,
+    sources: Vec<SourceRef>,
+    rev_map: HashMap<ReviewRecord, ReviewId>,
+    reviews: Vec<ReviewRecord>,
+    node_map: HashMap<DescendantNode, EtymNodeId>,
+    nodes: Vec<DescendantNode>,
 }
 
-impl StringInterner {
-    fn intern(&mut self, value: &str) -> Result<StringId, WriterError> {
-        if let Some(&id) = self.map.get(value) {
+impl Interners {
+    fn intern_str(&mut self, value: &str) -> Result<StringId, WriterError> {
+        if let Some(&id) = self.str_map.get(value) {
             return Ok(id);
         }
-        let idx = u32::try_from(self.list.len()).map_err(|_| WriterError::InvalidEntry {
+        let idx = u32::try_from(self.strings.len()).map_err(|_| WriterError::InvalidEntry {
             id: String::new(),
             reason: "string table exceeded u32 capacity".to_owned(),
         })?;
         let id = StringId(idx);
-        let owned = value.to_owned();
-        self.list.push(owned.clone());
-        self.map.insert(owned, id);
+        self.strings.push(value.as_bytes().to_vec());
+        self.str_map.insert(value.to_owned(), id);
         Ok(id)
     }
 
-    fn intern_source(&mut self, src: &SourceInput) -> Result<SourceRef, WriterError> {
-        Ok(match src {
+    fn intern_rune_key(&mut self, key: &str) -> Result<RuneKeyRef, WriterError> {
+        let (prefix, body) = split_rune_key(key);
+        Ok(RuneKeyRef {
+            prefix: self.intern_str(prefix)?,
+            body: self.intern_str(body)?,
+        })
+    }
+
+    fn intern_source(&mut self, src: &SourceInput) -> Result<SourceId, WriterError> {
+        let compact = match src {
             SourceInput::Wiktionary {
                 page,
                 url,
@@ -340,9 +358,9 @@ impl StringInterner {
                     });
                 }
                 SourceRef::Wiktionary(WiktionarySource {
-                    page: page.clone(),
-                    url: url.clone(),
-                    dump_date: dump_date.clone(),
+                    page: self.intern_str(page)?,
+                    url: self.intern_str(url)?,
+                    dump_date: self.intern_str(dump_date)?,
                 })
             }
             SourceInput::Work { work, locator } => {
@@ -353,8 +371,8 @@ impl StringInterner {
                     });
                 }
                 SourceRef::Work(WorkSource {
-                    work: self.intern(work)?,
-                    locator: locator.clone(),
+                    work: self.intern_str(work)?,
+                    locator: self.intern_str(locator)?,
                 })
             }
             SourceInput::Inscription { inscription } => {
@@ -365,26 +383,125 @@ impl StringInterner {
                     });
                 }
                 SourceRef::Inscription(InscriptionSource {
-                    inscription: self.intern(inscription)?,
+                    inscription: self.intern_str(inscription)?,
                 })
             }
-        })
+        };
+        if let Some(&id) = self.src_map.get(&compact) {
+            return Ok(id);
+        }
+        let idx = u32::try_from(self.sources.len()).map_err(|_| WriterError::InvalidEntry {
+            id: String::new(),
+            reason: "sources table exceeded u32 capacity".to_owned(),
+        })?;
+        let id = SourceId(idx);
+        self.sources.push(compact);
+        self.src_map.insert(compact, id);
+        Ok(id)
     }
 
-    fn intern_review(&mut self, rev: &ReviewInput) -> Result<ReviewRecord, WriterError> {
-        Ok(ReviewRecord {
+    fn intern_review(&mut self, rev: &ReviewInput) -> Result<ReviewId, WriterError> {
+        let compact = ReviewRecord {
             status: rev.status,
-            by: rev.by.as_deref().map(|b| self.intern(b)).transpose()?,
-            date: rev.date.clone(),
-        })
+            by: rev.by.as_deref().map(|b| self.intern_str(b)).transpose()?,
+            date: rev
+                .date
+                .as_deref()
+                .map(|d| self.intern_str(d))
+                .transpose()?,
+        };
+        if let Some(&id) = self.rev_map.get(&compact) {
+            return Ok(id);
+        }
+        let idx = u32::try_from(self.reviews.len()).map_err(|_| WriterError::InvalidEntry {
+            id: String::new(),
+            reason: "reviews table exceeded u32 capacity".to_owned(),
+        })?;
+        let id = ReviewId(idx);
+        self.reviews.push(compact);
+        self.rev_map.insert(compact, id);
+        Ok(id)
+    }
+
+    /// Interns a descendant subtree deterministically in post-order (children before parents).
+    /// Returns `(node_id, total_expanded_nodes_in_subtree)`.
+    fn intern_descendant_postorder(
+        &mut self,
+        root: &DescendantInput,
+        entry_first_source: SourceId,
+    ) -> Result<(EtymNodeId, u32), WriterError> {
+        enum Frame<'a> {
+            Enter(&'a DescendantInput),
+            Exit(&'a DescendantInput, usize),
+        }
+
+        let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root)];
+        let mut child_ids: Vec<EtymNodeId> = Vec::new();
+        let mut expanded = 0u32;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(node) => {
+                    let base = child_ids.len();
+                    stack.push(Frame::Exit(node, base));
+                    for child in node.children.iter().rev() {
+                        stack.push(Frame::Enter(child));
+                    }
+                }
+                Frame::Exit(node, base) => {
+                    let children = child_ids.split_off(base);
+                    let node_src = self.intern_source(&node.source)?;
+                    let own_source = if node_src == entry_first_source {
+                        None
+                    } else {
+                        Some(node_src)
+                    };
+                    let compact = DescendantNode {
+                        lang: self.intern_str(&node.lang)?,
+                        term: self.intern_str(&node.term)?,
+                        target_id: node
+                            .target_id
+                            .as_deref()
+                            .map(|t| self.intern_str(t))
+                            .transpose()?,
+                        uncertain: node.uncertain,
+                        own_source,
+                        review: self.intern_review(&node.review)?,
+                        children,
+                    };
+                    let id = if let Some(&existing) = self.node_map.get(&compact) {
+                        existing
+                    } else {
+                        let idx = u32::try_from(self.nodes.len()).map_err(|_| {
+                            WriterError::InvalidEntry {
+                                id: String::new(),
+                                reason: "ETYM_NODES exceeded u32 capacity".to_owned(),
+                            }
+                        })?;
+                        let nid = EtymNodeId(idx);
+                        self.nodes.push(compact.clone());
+                        self.node_map.insert(compact, nid);
+                        nid
+                    };
+                    child_ids.push(id);
+                    expanded = expanded.saturating_add(1);
+                }
+            }
+        }
+
+        let root_id = child_ids.pop().ok_or_else(|| WriterError::InvalidEntry {
+            id: String::new(),
+            reason: "post-order descendant interning produced no root node".to_owned(),
+        })?;
+        Ok((root_id, expanded))
     }
 }
 
-/// Serializes [`PackInput`] into the binary `WURDAPK\0` pack format.
+/// Serializes [`PackInput`] into the deterministic Format 2.0 `WURDAPK\0` pack format.
 pub struct PackWriter;
 
 impl PackWriter {
-    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer.
+    /// Builds a deterministic, 16-byte section-aligned Format 2.0 lexicon pack buffer.
     pub fn write(input: &PackInput) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -430,7 +547,40 @@ impl PackWriter {
             }
         }
 
-        let mut interner = StringInterner::default();
+        let mut interners = Interners::default();
+
+        // Pass 1 (locality): intern hot search and index fields first in entry ID order
+        // so common lookups hit a small set of cached STRINGS blocks.
+        for entry in &sorted_entries {
+            let _ = interners.intern_str(&entry.lang)?;
+            let _ = interners.intern_str(&entry.id)?;
+            let _ = interners.intern_str(&entry.lemma)?;
+            if let Some(c) = &entry.class {
+                let _ = interners.intern_str(&c.value)?;
+            }
+            for s in &entry.senses {
+                let _ = interners.intern_str(&s.id)?;
+                for g in &s.glosses {
+                    let _ = interners.intern_str(&g.lang)?;
+                    let _ = interners.intern_str(&g.text)?;
+                }
+                for t in &s.tags {
+                    let _ = interners.intern_str(t)?;
+                }
+            }
+            for rk in &entry.rune_keys {
+                let (prefix, _) = split_rune_key(rk);
+                let _ = interners.intern_str(prefix)?;
+            }
+            for f in &entry.forms {
+                let _ = interners.intern_str(&f.slot)?;
+                for rk in &f.rune_keys {
+                    let (prefix, _) = split_rune_key(rk);
+                    let _ = interners.intern_str(prefix)?;
+                }
+            }
+        }
+
         let mut entry_blobs = Vec::with_capacity(sorted_entries.len());
         let mut form_blobs = Vec::with_capacity(sorted_entries.len());
         let mut etym_blobs = Vec::with_capacity(sorted_entries.len());
@@ -459,6 +609,7 @@ impl PackWriter {
             ..PackCounts::default()
         };
 
+        // Pass 2: convert records, intern remaining strings/sources/reviews/nodes, build postings.
         for (idx, entry) in sorted_entries.iter().enumerate() {
             let entry_idx = idx as u32;
             id_fst_entries.push((entry.id.clone(), u64::from(entry_idx)));
@@ -517,43 +668,61 @@ impl PackWriter {
                 }
             }
 
-            let record = convert_entry(&mut interner, entry)?;
-            entry_blobs.push(serialize_rkyv(&record)?);
+            let record = convert_entry(&mut interners, entry)?;
+            let entry_first_source = record.sources[0];
+            entry_blobs.push(encode_entry_record(&record)?);
 
             let forms = convert_forms(
-                &mut interner,
+                &mut interners,
                 entry,
                 entry_idx,
                 &mut form_postings,
                 &mut runekey_postings,
             )?;
-            form_blobs.push(serialize_rkyv(&forms)?);
+            form_blobs.push(encode_forms_record(&forms)?);
 
-            let etym = convert_etymology(&mut interner, &entry.etymology)?;
-            counts.descendants = counts
-                .descendants
-                .saturating_add(etym.descendants.len() as u32);
-            etym_blobs.push(serialize_rkyv(&etym)?);
+            let (etym, expanded_desc) =
+                convert_etymology(&mut interners, &entry.etymology, entry_first_source)?;
+            counts.descendants = counts.descendants.saturating_add(expanded_desc);
+            etym_blobs.push(encode_etym_record(&etym)?);
         }
 
-        let mut postings_bytes = Vec::new();
+        let mut postings_raw = Vec::new();
         let fst_id_bytes = build_fst_map(&id_fst_entries)?;
-        let fst_lemma_bytes = build_posting_fst(lemma_postings, &mut postings_bytes)?;
-        let fst_form_bytes = build_posting_fst(form_postings, &mut postings_bytes)?;
-        let fst_gloss_bytes = build_posting_fst(gloss_postings, &mut postings_bytes)?;
-        let fst_runekey_bytes = build_posting_fst(runekey_postings, &mut postings_bytes)?;
+        let fst_lemma_bytes = build_posting_fst(lemma_postings, &mut postings_raw)?;
+        let fst_form_bytes = build_posting_fst(form_postings, &mut postings_raw)?;
+        let fst_gloss_bytes = build_posting_fst(gloss_postings, &mut postings_raw)?;
+        let fst_runekey_bytes = build_posting_fst(runekey_postings, &mut postings_raw)?;
 
-        let strings_bytes = encode_string_table(&interner.list)?;
-        let entries_bytes = encode_indexed_blobs(&entry_blobs)?;
-        let forms_bytes = encode_indexed_blobs(&form_blobs)?;
-        let etym_bytes = encode_indexed_blobs(&etym_blobs)?;
-        let names_bytes = serialize_rkyv(&NamesSection {
+        let strings_raw = encode_chunked_blobs(&interners.strings, STRING_CHUNK_STRIDE)?;
+        let entries_raw = encode_indexed_blobs(&entry_blobs)?;
+        let forms_raw = encode_indexed_blobs(&form_blobs)?;
+        let etym_raw = encode_indexed_blobs(&etym_blobs)?;
+
+        let mut node_blobs = Vec::with_capacity(interners.nodes.len());
+        for node in &interners.nodes {
+            node_blobs.push(encode_etym_node(node)?);
+        }
+        let etym_nodes_raw = encode_chunked_blobs(&node_blobs, ETYM_NODE_CHUNK_STRIDE)?;
+
+        let source_blobs: Vec<Vec<u8>> =
+            interners.sources.iter().map(encode_source_record).collect();
+        let sources_raw = encode_indexed_blobs(&source_blobs)?;
+
+        let reviews_bytes = encode_reviews_section(&interners.reviews)?;
+        let names_bytes = encode_names_section(&NamesSection {
             first_position: first_pos,
             second_position: second_pos,
         })?;
-        let redirects_bytes = serialize_rkyv(&RedirectsSection {
-            records: sorted_redirects,
-        })?;
+        let redirects_bytes = encode_redirects_section(&sorted_redirects)?;
+
+        let strings_bytes = compress_block_section(&strings_raw)?;
+        let entries_bytes = compress_block_section(&entries_raw)?;
+        let forms_bytes = compress_block_section(&forms_raw)?;
+        let postings_bytes = compress_block_section(&postings_raw)?;
+        let etym_bytes = compress_block_section(&etym_raw)?;
+        let etym_nodes_bytes = compress_block_section(&etym_nodes_raw)?;
+        let sources_bytes = compress_block_section(&sources_raw)?;
 
         let meta = PackMeta {
             data_version: input.meta.data_version.clone(),
@@ -571,31 +740,58 @@ impl PackWriter {
             postcard::to_stdvec(&meta).map_err(|err| WriterError::Postcard(err.to_string()))?;
 
         let sections = [
-            (SectionKind::Meta, meta_bytes),
-            (SectionKind::Strings, strings_bytes),
-            (SectionKind::Entries, entries_bytes),
-            (SectionKind::Forms, forms_bytes),
-            (SectionKind::Postings, postings_bytes),
-            (SectionKind::FstId, fst_id_bytes),
-            (SectionKind::FstLemma, fst_lemma_bytes),
-            (SectionKind::FstForm, fst_form_bytes),
-            (SectionKind::FstGloss, fst_gloss_bytes),
-            (SectionKind::FstRunekey, fst_runekey_bytes),
-            (SectionKind::Names, names_bytes),
-            (SectionKind::Etym, etym_bytes),
-            (SectionKind::Redirects, redirects_bytes),
+            (SectionKind::Meta, 0u32, meta_bytes),
+            (
+                SectionKind::Strings,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                strings_bytes,
+            ),
+            (
+                SectionKind::Entries,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                entries_bytes,
+            ),
+            (
+                SectionKind::Forms,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                forms_bytes,
+            ),
+            (
+                SectionKind::Postings,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                postings_bytes,
+            ),
+            (SectionKind::FstId, 0, fst_id_bytes),
+            (SectionKind::FstLemma, 0, fst_lemma_bytes),
+            (SectionKind::FstForm, 0, fst_form_bytes),
+            (SectionKind::FstGloss, 0, fst_gloss_bytes),
+            (SectionKind::FstRunekey, 0, fst_runekey_bytes),
+            (SectionKind::Names, 0, names_bytes),
+            (SectionKind::Etym, SECTION_FLAG_BLOCK_COMPRESSED, etym_bytes),
+            (SectionKind::Redirects, 0, redirects_bytes),
+            (
+                SectionKind::EtymNodes,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                etym_nodes_bytes,
+            ),
+            (
+                SectionKind::Sources,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                sources_bytes,
+            ),
+            (SectionKind::Reviews, 0, reviews_bytes),
         ];
 
         assemble_container(&sections)
     }
 }
 
-fn assemble_container(sections: &[(SectionKind, Vec<u8>)]) -> Result<Vec<u8>, WriterError> {
+fn assemble_container(sections: &[(SectionKind, u32, Vec<u8>)]) -> Result<Vec<u8>, WriterError> {
     let dir_size = HEADER_SIZE + sections.len() * SECTION_ENTRY_SIZE;
     let mut out = vec![0u8; dir_size];
 
     let mut entries = Vec::with_capacity(sections.len());
-    for (kind, payload) in sections {
+    for (kind, flags, payload) in sections {
         let aligned = align_up_16(out.len());
         out.resize(aligned, 0);
         let offset = out.len() as u64;
@@ -608,7 +804,7 @@ fn assemble_container(sections: &[(SectionKind, Vec<u8>)]) -> Result<Vec<u8>, Wr
         entries.push(SectionEntry {
             kind_raw: kind.as_u32(),
             kind: Some(*kind),
-            flags: 0,
+            flags: *flags,
             offset,
             length,
             sha256,
@@ -634,18 +830,20 @@ fn assemble_container(sections: &[(SectionKind, Vec<u8>)]) -> Result<Vec<u8>, Wr
 }
 
 fn convert_entry(
-    interner: &mut StringInterner,
+    interners: &mut Interners,
     input: &EntryInput,
 ) -> Result<EntryRecord, WriterError> {
-    let lang = interner.intern(&input.lang)?;
+    let id = interners.intern_str(&input.id)?;
+    let lang = interners.intern_str(&input.lang)?;
+    let lemma = interners.intern_str(&input.lemma)?;
     let gender = input
         .gender
         .as_ref()
         .map(|fact| {
             Ok::<Fact<Gender>, WriterError>(Fact {
                 value: fact.value,
-                source: interner.intern_source(&fact.source)?,
-                review: interner.intern_review(&fact.review)?,
+                source: interners.intern_source(&fact.source)?,
+                review: interners.intern_review(&fact.review)?,
             })
         })
         .transpose()?;
@@ -654,9 +852,9 @@ fn convert_entry(
         .as_ref()
         .map(|fact| {
             Ok::<Fact<StringId>, WriterError>(Fact {
-                value: interner.intern(&fact.value)?,
-                source: interner.intern_source(&fact.source)?,
-                review: interner.intern_review(&fact.review)?,
+                value: interners.intern_str(&fact.value)?,
+                source: interners.intern_source(&fact.source)?,
+                review: interners.intern_review(&fact.review)?,
             })
         })
         .transpose()?;
@@ -664,10 +862,14 @@ fn convert_entry(
         .stems
         .as_ref()
         .map(|fact| {
-            Ok::<Fact<Vec<String>>, WriterError>(Fact {
-                value: fact.value.clone(),
-                source: interner.intern_source(&fact.source)?,
-                review: interner.intern_review(&fact.review)?,
+            let mut vals = Vec::with_capacity(fact.value.len());
+            for s in &fact.value {
+                vals.push(interners.intern_str(s)?);
+            }
+            Ok::<Fact<Vec<StringId>>, WriterError>(Fact {
+                value: vals,
+                source: interners.intern_source(&fact.source)?,
+                review: interners.intern_review(&fact.review)?,
             })
         })
         .transpose()?;
@@ -676,10 +878,14 @@ fn convert_entry(
     for ov in &input.overrides {
         overrides.push(FormOverride {
             kind: ov.kind,
-            slot: interner.intern(&ov.slot)?,
-            form: ov.form.clone(),
-            source: interner.intern_source(&ov.source)?,
-            review: interner.intern_review(&ov.review)?,
+            slot: interners.intern_str(&ov.slot)?,
+            form: ov
+                .form
+                .as_deref()
+                .map(|f| interners.intern_str(f))
+                .transpose()?,
+            source: interners.intern_source(&ov.source)?,
+            review: interners.intern_review(&ov.review)?,
         });
     }
 
@@ -688,18 +894,18 @@ fn convert_entry(
         let mut glosses = Vec::with_capacity(sense.glosses.len());
         for g in &sense.glosses {
             glosses.push(Gloss {
-                lang: interner.intern(&g.lang)?,
-                text: g.text.clone(),
-                source: interner.intern_source(&g.source)?,
-                review: interner.intern_review(&g.review)?,
+                lang: interners.intern_str(&g.lang)?,
+                text: interners.intern_str(&g.text)?,
+                source: interners.intern_source(&g.source)?,
+                review: interners.intern_review(&g.review)?,
             });
         }
         let mut tags = Vec::with_capacity(sense.tags.len());
         for t in &sense.tags {
-            tags.push(interner.intern(t)?);
+            tags.push(interners.intern_str(t)?);
         }
         senses.push(Sense {
-            id: sense.id.clone(),
+            id: interners.intern_str(&sense.id)?,
             glosses,
             tags,
         });
@@ -708,15 +914,19 @@ fn convert_entry(
     let name = if let Some(n) = &input.name {
         let mut sources = Vec::with_capacity(n.sources.len());
         for s in &n.sources {
-            sources.push(interner.intern_source(s)?);
+            sources.push(interners.intern_source(s)?);
         }
         Some(NameData {
             kind: n.kind,
             positions: n.positions.clone(),
-            compounding_stem: n.compounding_stem.clone(),
+            compounding_stem: n
+                .compounding_stem
+                .as_deref()
+                .map(|s| interners.intern_str(s))
+                .transpose()?,
             gender: n.gender,
             sources,
-            review: interner.intern_review(&n.review)?,
+            review: interners.intern_review(&n.review)?,
         })
     } else {
         None
@@ -725,22 +935,27 @@ fn convert_entry(
     let mut wiktionary_forms = Vec::with_capacity(input.wiktionary_forms.len());
     for wf in &input.wiktionary_forms {
         wiktionary_forms.push(WiktionaryForm {
-            slot: interner.intern(&wf.slot)?,
-            form: wf.form.clone(),
+            slot: interners.intern_str(&wf.slot)?,
+            form: interners.intern_str(&wf.form)?,
         });
+    }
+
+    let mut rune_keys = Vec::with_capacity(input.rune_keys.len());
+    for rk in &input.rune_keys {
+        rune_keys.push(interners.intern_rune_key(rk)?);
     }
 
     let mut sources = Vec::with_capacity(input.sources.len());
     for s in &input.sources {
-        sources.push(interner.intern_source(s)?);
+        sources.push(interners.intern_source(s)?);
     }
 
-    let review = interner.intern_review(&input.review)?;
+    let review = interners.intern_review(&input.review)?;
 
     Ok(EntryRecord {
-        id: input.id.clone(),
+        id,
         lang,
-        lemma: input.lemma.clone(),
+        lemma,
         pos: input.pos,
         affix: input.affix,
         gender,
@@ -750,14 +965,14 @@ fn convert_entry(
         senses,
         name,
         wiktionary_forms,
-        rune_keys: input.rune_keys.clone(),
+        rune_keys,
         sources,
         review,
     })
 }
 
 fn convert_forms(
-    interner: &mut StringInterner,
+    interners: &mut Interners,
     input: &EntryInput,
     entry_idx: u32,
     form_postings: &mut BTreeMap<String, Vec<Posting>>,
@@ -765,7 +980,8 @@ fn convert_forms(
 ) -> Result<EntryForms, WriterError> {
     let mut rows = Vec::with_capacity(input.forms.len());
     for (form_idx, f) in input.forms.iter().enumerate() {
-        let slot = interner.intern(&f.slot)?;
+        let slot = interners.intern_str(&f.slot)?;
+        let form = interners.intern_str(&f.form)?;
         let origin_flag = match f.origin {
             FormOrigin::Generated => 0,
             FormOrigin::Overridden => 1,
@@ -780,6 +996,7 @@ fn convert_forms(
                 flags: origin_flag,
             });
         }
+        let mut rune_keys = Vec::with_capacity(f.rune_keys.len());
         for rk in &f.rune_keys {
             if !rk.is_empty() {
                 runekey_postings
@@ -791,84 +1008,69 @@ fn convert_forms(
                         flags: origin_flag,
                     });
             }
+            rune_keys.push(interners.intern_rune_key(rk)?);
         }
         rows.push(FormRow {
             slot,
-            form: f.form.clone(),
+            form,
             origin: f.origin,
-            rune_keys: f.rune_keys.clone(),
+            rune_keys,
         });
     }
     Ok(EntryForms { rows })
 }
 
 fn convert_etymology(
-    interner: &mut StringInterner,
+    interners: &mut Interners,
     input: &EtymologyInput,
-) -> Result<EntryEtymology, WriterError> {
+    entry_first_source: SourceId,
+) -> Result<(EntryEtymology, u32), WriterError> {
     let mut links = Vec::with_capacity(input.links.len());
     for l in &input.links {
         links.push(EtymologyLink {
             relation: l.relation,
-            lang: interner.intern(&l.lang)?,
-            term: l.term.clone(),
-            gloss: l.gloss.clone(),
-            target_id: l.target_id.clone(),
-            source: interner.intern_source(&l.source)?,
-            review: interner.intern_review(&l.review)?,
+            lang: interners.intern_str(&l.lang)?,
+            term: l
+                .term
+                .as_deref()
+                .map(|t| interners.intern_str(t))
+                .transpose()?,
+            gloss: l
+                .gloss
+                .as_deref()
+                .map(|g| interners.intern_str(g))
+                .transpose()?,
+            target_id: l
+                .target_id
+                .as_deref()
+                .map(|t| interners.intern_str(t))
+                .transpose()?,
+            source: interners.intern_source(&l.source)?,
+            review: interners.intern_review(&l.review)?,
         });
     }
 
-    let mut descendants = Vec::new();
+    let mut root_nodes = Vec::with_capacity(input.descendants.len());
+    let mut total_expanded = 0u32;
     for root in &input.descendants {
-        flatten_descendant(interner, root, None, &mut descendants)?;
+        let (nid, expanded) = interners.intern_descendant_postorder(root, entry_first_source)?;
+        root_nodes.push(nid);
+        total_expanded = total_expanded.saturating_add(expanded);
     }
 
-    Ok(EntryEtymology {
-        text: input.text.clone(),
-        links,
-        descendants,
-    })
-}
-
-fn flatten_descendant(
-    interner: &mut StringInterner,
-    node: &DescendantInput,
-    parent_index: Option<u32>,
-    out: &mut Vec<DescendantNode>,
-) -> Result<(), WriterError> {
-    let self_index = u32::try_from(out.len()).map_err(|_| WriterError::InvalidEntry {
-        id: String::new(),
-        reason: "descendant tree exceeded u32 capacity".to_owned(),
-    })?;
-    out.push(DescendantNode {
-        parent_index,
-        lang: interner.intern(&node.lang)?,
-        term: node.term.clone(),
-        target_id: node.target_id.clone(),
-        uncertain: node.uncertain,
-        source: interner.intern_source(&node.source)?,
-        review: interner.intern_review(&node.review)?,
-    });
-    for child in &node.children {
-        flatten_descendant(interner, child, Some(self_index), out)?;
-    }
-    Ok(())
-}
-
-fn serialize_rkyv<T>(value: &T) -> Result<Vec<u8>, WriterError>
-where
-    T: for<'a> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                rkyv::util::AlignedVec,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                RkyvError,
-            >,
-        >,
-{
-    let aligned =
-        rkyv::to_bytes::<RkyvError>(value).map_err(|err| WriterError::Rkyv(err.to_string()))?;
-    Ok(aligned.to_vec())
+    let text = input
+        .text
+        .as_deref()
+        .map(|t| interners.intern_str(t))
+        .transpose()?;
+    Ok((
+        EntryEtymology {
+            text,
+            links,
+            root_nodes,
+        },
+        total_expanded,
+    ))
 }
 
 fn build_fst_map(entries: &[(String, u64)]) -> Result<Vec<u8>, WriterError> {
@@ -892,7 +1094,7 @@ fn build_posting_fst(
         list.sort_unstable();
         list.dedup();
         let offset = postings_buf.len() as u64;
-        encode_postings(&list, postings_buf)?;
+        encode_delta_postings(&list, postings_buf)?;
         fst_entries.push((key, offset));
     }
     build_fst_map(&fst_entries)

@@ -3,7 +3,11 @@
 use crate::blocks::SectionReader;
 use crate::error::PackError;
 use crate::format::{Posting, decode_varint_u32, encode_varint_u32};
-use crate::model::{NamesSection, RedirectRecord, RedirectTarget, ReviewStatus, StringId};
+pub use crate::model::{EtymNodeId, ReviewId, RuneKeyRef, SourceId};
+use crate::model::{
+    InscriptionSource, NamesSection, RedirectRecord, RedirectTarget, ReviewRecord, ReviewStatus,
+    SourceRef, StringId, WiktionarySource, WorkSource,
+};
 
 /// Number of items grouped in each chunk of `STRINGS`.
 pub const STRING_CHUNK_STRIDE: u32 = 32;
@@ -11,79 +15,12 @@ pub const STRING_CHUNK_STRIDE: u32 = 32;
 /// Number of items grouped in each chunk of `ETYM_NODES`.
 pub const ETYM_NODE_CHUNK_STRIDE: u32 = 32;
 
-/// Index into the deduplicated `SOURCES` section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceId(
-    /// Zero-based index into `SOURCES`.
-    pub u32,
-);
-
-/// Index into the deduplicated `REVIEWS` section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReviewId(
-    /// Zero-based index into `REVIEWS`.
-    pub u32,
-);
-
-/// Index into the hash-consed `ETYM_NODES` DAG section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EtymNodeId(
-    /// Zero-based index into `ETYM_NODES`.
-    pub u32,
-);
-
-/// Rune key split into shared prefix and body references in `STRINGS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RuneKeyRef {
-    /// Prefix up to and including the first `':'` (or `""` if absent).
-    pub prefix: StringId,
-    /// Remainder of the rune key after the first `':'` (or full key if absent).
-    pub body: StringId,
-}
-
 /// Splits a rune key at the first `':'` inclusive for lossless prefix sharing.
 pub fn split_rune_key(key: &str) -> (&str, &str) {
     match key.find(':') {
         Some(idx) => (&key[..=idx], &key[idx + 1..]),
         None => ("", key),
     }
-}
-
-/// Compact review metadata record stored in `REVIEWS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct V2ReviewRecord {
-    /// Review status discriminant.
-    pub status: ReviewStatus,
-    /// Optional reviewer identifier in `STRINGS`.
-    pub by: Option<StringId>,
-    /// Optional ISO-8601 review date in `STRINGS`.
-    pub date: Option<StringId>,
-}
-
-/// Compact source citation record stored in `SOURCES`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum V2SourceRef {
-    /// Fact imported from English Wiktionary (URL stored explicitly).
-    Wiktionary {
-        /// Wiktionary page title in `STRINGS`.
-        page: StringId,
-        /// Canonical Wiktionary page URL in `STRINGS`.
-        url: StringId,
-        /// Dump date string in `STRINGS`.
-        dump_date: StringId,
-    },
-    /// Fact cited from a scholarly work listed in `works.yaml`.
-    Work {
-        /// Work key in `STRINGS`.
-        work: StringId,
-        /// Page or section locator in `STRINGS`.
-        locator: StringId,
-    },
-    /// Fact attested in an inscription from the corpus.
-    Inscription {
-        /// Inscription identifier in `STRINGS`.
-        inscription: StringId,
-    },
 }
 
 pub(crate) fn arch_err(msg: impl Into<String>) -> PackError {
@@ -235,6 +172,14 @@ fn chunk_header(
     Ok((count, data_start))
 }
 
+/// Validates and parses the header of a chunked section, returning `(count, data_start)`.
+pub fn read_chunked_header(
+    reader: &SectionReader<'_>,
+    expected_stride: u32,
+) -> Result<(u32, usize), PackError> {
+    chunk_header(reader, expected_stride)
+}
+
 /// Reads the item count from a chunked section header.
 pub fn read_chunked_count(
     reader: &SectionReader<'_>,
@@ -243,13 +188,14 @@ pub fn read_chunked_count(
     Ok(chunk_header(reader, expected_stride)?.0)
 }
 
-/// Reads a single item payload from a chunked section.
-pub fn read_chunked_item(
+/// Reads a single item payload from a chunked section using a pre-validated header.
+pub fn read_chunked_item_with_header(
     reader: &SectionReader<'_>,
+    count: u32,
     expected_stride: u32,
+    data_start: usize,
     index: u32,
 ) -> Result<Vec<u8>, PackError> {
-    let (count, data_start) = chunk_header(reader, expected_stride)?;
     if index >= count {
         return Err(arch_err("chunked item index out of range"));
     }
@@ -287,6 +233,16 @@ pub fn read_chunked_item(
     }
     r.finish()?;
     found.ok_or_else(|| arch_err("missing item inside chunk"))
+}
+
+/// Reads a single item payload from a chunked section.
+pub fn read_chunked_item(
+    reader: &SectionReader<'_>,
+    expected_stride: u32,
+    index: u32,
+) -> Result<Vec<u8>, PackError> {
+    let (count, data_start) = chunk_header(reader, expected_stride)?;
+    read_chunked_item_with_header(reader, count, expected_stride, data_start, index)
 }
 
 /// Validates every chunk and item inside a chunked section.
@@ -359,14 +315,23 @@ fn indexed_header(reader: &SectionReader<'_>) -> Result<(u32, usize), PackError>
     Ok((count, data_start))
 }
 
+/// Validates and parses an offset-indexed section header, returning `(count, data_start)`.
+pub fn read_indexed_header(reader: &SectionReader<'_>) -> Result<(u32, usize), PackError> {
+    indexed_header(reader)
+}
+
 /// Reads the item count from an offset-indexed section header.
 pub fn read_indexed_count(reader: &SectionReader<'_>) -> Result<u32, PackError> {
     Ok(indexed_header(reader)?.0)
 }
 
-/// Reads a single blob from an offset-indexed section.
-pub fn read_indexed_item(reader: &SectionReader<'_>, index: u32) -> Result<Vec<u8>, PackError> {
-    let (count, data_start) = indexed_header(reader)?;
+/// Reads a single blob from an offset-indexed section using a pre-validated header.
+pub fn read_indexed_item_with_header(
+    reader: &SectionReader<'_>,
+    count: u32,
+    data_start: usize,
+    index: u32,
+) -> Result<Vec<u8>, PackError> {
     if index >= count {
         return Err(arch_err("indexed item index out of range"));
     }
@@ -382,6 +347,12 @@ pub fn read_indexed_item(reader: &SectionReader<'_>, index: u32) -> Result<Vec<u
         return Err(arch_err("invalid indexed item offset"));
     }
     reader.read_range(start, end)
+}
+
+/// Reads a single blob from an offset-indexed section.
+pub fn read_indexed_item(reader: &SectionReader<'_>, index: u32) -> Result<Vec<u8>, PackError> {
+    let (count, data_start) = indexed_header(reader)?;
+    read_indexed_item_with_header(reader, count, data_start, index)
 }
 
 /// Validates every offset and blob inside an offset-indexed section.
@@ -411,7 +382,7 @@ pub fn validate_indexed_section(
 }
 
 /// Encodes the raw `REVIEWS` section.
-pub fn encode_reviews_section(reviews: &[V2ReviewRecord]) -> Result<Vec<u8>, PackError> {
+pub fn encode_reviews_section(reviews: &[ReviewRecord]) -> Result<Vec<u8>, PackError> {
     let mut out = Vec::new();
     push_count(reviews.len(), &mut out)?;
     for r in reviews {
@@ -430,7 +401,7 @@ pub fn encode_reviews_section(reviews: &[V2ReviewRecord]) -> Result<Vec<u8>, Pac
 }
 
 /// Decodes and validates the raw `REVIEWS` section.
-pub fn decode_reviews_section(bytes: &[u8]) -> Result<Vec<V2ReviewRecord>, PackError> {
+pub fn decode_reviews_section(bytes: &[u8]) -> Result<Vec<ReviewRecord>, PackError> {
     let mut r = SliceReader::new(bytes);
     let count = r.vu32()?;
     let mut out = cap_vec(count, r.rem());
@@ -439,7 +410,7 @@ pub fn decode_reviews_section(bytes: &[u8]) -> Result<Vec<V2ReviewRecord>, PackE
         if flags & 0xf0 != 0 {
             return Err(arch_err("reserved flag bits set in REVIEWS record"));
         }
-        out.push(V2ReviewRecord {
+        out.push(ReviewRecord {
             status: status_from_u8(flags & 0x03)?,
             by: r.opt_sid(flags & 0x04 != 0)?,
             date: r.opt_sid(flags & 0x08 != 0)?,
@@ -450,48 +421,44 @@ pub fn decode_reviews_section(bytes: &[u8]) -> Result<Vec<V2ReviewRecord>, PackE
 }
 
 /// Encodes a single `SOURCES` record.
-pub fn encode_source_record(src: &V2SourceRef) -> Vec<u8> {
+pub fn encode_source_record(src: &SourceRef) -> Vec<u8> {
     let mut out = Vec::new();
     match *src {
-        V2SourceRef::Wiktionary {
-            page,
-            url,
-            dump_date,
-        } => {
+        SourceRef::Wiktionary(w) => {
             out.push(0);
-            encode_varint_u32(page.0, &mut out);
-            encode_varint_u32(url.0, &mut out);
-            encode_varint_u32(dump_date.0, &mut out);
+            encode_varint_u32(w.page.0, &mut out);
+            encode_varint_u32(w.url.0, &mut out);
+            encode_varint_u32(w.dump_date.0, &mut out);
         }
-        V2SourceRef::Work { work, locator } => {
+        SourceRef::Work(w) => {
             out.push(1);
-            encode_varint_u32(work.0, &mut out);
-            encode_varint_u32(locator.0, &mut out);
+            encode_varint_u32(w.work.0, &mut out);
+            encode_varint_u32(w.locator.0, &mut out);
         }
-        V2SourceRef::Inscription { inscription } => {
+        SourceRef::Inscription(i) => {
             out.push(2);
-            encode_varint_u32(inscription.0, &mut out);
+            encode_varint_u32(i.inscription.0, &mut out);
         }
     }
     out
 }
 
 /// Decodes a single `SOURCES` record.
-pub fn decode_source_record(bytes: &[u8]) -> Result<V2SourceRef, PackError> {
+pub fn decode_source_record(bytes: &[u8]) -> Result<SourceRef, PackError> {
     let mut r = SliceReader::new(bytes);
     let src = match r.u8()? {
-        0 => V2SourceRef::Wiktionary {
+        0 => SourceRef::Wiktionary(WiktionarySource {
             page: r.sid()?,
             url: r.sid()?,
             dump_date: r.sid()?,
-        },
-        1 => V2SourceRef::Work {
+        }),
+        1 => SourceRef::Work(WorkSource {
             work: r.sid()?,
             locator: r.sid()?,
-        },
-        2 => V2SourceRef::Inscription {
+        }),
+        2 => SourceRef::Inscription(InscriptionSource {
             inscription: r.sid()?,
-        },
+        }),
         _ => return Err(arch_err("invalid source kind discriminant")),
     };
     r.finish()?;
@@ -735,12 +702,12 @@ mod tests {
     #[test]
     fn reviews_and_sources_round_trip_and_reject_invalid() {
         let revs = vec![
-            V2ReviewRecord {
+            ReviewRecord {
                 status: ReviewStatus::Imported,
                 by: None,
                 date: None,
             },
-            V2ReviewRecord {
+            ReviewRecord {
                 status: ReviewStatus::Verified,
                 by: Some(StringId(1)),
                 date: Some(StringId(2)),
@@ -769,18 +736,18 @@ mod tests {
         ));
 
         for src in [
-            V2SourceRef::Wiktionary {
+            SourceRef::Wiktionary(WiktionarySource {
                 page: StringId(1),
                 url: StringId(2),
                 dump_date: StringId(3),
-            },
-            V2SourceRef::Work {
+            }),
+            SourceRef::Work(WorkSource {
                 work: StringId(4),
                 locator: StringId(5),
-            },
-            V2SourceRef::Inscription {
+            }),
+            SourceRef::Inscription(InscriptionSource {
                 inscription: StringId(6),
-            },
+            }),
         ] {
             let encoded = encode_source_record(&src);
             assert_eq!(decode_source_record(&encoded).unwrap(), src);

@@ -1,194 +1,13 @@
 //! Format 2.0 compact LEB128 varint codecs for `ENTRIES`, `FORMS`, `ETYM`, and `ETYM_NODES`.
 
-use crate::codec::{
-    EtymNodeId, ReviewId, RuneKeyRef, SliceReader, SourceId, arch_err, cap_vec, push_count,
-};
+use crate::codec::{SliceReader, arch_err, cap_vec, push_count};
 use crate::error::PackError;
 use crate::format::encode_varint_u32;
 use crate::model::{
-    AffixKind, EtymologyRelation, FormOrigin, Gender, NameKind, OverrideKind, Pos, Position,
-    StringId,
+    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymNodeId, EtymologyLink,
+    EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, NameData, NameKind,
+    OverrideKind, Pos, Position, ReviewId, RuneKeyRef, Sense, SourceId, WiktionaryForm,
 };
-
-/// Compact fact value paired with source and review table IDs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2Fact<T> {
-    /// Underlying fact value.
-    pub value: T,
-    /// Reference into `SOURCES`.
-    pub source: SourceId,
-    /// Reference into `REVIEWS`.
-    pub review: ReviewId,
-}
-
-/// Compact gloss record inside a [`V2Sense`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct V2Gloss {
-    /// Language code in `STRINGS`.
-    pub lang: StringId,
-    /// Gloss text in `STRINGS`.
-    pub text: StringId,
-    /// Reference into `SOURCES`.
-    pub source: SourceId,
-    /// Reference into `REVIEWS`.
-    pub review: ReviewId,
-}
-
-/// Compact sense record inside a [`V2EntryRecord`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2Sense {
-    /// Sense identifier in `STRINGS`.
-    pub id: StringId,
-    /// Ordered glosses attached to this sense.
-    pub glosses: Vec<V2Gloss>,
-    /// Usage tags in `STRINGS`.
-    pub tags: Vec<StringId>,
-}
-
-/// Compact morphological override record inside a [`V2EntryRecord`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct V2FormOverride {
-    /// Override behavior kind.
-    pub kind: OverrideKind,
-    /// Morphological slot identifier in `STRINGS`.
-    pub slot: StringId,
-    /// Optional override form text in `STRINGS`.
-    pub form: Option<StringId>,
-    /// Reference into `SOURCES`.
-    pub source: SourceId,
-    /// Reference into `REVIEWS`.
-    pub review: ReviewId,
-}
-
-/// Compact name or name-element metadata inside a [`V2EntryRecord`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2NameData {
-    /// Whether this entry is a full name or compounding element.
-    pub kind: NameKind,
-    /// Attested compounding positions.
-    pub positions: Vec<Position>,
-    /// Optional compounding stem in `STRINGS`.
-    pub compounding_stem: Option<StringId>,
-    /// Optional grammatical gender.
-    pub gender: Option<Gender>,
-    /// Source references in `SOURCES`.
-    pub sources: Vec<SourceId>,
-    /// Review reference in `REVIEWS`.
-    pub review: ReviewId,
-}
-
-/// Compact Wiktionary table form kept for builder comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct V2WiktionaryForm {
-    /// Morphological slot identifier in `STRINGS`.
-    pub slot: StringId,
-    /// Form text in `STRINGS`.
-    pub form: StringId,
-}
-
-/// Compact Format 2.0 dictionary entry record stored in `ENTRIES`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2EntryRecord {
-    /// Stable entry ID in `STRINGS`.
-    pub id: StringId,
-    /// Language code in `STRINGS`.
-    pub lang: StringId,
-    /// Headword lemma in `STRINGS`.
-    pub lemma: StringId,
-    /// Part of speech.
-    pub pos: Pos,
-    /// Optional affix kind (valid only when `pos == Pos::X`).
-    pub affix: Option<AffixKind>,
-    /// Optional grammatical gender fact.
-    pub gender: Option<V2Fact<Gender>>,
-    /// Optional Morphology class ID fact in `STRINGS`.
-    pub class: Option<V2Fact<StringId>>,
-    /// Optional principal-part stems fact in `STRINGS`.
-    pub stems: Option<V2Fact<Vec<StringId>>>,
-    /// Per-slot morphological overrides.
-    pub overrides: Vec<V2FormOverride>,
-    /// Ordered senses for this entry.
-    pub senses: Vec<V2Sense>,
-    /// Optional name metadata.
-    pub name: Option<V2NameData>,
-    /// Wiktionary table forms for comparison.
-    pub wiktionary_forms: Vec<V2WiktionaryForm>,
-    /// Rune keys spelling the lemma.
-    pub rune_keys: Vec<RuneKeyRef>,
-    /// Entry-level source references (must be non-empty).
-    pub sources: Vec<SourceId>,
-    /// Entry-level review reference.
-    pub review: ReviewId,
-}
-
-/// Compact inflected form row stored in `FORMS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2FormRow {
-    /// Morphological slot identifier in `STRINGS`.
-    pub slot: StringId,
-    /// Inflected form text in `STRINGS`.
-    pub form: StringId,
-    /// Origin of this form row.
-    pub origin: FormOrigin,
-    /// Rune keys spelling this form.
-    pub rune_keys: Vec<RuneKeyRef>,
-}
-
-/// Compact per-entry forms record stored in `FORMS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2EntryForms {
-    /// Ordered form rows for the entry.
-    pub rows: Vec<V2FormRow>,
-}
-
-/// Compact etymology edge stored inside [`V2EntryEtymology`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct V2EtymologyLink {
-    /// Etymological relationship kind.
-    pub relation: EtymologyRelation,
-    /// Language code in `STRINGS`.
-    pub lang: StringId,
-    /// Optional term in `STRINGS`.
-    pub term: Option<StringId>,
-    /// Optional gloss in `STRINGS`.
-    pub gloss: Option<StringId>,
-    /// Optional target entry ID in `STRINGS`.
-    pub target_id: Option<StringId>,
-    /// Source reference in `SOURCES`.
-    pub source: SourceId,
-    /// Review reference in `REVIEWS`.
-    pub review: ReviewId,
-}
-
-/// Compact per-entry etymology record stored in `ETYM`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2EntryEtymology {
-    /// Optional prose etymology text in `STRINGS`.
-    pub text: Option<StringId>,
-    /// Outgoing etymology links.
-    pub links: Vec<V2EtymologyLink>,
-    /// Root descendant DAG node IDs in `ETYM_NODES`.
-    pub root_nodes: Vec<EtymNodeId>,
-}
-
-/// Hash-consed shared descendant DAG node stored in `ETYM_NODES`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct V2DescendantNode {
-    /// Daughter language code in `STRINGS`.
-    pub lang: StringId,
-    /// Reflex term in `STRINGS`.
-    pub term: StringId,
-    /// Optional target entry ID in `STRINGS`.
-    pub target_id: Option<StringId>,
-    /// Whether this reflex derivation is marked uncertain.
-    pub uncertain: bool,
-    /// Own source if different from owning entry's `sources[0]`, else `None`.
-    pub own_source: Option<SourceId>,
-    /// Review reference in `REVIEWS`.
-    pub review: ReviewId,
-    /// Ordered child node IDs (each strictly less than this node's ID).
-    pub children: Vec<EtymNodeId>,
-}
 
 fn read_src_id(r: &mut SliceReader<'_>) -> Result<SourceId, PackError> {
     Ok(SourceId(r.vu32()?))
@@ -347,7 +166,7 @@ fn rel_from_u8(v: u8) -> Result<EtymologyRelation, PackError> {
 }
 
 /// Encodes a single `ENTRIES` record.
-pub fn encode_entry_record(e: &V2EntryRecord) -> Result<Vec<u8>, PackError> {
+pub fn encode_entry_record(e: &EntryRecord) -> Result<Vec<u8>, PackError> {
     if e.affix.is_some() && e.pos != Pos::X {
         return Err(arch_err("affix is only valid when pos is Pos::X"));
     }
@@ -447,7 +266,7 @@ pub fn encode_entry_record(e: &V2EntryRecord) -> Result<Vec<u8>, PackError> {
 }
 
 /// Decodes and validates a single `ENTRIES` record.
-pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
+pub fn decode_entry_record(bytes: &[u8]) -> Result<EntryRecord, PackError> {
     let mut r = SliceReader::new(bytes);
     let id = r.sid()?;
     let lang = r.sid()?;
@@ -466,7 +285,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         None
     };
     let gender = if flags & 0x02 != 0 {
-        Some(V2Fact {
+        Some(Fact {
             value: gender_from_u8(r.u8()?)?,
             source: read_src_id(&mut r)?,
             review: read_rev_id(&mut r)?,
@@ -475,7 +294,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         None
     };
     let class = if flags & 0x04 != 0 {
-        Some(V2Fact {
+        Some(Fact {
             value: r.sid()?,
             source: read_src_id(&mut r)?,
             review: read_rev_id(&mut r)?,
@@ -489,7 +308,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         for _ in 0..sc {
             vals.push(r.sid()?);
         }
-        Some(V2Fact {
+        Some(Fact {
             value: vals,
             source: read_src_id(&mut r)?,
             review: read_rev_id(&mut r)?,
@@ -504,7 +323,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         if kf & 0xf8 != 0 {
             return Err(arch_err("reserved flag bits set in override record"));
         }
-        overrides.push(V2FormOverride {
+        overrides.push(FormOverride {
             kind: override_from_u8(kf & 0x03)?,
             slot: r.sid()?,
             form: r.opt_sid(kf & 0x04 != 0)?,
@@ -519,7 +338,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         let gc = r.vu32()?;
         let mut glosses = cap_vec(gc, r.rem() / 4);
         for _ in 0..gc {
-            glosses.push(V2Gloss {
+            glosses.push(Gloss {
                 lang: r.sid()?,
                 text: r.sid()?,
                 source: read_src_id(&mut r)?,
@@ -531,7 +350,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         for _ in 0..tc {
             tags.push(r.sid()?);
         }
-        senses.push(V2Sense {
+        senses.push(Sense {
             id: sid,
             glosses,
             tags,
@@ -563,7 +382,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
         for _ in 0..nsc {
             nsources.push(read_src_id(&mut r)?);
         }
-        Some(V2NameData {
+        Some(NameData {
             kind,
             positions,
             compounding_stem,
@@ -577,7 +396,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
     let wfc = r.vu32()?;
     let mut wiktionary_forms = cap_vec(wfc, r.rem() / 2);
     for _ in 0..wfc {
-        wiktionary_forms.push(V2WiktionaryForm {
+        wiktionary_forms.push(WiktionaryForm {
             slot: r.sid()?,
             form: r.sid()?,
         });
@@ -593,7 +412,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
     }
     let review = read_rev_id(&mut r)?;
     r.finish()?;
-    Ok(V2EntryRecord {
+    Ok(EntryRecord {
         id,
         lang,
         lemma,
@@ -613,7 +432,7 @@ pub fn decode_entry_record(bytes: &[u8]) -> Result<V2EntryRecord, PackError> {
 }
 
 /// Encodes a single `FORMS` record.
-pub fn encode_forms_record(forms: &V2EntryForms) -> Result<Vec<u8>, PackError> {
+pub fn encode_forms_record(forms: &EntryForms) -> Result<Vec<u8>, PackError> {
     let mut out = Vec::new();
     push_count(forms.rows.len(), &mut out)?;
     for row in &forms.rows {
@@ -626,12 +445,12 @@ pub fn encode_forms_record(forms: &V2EntryForms) -> Result<Vec<u8>, PackError> {
 }
 
 /// Decodes a single `FORMS` record.
-pub fn decode_forms_record(bytes: &[u8]) -> Result<V2EntryForms, PackError> {
+pub fn decode_forms_record(bytes: &[u8]) -> Result<EntryForms, PackError> {
     let mut r = SliceReader::new(bytes);
     let count = r.vu32()?;
     let mut rows = cap_vec(count, r.rem() / 4);
     for _ in 0..count {
-        rows.push(V2FormRow {
+        rows.push(FormRow {
             slot: r.sid()?,
             form: r.sid()?,
             origin: origin_from_u8(r.u8()?)?,
@@ -639,11 +458,11 @@ pub fn decode_forms_record(bytes: &[u8]) -> Result<V2EntryForms, PackError> {
         });
     }
     r.finish()?;
-    Ok(V2EntryForms { rows })
+    Ok(EntryForms { rows })
 }
 
 /// Encodes a single `ETYM_NODES` DAG node.
-pub fn encode_etym_node(node: &V2DescendantNode) -> Result<Vec<u8>, PackError> {
+pub fn encode_etym_node(node: &DescendantNode) -> Result<Vec<u8>, PackError> {
     let mut out = Vec::new();
     let flags = u8::from(node.uncertain)
         | (u8::from(node.target_id.is_some()) << 1)
@@ -666,7 +485,7 @@ pub fn encode_etym_node(node: &V2DescendantNode) -> Result<Vec<u8>, PackError> {
 }
 
 /// Decodes a single `ETYM_NODES` node, enforcing `child < node_id` to prevent cycles.
-pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<V2DescendantNode, PackError> {
+pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<DescendantNode, PackError> {
     let mut r = SliceReader::new(bytes);
     let flags = r.u8()?;
     if flags & 0xf8 != 0 {
@@ -694,7 +513,7 @@ pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<V2DescendantNode, 
         children.push(EtymNodeId(cid));
     }
     r.finish()?;
-    Ok(V2DescendantNode {
+    Ok(DescendantNode {
         lang,
         term,
         target_id,
@@ -706,7 +525,7 @@ pub fn decode_etym_node(bytes: &[u8], node_id: u32) -> Result<V2DescendantNode, 
 }
 
 /// Encodes a single `ETYM` record.
-pub fn encode_etym_record(etym: &V2EntryEtymology) -> Result<Vec<u8>, PackError> {
+pub fn encode_etym_record(etym: &EntryEtymology) -> Result<Vec<u8>, PackError> {
     let mut out = Vec::new();
     out.push(u8::from(etym.text.is_some()));
     if let Some(t) = etym.text {
@@ -740,7 +559,7 @@ pub fn encode_etym_record(etym: &V2EntryEtymology) -> Result<Vec<u8>, PackError>
 }
 
 /// Decodes a single `ETYM` record.
-pub fn decode_etym_record(bytes: &[u8]) -> Result<V2EntryEtymology, PackError> {
+pub fn decode_etym_record(bytes: &[u8]) -> Result<EntryEtymology, PackError> {
     let mut r = SliceReader::new(bytes);
     let flags = r.u8()?;
     if flags & 0xfe != 0 {
@@ -754,7 +573,7 @@ pub fn decode_etym_record(bytes: &[u8]) -> Result<V2EntryEtymology, PackError> {
         if lf & 0xc0 != 0 {
             return Err(arch_err("reserved flag bits set in etymology link"));
         }
-        links.push(V2EtymologyLink {
+        links.push(EtymologyLink {
             relation: rel_from_u8(lf & 0x07)?,
             lang: r.sid()?,
             term: r.opt_sid(lf & 0x08 != 0)?,
@@ -770,7 +589,7 @@ pub fn decode_etym_record(bytes: &[u8]) -> Result<V2EntryEtymology, PackError> {
         root_nodes.push(EtymNodeId(r.vu32()?));
     }
     r.finish()?;
-    Ok(V2EntryEtymology {
+    Ok(EntryEtymology {
         text,
         links,
         root_nodes,
@@ -780,9 +599,10 @@ pub fn decode_etym_record(bytes: &[u8]) -> Result<V2EntryEtymology, PackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::StringId;
 
-    fn minimal_entry() -> V2EntryRecord {
-        V2EntryRecord {
+    fn minimal_entry() -> EntryRecord {
+        EntryRecord {
             id: StringId(0),
             lang: StringId(1),
             lemma: StringId(2),
@@ -801,42 +621,42 @@ mod tests {
         }
     }
 
-    fn full_entry() -> V2EntryRecord {
+    fn full_entry() -> EntryRecord {
         let rk = RuneKeyRef {
             prefix: StringId(10),
             body: StringId(11),
         };
-        V2EntryRecord {
+        EntryRecord {
             id: StringId(0),
             lang: StringId(1),
             lemma: StringId(2),
             pos: Pos::X,
             affix: Some(AffixKind::Suffix),
-            gender: Some(V2Fact {
+            gender: Some(Fact {
                 value: Gender::Neut,
                 source: SourceId(0),
                 review: ReviewId(0),
             }),
-            class: Some(V2Fact {
+            class: Some(Fact {
                 value: StringId(3),
                 source: SourceId(0),
                 review: ReviewId(1),
             }),
-            stems: Some(V2Fact {
+            stems: Some(Fact {
                 value: vec![StringId(4), StringId(5)],
                 source: SourceId(0),
                 review: ReviewId(0),
             }),
-            overrides: vec![V2FormOverride {
+            overrides: vec![FormOverride {
                 kind: OverrideKind::Defective,
                 slot: StringId(6),
                 form: None,
                 source: SourceId(0),
                 review: ReviewId(0),
             }],
-            senses: vec![V2Sense {
+            senses: vec![Sense {
                 id: StringId(7),
-                glosses: vec![V2Gloss {
+                glosses: vec![Gloss {
                     lang: StringId(1),
                     text: StringId(8),
                     source: SourceId(0),
@@ -844,7 +664,7 @@ mod tests {
                 }],
                 tags: vec![StringId(9)],
             }],
-            name: Some(V2NameData {
+            name: Some(NameData {
                 kind: NameKind::Element,
                 positions: vec![Position::First, Position::Second],
                 compounding_stem: Some(StringId(12)),
@@ -852,7 +672,7 @@ mod tests {
                 sources: vec![SourceId(0)],
                 review: ReviewId(1),
             }),
-            wiktionary_forms: vec![V2WiktionaryForm {
+            wiktionary_forms: vec![WiktionaryForm {
                 slot: StringId(6),
                 form: StringId(2),
             }],
@@ -924,7 +744,7 @@ mod tests {
         ));
 
         let mut with_gender = minimal_entry();
-        with_gender.gender = Some(V2Fact {
+        with_gender.gender = Some(Fact {
             value: Gender::Masc,
             source: SourceId(0),
             review: ReviewId(0),
@@ -939,7 +759,7 @@ mod tests {
 
         // Every reserved bit in override kind_and_flags (bits 3..=7).
         let mut with_override = minimal_entry();
-        with_override.overrides.push(V2FormOverride {
+        with_override.overrides.push(FormOverride {
             kind: OverrideKind::Defective,
             slot: StringId(6),
             form: None,
@@ -959,7 +779,7 @@ mod tests {
 
         // Every reserved bit in name_flags (bits 3..=7).
         let mut with_name = minimal_entry();
-        with_name.name = Some(V2NameData {
+        with_name.name = Some(NameData {
             kind: NameKind::Element,
             positions: vec![Position::First],
             compounding_stem: None,
@@ -1001,16 +821,16 @@ mod tests {
             body: StringId(2),
         };
         for forms in [
-            V2EntryForms { rows: Vec::new() },
-            V2EntryForms {
+            EntryForms { rows: Vec::new() },
+            EntryForms {
                 rows: vec![
-                    V2FormRow {
+                    FormRow {
                         slot: StringId(1),
                         form: StringId(2),
                         origin: FormOrigin::Generated,
                         rune_keys: vec![rk],
                     },
-                    V2FormRow {
+                    FormRow {
                         slot: StringId(3),
                         form: StringId(4),
                         origin: FormOrigin::Curated,
@@ -1033,7 +853,7 @@ mod tests {
             Err(PackError::Archive(_))
         ));
 
-        let node_min = V2DescendantNode {
+        let node_min = DescendantNode {
             lang: StringId(1),
             term: StringId(2),
             target_id: None,
@@ -1042,7 +862,7 @@ mod tests {
             review: ReviewId(0),
             children: Vec::new(),
         };
-        let node_full = V2DescendantNode {
+        let node_full = DescendantNode {
             lang: StringId(1),
             term: StringId(2),
             target_id: Some(StringId(3)),
@@ -1082,14 +902,14 @@ mod tests {
         ));
 
         for etym in [
-            V2EntryEtymology {
+            EntryEtymology {
                 text: None,
                 links: Vec::new(),
                 root_nodes: Vec::new(),
             },
-            V2EntryEtymology {
+            EntryEtymology {
                 text: Some(StringId(1)),
-                links: vec![V2EtymologyLink {
+                links: vec![EtymologyLink {
                     relation: EtymologyRelation::Uncertain,
                     lang: StringId(2),
                     term: Some(StringId(3)),
@@ -1116,9 +936,9 @@ mod tests {
                 Err(PackError::Archive(_))
             ));
         }
-        let one_link = V2EntryEtymology {
+        let one_link = EntryEtymology {
             text: None,
-            links: vec![V2EtymologyLink {
+            links: vec![EtymologyLink {
                 relation: EtymologyRelation::Inherited,
                 lang: StringId(2),
                 term: None,

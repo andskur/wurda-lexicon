@@ -9,7 +9,7 @@ use crate::error::PackError;
 pub const PACK_MAGIC: [u8; 8] = *b"WURDAPK\0";
 
 /// Current pack format major version supported by this crate.
-pub const FORMAT_MAJOR: u16 = 1;
+pub const FORMAT_MAJOR: u16 = 2;
 
 /// Current pack format minor version written by this version of the crate.
 pub const FORMAT_MINOR: u16 = 0;
@@ -26,41 +26,47 @@ pub const SECTION_ALIGNMENT: usize = 16;
 /// Maximum allowed search query length in Unicode scalar values.
 pub const MAX_QUERY_CHARS: usize = 64;
 
-/// Known section kinds in format major version 1.
+/// Known section kinds in format major version 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum SectionKind {
     /// Postcard-encoded pack metadata (`PackMeta`).
     Meta = 1,
-    /// Deduplicated UTF-8 string table (`STRINGS`).
+    /// Deduplicated UTF-8 string table, chunked with stride 32 (`STRINGS`).
     Strings = 2,
-    /// Offset-indexed `rkyv` entry records (`ENTRIES`).
+    /// Offset-indexed LEB128 varint entry records (`ENTRIES`).
     Entries = 3,
-    /// Offset-indexed `rkyv` form lists (`FORMS`).
+    /// Offset-indexed LEB128 varint form lists (`FORMS`).
     Forms = 4,
-    /// Shared LEB128 varint posting lists (`POSTINGS`).
+    /// Shared delta-encoded LEB128 varint posting lists (`POSTINGS`).
     Postings = 5,
     /// FST map from stable entry ID to zero-based entry number (`FST_ID`).
     FstId = 6,
-    /// FST map from folded lemma to posting offset (`FST_LEMMA`).
+    /// FST map from folded lemma to uncompressed posting offset (`FST_LEMMA`).
     FstLemma = 7,
-    /// FST map from folded form to posting offset (`FST_FORM`).
+    /// FST map from folded form to uncompressed posting offset (`FST_FORM`).
     FstForm = 8,
-    /// FST map from lowercased gloss word to posting offset (`FST_GLOSS`).
+    /// FST map from lowercased gloss word to uncompressed posting offset (`FST_GLOSS`).
     FstGloss = 9,
-    /// FST map from rune key to posting offset (`FST_RUNEKEY`).
+    /// FST map from rune key to uncompressed posting offset (`FST_RUNEKEY`).
     FstRunekey = 10,
-    /// `rkyv` index of name element entry numbers by compounding position (`NAMES`).
+    /// Delta-encoded index of name element entry numbers by compounding position (`NAMES`).
     Names = 11,
-    /// Offset-indexed `rkyv` etymology and descendant trees (`ETYM`).
+    /// Offset-indexed LEB128 varint etymology records (`ETYM`).
     Etym = 12,
-    /// `rkyv` sorted table of redirected and retired entry IDs (`REDIRECTS`).
+    /// Sorted inline UTF-8 table of redirected and retired entry IDs (`REDIRECTS`).
     Redirects = 13,
+    /// Hash-consed shared descendant DAG nodes, chunked with stride 32 (`ETYM_NODES`).
+    EtymNodes = 14,
+    /// Offset-indexed deduplicated source citation records (`SOURCES`).
+    Sources = 15,
+    /// Deduplicated LEB128 varint review records table (`REVIEWS`).
+    Reviews = 16,
 }
 
 impl SectionKind {
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -74,6 +80,9 @@ impl SectionKind {
         Self::Names,
         Self::Etym,
         Self::Redirects,
+        Self::EtymNodes,
+        Self::Sources,
+        Self::Reviews,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -92,8 +101,25 @@ impl SectionKind {
             11 => Some(Self::Names),
             12 => Some(Self::Etym),
             13 => Some(Self::Redirects),
+            14 => Some(Self::EtymNodes),
+            15 => Some(Self::Sources),
+            16 => Some(Self::Reviews),
             _ => None,
         }
+    }
+
+    /// Returns `true` when this section kind may carry [`crate::blocks::SECTION_FLAG_BLOCK_COMPRESSED`].
+    pub const fn allows_block_compression(self) -> bool {
+        matches!(
+            self,
+            Self::Strings
+                | Self::Entries
+                | Self::Forms
+                | Self::Postings
+                | Self::Etym
+                | Self::EtymNodes
+                | Self::Sources
+        )
     }
 
     /// Returns the raw `u32` section kind identifier.
@@ -109,7 +135,7 @@ pub struct PackHeader {
     pub major: u16,
     /// Pack format minor version.
     pub minor: u16,
-    /// Header flags (must be zero in format major 1).
+    /// Header flags (must be zero in format major 2).
     pub flags: u32,
     /// Number of 56-byte entries in the section directory.
     pub section_count: u32,
@@ -147,13 +173,13 @@ impl PackHeader {
         let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         if flags != 0 {
             return Err(PackError::Bounds(
-                "non-zero header flags in format major 1".to_owned(),
+                "non-zero header flags in format major 2".to_owned(),
             ));
         }
         let section_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         if bytes[20..32].iter().any(|&b| b != 0) {
             return Err(PackError::Bounds(
-                "non-zero reserved header bytes in format major 1".to_owned(),
+                "non-zero reserved header bytes in format major 2".to_owned(),
             ));
         }
 
@@ -185,7 +211,7 @@ pub struct SectionEntry {
     pub kind_raw: u32,
     /// Parsed known section kind, or `None` for minor-version extensions.
     pub kind: Option<SectionKind>,
-    /// Section flags (must be zero in format major 1).
+    /// Section flags (bit 0 marks block-compressed sections; bits 1..=31 must be zero on known sections).
     pub flags: u32,
     /// Byte offset of the section payload from the start of the pack.
     pub offset: u64,
@@ -218,10 +244,17 @@ impl SectionEntry {
         let kind_raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let kind = SectionKind::from_u32(kind_raw);
         let flags = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if kind.is_some() && flags != 0 {
-            return Err(PackError::Bounds(format!(
-                "non-zero flags on section {kind_raw} in format major 1"
-            )));
+        if let Some(known) = kind {
+            if flags & !crate::blocks::SECTION_FLAG_BLOCK_COMPRESSED != 0 {
+                return Err(PackError::Bounds(format!(
+                    "reserved flags set on section {kind_raw} in format major 2"
+                )));
+            }
+            if !known.allows_block_compression() && flags != 0 {
+                return Err(PackError::Bounds(format!(
+                    "block compression flag not allowed on raw section {kind_raw}"
+                )));
+            }
         }
         let offset = u64::from_le_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
@@ -325,62 +358,6 @@ pub fn decode_varint_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, PackEr
     Err(PackError::Archive("varint exceeded 5 bytes".to_owned()))
 }
 
-/// Appends a posting list (`count`, followed by `(entry_idx, secondary, flags)` triples) to `out`.
-pub fn encode_postings(postings: &[Posting], out: &mut Vec<u8>) -> Result<(), PackError> {
-    let count = u32::try_from(postings.len())
-        .map_err(|_| PackError::Bounds("posting list length exceeds u32".to_owned()))?;
-    encode_varint_u32(count, out);
-    for p in postings {
-        encode_varint_u32(p.entry_idx, out);
-        encode_varint_u32(p.secondary, out);
-        encode_varint_u32(p.flags, out);
-    }
-    Ok(())
-}
-
-/// Decodes a single posting list from `POSTINGS` starting at `offset`.
-pub fn decode_postings(bytes: &[u8], offset: usize) -> Result<Vec<Posting>, PackError> {
-    let mut cursor = offset;
-    let count = decode_varint_u32(bytes, &mut cursor)? as usize;
-    let remaining = bytes.len().saturating_sub(cursor);
-    if count.saturating_mul(3) > remaining {
-        return Err(PackError::Archive(
-            "posting list count exceeds remaining section bytes".to_owned(),
-        ));
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let entry_idx = decode_varint_u32(bytes, &mut cursor)?;
-        let secondary = decode_varint_u32(bytes, &mut cursor)?;
-        let flags = decode_varint_u32(bytes, &mut cursor)?;
-        out.push(Posting {
-            entry_idx,
-            secondary,
-            flags,
-        });
-    }
-    Ok(out)
-}
-
-/// Validates that the entire `POSTINGS` section is a well-formed sequence of varint lists.
-pub fn validate_postings_section(bytes: &[u8], entry_count: u32) -> Result<(), PackError> {
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let count = decode_varint_u32(bytes, &mut cursor)? as usize;
-        for _ in 0..count {
-            let entry_idx = decode_varint_u32(bytes, &mut cursor)?;
-            if entry_idx >= entry_count {
-                return Err(PackError::Archive(
-                    "posting entry index out of range".to_owned(),
-                ));
-            }
-            let _ = decode_varint_u32(bytes, &mut cursor)?;
-            let _ = decode_varint_u32(bytes, &mut cursor)?;
-        }
-    }
-    Ok(())
-}
-
 /// Encodes an offset-indexed array of byte blobs (`count`, `offsets[count + 1]`, `data`).
 pub fn encode_indexed_blobs(blobs: &[Vec<u8>]) -> Result<Vec<u8>, PackError> {
     let count = u32::try_from(blobs.len())
@@ -404,111 +381,6 @@ pub fn encode_indexed_blobs(blobs: &[Vec<u8>]) -> Result<Vec<u8>, PackError> {
         out.extend_from_slice(blob);
     }
     Ok(out)
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, PackError> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| PackError::Archive("truncated u32 in indexed section".to_owned()))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-/// Validates an offset-indexed blob section and runs `validate_item` on each entry slice.
-pub fn validate_indexed_blobs(
-    section: &[u8],
-    validate_item: impl Fn(&[u8]) -> Result<(), PackError>,
-) -> Result<u32, PackError> {
-    let (count, data) = split_indexed_section(section)?;
-    let mut prev = 0u32;
-    for idx in 0..count {
-        let next = read_u32_le(section, 4 + (idx as usize + 1) * 4)?;
-        if next < prev || next as usize > data.len() {
-            return Err(PackError::Archive(
-                "invalid offset in indexed section".to_owned(),
-            ));
-        }
-        validate_item(&data[prev as usize..next as usize])?;
-        prev = next;
-    }
-    if prev as usize != data.len() {
-        return Err(PackError::Archive(
-            "indexed section trailing bytes after final offset".to_owned(),
-        ));
-    }
-    Ok(count)
-}
-
-/// Returns the slice for `index` in an already-validated offset-indexed section.
-pub fn indexed_blob_slice(section: &[u8], index: u32) -> Result<&[u8], PackError> {
-    let (count, data) = split_indexed_section(section)?;
-    if index >= count {
-        return Err(PackError::Bounds(
-            "indexed blob index out of range".to_owned(),
-        ));
-    }
-    let start = read_u32_le(section, 4 + (index as usize) * 4)? as usize;
-    let end = read_u32_le(section, 4 + (index as usize + 1) * 4)? as usize;
-    data.get(start..end)
-        .ok_or_else(|| PackError::Archive("invalid slice range in indexed section".to_owned()))
-}
-
-fn split_indexed_section(section: &[u8]) -> Result<(u32, &[u8]), PackError> {
-    let count = read_u32_le(section, 0)?;
-    let offsets_count = (count as usize)
-        .checked_add(1)
-        .ok_or_else(|| PackError::Archive("offset table count overflow".to_owned()))?;
-    let offsets_bytes = offsets_count
-        .checked_mul(4)
-        .ok_or_else(|| PackError::Archive("offset table byte size overflow".to_owned()))?;
-    let data_start = 4usize
-        .checked_add(offsets_bytes)
-        .ok_or_else(|| PackError::Archive("data start overflow".to_owned()))?;
-    let data = section
-        .get(data_start..)
-        .ok_or_else(|| PackError::Archive("truncated indexed section offset table".to_owned()))?;
-    let first = read_u32_le(section, 4)?;
-    if first != 0 {
-        return Err(PackError::Archive(
-            "first offset in indexed section must be zero".to_owned(),
-        ));
-    }
-    Ok((count, data))
-}
-
-/// Encodes the deduplicated UTF-8 `STRINGS` section.
-pub fn encode_string_table(strings: &[String]) -> Result<Vec<u8>, PackError> {
-    let blobs: Vec<Vec<u8>> = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
-    encode_indexed_blobs(&blobs)
-}
-
-/// Validates the `STRINGS` section offsets and UTF-8 boundaries.
-pub fn validate_string_table(section: &[u8]) -> Result<u32, PackError> {
-    let (count, data) = split_indexed_section(section)?;
-    let text = std::str::from_utf8(data)
-        .map_err(|_| PackError::Archive("invalid UTF-8 in STRINGS".to_owned()))?;
-    let mut prev = 0u32;
-    for idx in 0..count {
-        let next = read_u32_le(section, 4 + (idx as usize + 1) * 4)?;
-        if next < prev || next as usize > text.len() || !text.is_char_boundary(next as usize) {
-            return Err(PackError::Archive(
-                "invalid UTF-8 boundary in STRINGS offset table".to_owned(),
-            ));
-        }
-        prev = next;
-    }
-    if prev as usize != text.len() {
-        return Err(PackError::Archive(
-            "STRINGS section trailing bytes after final offset".to_owned(),
-        ));
-    }
-    Ok(count)
-}
-
-/// Looks up a UTF-8 string by index in a validated `STRINGS` section.
-pub fn string_table_get(section: &[u8], id: u32) -> Result<&str, PackError> {
-    let slice = indexed_blob_slice(section, id)?;
-    std::str::from_utf8(slice)
-        .map_err(|_| PackError::Archive("invalid UTF-8 in STRINGS entry".to_owned()))
 }
 
 /// Pads `len` up to the next multiple of [`SECTION_ALIGNMENT`] (16 bytes).

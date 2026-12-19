@@ -895,17 +895,18 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
         sources,
         review,
     } = view.to_owned().expect("owned entry record");
-    let resolve_src = |s: &wurda_lexicon::SourceRef| {
-        canonical_source(&pack.resolve_source(s).expect("resolve source"))
+    let resolve_src = |s: wurda_lexicon::SourceId| {
+        canonical_source(&pack.resolve_source_id(s).expect("resolve source"))
     };
-    let resolve_rev = |r: &wurda_lexicon::ReviewRecord| {
-        canonical_review(&pack.resolve_review(r).expect("resolve review"))
+    let resolve_rev = |r: wurda_lexicon::ReviewId| {
+        canonical_review(&pack.resolve_review_id(r).expect("resolve review"))
     };
+    let pstr = |id: wurda_lexicon::StringId| pack.string(id).expect("string");
 
     CanonicalEntry {
-        id,
-        lang: pack.string(lang).expect("lang string").to_owned(),
-        lemma,
+        id: pstr(id),
+        lang: pstr(lang),
+        lemma: pstr(lemma),
         pos: fmt_pos(pos),
         affix: affix.map(|a| format!("{a:?}")),
         gender: gender.map(
@@ -915,8 +916,8 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
                  review,
              }| CanonicalFact {
                 value: fmt_gender(value),
-                source: resolve_src(&source),
-                review: resolve_rev(&review),
+                source: resolve_src(source),
+                review: resolve_rev(review),
             },
         ),
         class: class.map(
@@ -925,9 +926,9 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
                  source,
                  review,
              }| CanonicalFact {
-                value: pack.string(value).expect("class string").to_owned(),
-                source: resolve_src(&source),
-                review: resolve_rev(&review),
+                value: pstr(value),
+                source: resolve_src(source),
+                review: resolve_rev(review),
             },
         ),
         stems: stems.map(
@@ -936,9 +937,9 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
                  source,
                  review,
              }| CanonicalFact {
-                value,
-                source: resolve_src(&source),
-                review: resolve_rev(&review),
+                value: value.into_iter().map(pstr).collect(),
+                source: resolve_src(source),
+                review: resolve_rev(review),
             },
         ),
         overrides: overrides
@@ -952,17 +953,17 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
                      review,
                  }| CanonicalFormOverride {
                     kind: format!("{kind:?}"),
-                    slot: pack.string(slot).expect("override slot").to_owned(),
-                    form,
-                    source: resolve_src(&source),
-                    review: resolve_rev(&review),
+                    slot: pstr(slot),
+                    form: form.map(pstr),
+                    source: resolve_src(source),
+                    review: resolve_rev(review),
                 },
             )
             .collect(),
         senses: senses
             .into_iter()
             .map(|Sense { id, glosses, tags }| CanonicalSense {
-                id,
+                id: pstr(id),
                 glosses: glosses
                     .into_iter()
                     .map(
@@ -972,17 +973,14 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
                              source,
                              review,
                          }| CanonicalGloss {
-                            lang: pack.string(lang).expect("gloss lang").to_owned(),
-                            text,
-                            source: resolve_src(&source),
-                            review: resolve_rev(&review),
+                            lang: pstr(lang),
+                            text: pstr(text),
+                            source: resolve_src(source),
+                            review: resolve_rev(review),
                         },
                     )
                     .collect(),
-                tags: tags
-                    .into_iter()
-                    .map(|t| pack.string(t).expect("tag string").to_owned())
-                    .collect(),
+                tags: tags.into_iter().map(pstr).collect(),
             })
             .collect(),
         name: name.map(
@@ -996,22 +994,25 @@ fn canonical_entry(pack: &Pack, entry_id: &str) -> CanonicalEntry {
              }| CanonicalNameData {
                 kind: format!("{kind:?}"),
                 positions: positions.into_iter().map(|p| format!("{p:?}")).collect(),
-                compounding_stem,
+                compounding_stem: compounding_stem.map(pstr),
                 gender: gender.map(fmt_gender),
-                sources: sources.iter().map(resolve_src).collect(),
-                review: resolve_rev(&review),
+                sources: sources.into_iter().map(resolve_src).collect(),
+                review: resolve_rev(review),
             },
         ),
         wiktionary_forms: wiktionary_forms
             .into_iter()
             .map(|WiktionaryForm { slot, form }| CanonicalWiktionaryForm {
-                slot: pack.string(slot).expect("wikt slot").to_owned(),
-                form,
+                slot: pstr(slot),
+                form: pstr(form),
             })
             .collect(),
-        rune_keys,
-        sources: sources.iter().map(resolve_src).collect(),
-        review: resolve_rev(&review),
+        rune_keys: rune_keys
+            .into_iter()
+            .map(|rk| pack.resolve_rune_key(rk).expect("resolve rune key"))
+            .collect(),
+        sources: sources.into_iter().map(resolve_src).collect(),
+        review: resolve_rev(review),
     }
 }
 
@@ -1070,20 +1071,22 @@ fn canonical_entry_bundle(pack: &Pack, id: &str) -> CanonicalEntryBundle {
                  origin,
                  rune_keys,
              }| CanonicalFormRow {
-                slot: pack.string(slot).expect("slot string").to_owned(),
-                form,
+                slot: pack.string(slot).expect("slot string"),
+                form: pack.string(form).expect("form string"),
                 origin: fmt_origin(origin),
-                rune_keys,
+                rune_keys: rune_keys
+                    .into_iter()
+                    .map(|rk| pack.resolve_rune_key(rk).expect("resolve form rune key"))
+                    .collect(),
             },
         )
         .collect();
 
     let etym_view = pack.etymology(id).expect("etymology view");
     let text = etym_view
-        .archived()
+        .etymology()
         .text
-        .as_ref()
-        .map(|t| t.as_str().to_owned());
+        .map(|t| pack.string(t).expect("etym text"));
     let links = etym_view
         .resolved_links()
         .expect("resolved links")
@@ -1312,32 +1315,40 @@ fn generate_conformance_doc(stored: Option<&ConformanceDoc>) -> ConformanceDoc {
     synth_pack.verify().expect("verify synthetic pack");
 
     let swerda_view = real_pack.entry("gem-pro/swerda-1").expect("swerda-1");
-    let swerda_lemma_rk = swerda_view.archived().rune_keys[0].as_str().to_owned();
+    let swerda_lemma_rk = real_pack
+        .resolve_rune_key(swerda_view.record().rune_keys[0])
+        .expect("swerda lemma rk");
     let swerda_gen_rk = real_pack
         .forms("gem-pro/swerda-1")
         .expect("swerda forms")
-        .to_owned()
-        .expect("owned forms")
+        .forms()
         .rows
-        .into_iter()
-        .find(|r| r.form == "swerdas")
-        .expect("real genitive form swerdas")
-        .rune_keys[0]
-        .clone();
+        .iter()
+        .find(|r| real_pack.string(r.form).as_deref() == Some("swerdas"))
+        .map(|r| {
+            real_pack
+                .resolve_rune_key(r.rune_keys[0])
+                .expect("swerdas rk")
+        })
+        .expect("real genitive form swerdas");
     let mekijaz_rk = real_pack
-        .entry("gem-pro/mekijaz-1")
-        .expect("mekijaz-1")
-        .archived()
-        .rune_keys[0]
-        .as_str()
-        .to_owned();
+        .resolve_rune_key(
+            real_pack
+                .entry("gem-pro/mekijaz-1")
+                .expect("mekijaz-1")
+                .record()
+                .rune_keys[0],
+        )
+        .expect("mekijaz rk");
     let thurisaz_rk = real_pack
-        .entry("gem-pro/thurisaz-1")
-        .expect("thurisaz-1")
-        .archived()
-        .rune_keys[0]
-        .as_str()
-        .to_owned();
+        .resolve_rune_key(
+            real_pack
+                .entry("gem-pro/thurisaz-1")
+                .expect("thurisaz-1")
+                .record()
+                .rune_keys[0],
+        )
+        .expect("thurisaz rk");
 
     let search_queries: Vec<(&str, &str, Option<&str>, u16, bool)> = vec![
         ("swerda", "Auto", None, 10, true),

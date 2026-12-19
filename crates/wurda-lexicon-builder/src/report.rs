@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use wurda_alphabet::{Alphabet, WriteRequest};
 use wurda_lexicon::{
-    DescendantNode, EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
-    ReviewRecord, ReviewStatus, SourceRef,
+    EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
+    ResolvedDescendant, ResolvedSource, ReviewId, ReviewStatus, SourceId,
 };
 
 use crate::curated::CuratedChangeRecord;
@@ -379,61 +379,55 @@ impl BuildReport {
             let view = prev.entry_by_index(idx).ok_or_else(|| {
                 PackError::Archive(format!("missing previous pack entry at index {idx}"))
             })?;
-            let record = view.to_owned()?;
-            let entry_forms = prev
-                .forms_by_index(idx)
-                .ok_or_else(|| {
-                    PackError::Archive(format!("missing previous pack forms at index {idx}"))
-                })?
-                .to_owned()?;
-            let entry_etym = prev
-                .etymology_by_index(idx)
-                .ok_or_else(|| {
-                    PackError::Archive(format!("missing previous pack etymology at index {idx}"))
-                })?
-                .to_owned()?;
+            let record = view.record();
+            let entry_forms_view = prev.forms_by_index_result(idx)?;
+            let entry_forms = entry_forms_view.forms();
+            let entry_etym_view = prev.etymology_by_index_result(idx)?;
+            let entry_etym = entry_etym_view.etymology();
 
             let entry_sources: Vec<String> = record
                 .sources
                 .iter()
-                .map(|s| format_source_ref(s, prev))
+                .map(|&s| format_source_id(s, prev))
                 .collect();
             let gender_val = record.gender.as_ref().map(|g| format!("{:?}", g.value));
             let gender_sources = record
                 .gender
                 .as_ref()
-                .map(|g| vec![format_source_ref(&g.source, prev)])
+                .map(|g| vec![format_source_id(g.source, prev)])
                 .unwrap_or_default();
             let gender_sources_cmp = record
                 .gender
                 .as_ref()
-                .map(|g| vec![format_source_ref_comparable(&g.source, prev)])
+                .map(|g| vec![format_source_id_comparable(g.source, prev)])
                 .unwrap_or_default();
-            let class_val = record
-                .class
-                .as_ref()
-                .and_then(|c| prev.string(c.value))
-                .map(ToOwned::to_owned);
+            let class_val = record.class.as_ref().and_then(|c| prev.string(c.value));
             let class_sources = record
                 .class
                 .as_ref()
-                .map(|c| vec![format_source_ref(&c.source, prev)])
+                .map(|c| vec![format_source_id(c.source, prev)])
                 .unwrap_or_default();
             let class_sources_cmp = record
                 .class
                 .as_ref()
-                .map(|c| vec![format_source_ref_comparable(&c.source, prev)])
+                .map(|c| vec![format_source_id_comparable(c.source, prev)])
                 .unwrap_or_default();
-            let stems_val = record.stems.as_ref().map(|s| s.value.join(", "));
+            let stems_val = record.stems.as_ref().map(|s| {
+                s.value
+                    .iter()
+                    .map(|&id| prev.string(id).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
             let stems_sources = record
                 .stems
                 .as_ref()
-                .map(|s| vec![format_source_ref(&s.source, prev)])
+                .map(|s| vec![format_source_id(s.source, prev)])
                 .unwrap_or_default();
             let stems_sources_cmp = record
                 .stems
                 .as_ref()
-                .map(|s| vec![format_source_ref_comparable(&s.source, prev)])
+                .map(|s| vec![format_source_id_comparable(s.source, prev)])
                 .unwrap_or_default();
             let overrides_val: Vec<String> = record
                 .overrides
@@ -443,31 +437,30 @@ impl BuildReport {
             let override_sources: Vec<String> = record
                 .overrides
                 .iter()
-                .map(|ov| format_source_ref(&ov.source, prev))
+                .map(|ov| format_source_id(ov.source, prev))
                 .collect();
             let glosses: Vec<String> = record
                 .senses
                 .iter()
                 .flat_map(|s| {
                     s.glosses.iter().map(|g| {
-                        let glang = prev.string(g.lang).unwrap_or("");
-                        format!("{glang}:{}", g.text)
+                        let glang = prev.string(g.lang).unwrap_or_default();
+                        let gtext = prev.string(g.text).unwrap_or_default();
+                        format!("{glang}:{gtext}")
                     })
                 })
                 .collect();
             let gloss_sources: Vec<String> = record
                 .senses
                 .iter()
-                .flat_map(|s| s.glosses.iter().map(|g| format_source_ref(&g.source, prev)))
+                .flat_map(|s| s.glosses.iter().map(|g| format_source_id(g.source, prev)))
                 .collect();
 
             let mut forms_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in &entry_forms.rows {
-                let slot = prev.string(row.slot).unwrap_or("").to_owned();
-                forms_by_slot
-                    .entry(slot)
-                    .or_default()
-                    .push(row.form.clone());
+                let slot = prev.string(row.slot).unwrap_or_default();
+                let form = prev.string(row.form).unwrap_or_default();
+                forms_by_slot.entry(slot).or_default().push(form);
             }
             for vals in forms_by_slot.values_mut() {
                 vals.sort();
@@ -481,25 +474,23 @@ impl BuildReport {
             let etym_sources: Vec<String> = entry_etym
                 .links
                 .iter()
-                .map(|l| format_source_ref(&l.source, prev))
+                .map(|l| format_source_id(l.source, prev))
                 .collect();
-            let descendants: Vec<String> = entry_etym
-                .descendants
-                .iter()
-                .map(|d| format_packed_descendant(d, prev))
-                .collect();
-            let desc_sources: Vec<String> = entry_etym
-                .descendants
-                .iter()
-                .map(|d| format_source_ref(&d.source, prev))
-                .collect();
+            let (desc_tree, _) = entry_etym_view.descendants_tree_bounded(usize::MAX)?;
+            let mut descendants = Vec::new();
+            let mut desc_sources = Vec::new();
+            flatten_resolved_descendants(&desc_tree, None, &mut descendants, &mut desc_sources);
 
-            let mut rune_keys = record.rune_keys.clone();
+            let mut rune_keys: Vec<String> = record
+                .rune_keys
+                .iter()
+                .filter_map(|&rk| prev.resolve_rune_key(rk).ok())
+                .collect();
             rune_keys.sort();
             prev_by_id.insert(
-                record.id.clone(),
+                view.id().to_owned(),
                 PrevEntrySummary {
-                    lemma: record.lemma.clone(),
+                    lemma: view.lemma().to_owned(),
                     pos: format!("{:?}", record.pos),
                     gender: gender_val,
                     gender_sources,
@@ -519,7 +510,7 @@ impl BuildReport {
                     etym_sources,
                     descendants,
                     desc_sources,
-                    review: format_review_record(&record.review, prev),
+                    review: format_review_id(record.review, prev),
                     rune_keys,
                     sources: entry_sources,
                 },
@@ -1174,28 +1165,36 @@ fn flatten_input_descendants(
     }
 }
 
-fn format_packed_descendant(node: &DescendantNode, pack: &Pack) -> String {
-    let lang = pack.string(node.lang).unwrap_or("");
-    format!(
-        "{:?}:{}:{}:{}:{}",
-        node.parent_index,
-        lang,
-        node.term,
-        node.target_id.as_deref().unwrap_or(""),
-        node.uncertain
-    )
+fn flatten_resolved_descendants(
+    nodes: &[ResolvedDescendant],
+    parent_idx: Option<usize>,
+    out_vals: &mut Vec<String>,
+    out_sources: &mut Vec<String>,
+) {
+    for node in nodes {
+        let my_idx = out_vals.len();
+        out_vals.push(format!(
+            "{:?}:{}:{}:{}:{}",
+            parent_idx,
+            node.lang,
+            node.term,
+            node.target_id.as_deref().unwrap_or(""),
+            node.uncertain
+        ));
+        out_sources.push(format_resolved_source(&node.source));
+        flatten_resolved_descendants(&node.children, Some(my_idx), out_vals, out_sources);
+    }
 }
 
 fn format_packed_link(link: &EtymologyLink, pack: &Pack) -> String {
-    let lang = pack.string(link.lang).unwrap_or("");
-    format!(
-        "{:?}:{}:{}:{}:{}",
-        link.relation,
-        lang,
-        link.term.as_deref().unwrap_or(""),
-        link.gloss.as_deref().unwrap_or(""),
-        link.target_id.as_deref().unwrap_or("")
-    )
+    let lang = pack.string(link.lang).unwrap_or_default();
+    let term = link.term.and_then(|s| pack.string(s)).unwrap_or_default();
+    let gloss = link.gloss.and_then(|s| pack.string(s)).unwrap_or_default();
+    let target = link
+        .target_id
+        .and_then(|s| pack.string(s))
+        .unwrap_or_default();
+    format!("{:?}:{lang}:{term}:{gloss}:{target}", link.relation)
 }
 
 fn format_input_link(link: &EtymologyLinkInput) -> String {
@@ -1210,8 +1209,9 @@ fn format_input_link(link: &EtymologyLinkInput) -> String {
 }
 
 fn format_packed_override(ov: &FormOverride, pack: &Pack) -> String {
-    let slot = pack.string(ov.slot).unwrap_or("");
-    format!("{:?}:{slot}:{}", ov.kind, ov.form.as_deref().unwrap_or(""))
+    let slot = pack.string(ov.slot).unwrap_or_default();
+    let form = ov.form.and_then(|s| pack.string(s)).unwrap_or_default();
+    format!("{:?}:{slot}:{form}", ov.kind)
 }
 
 fn format_input_override(ov: &FormOverrideInput) -> String {
@@ -1223,13 +1223,16 @@ fn format_input_override(ov: &FormOverrideInput) -> String {
     )
 }
 
-fn format_review_record(rev: &ReviewRecord, pack: &Pack) -> String {
-    format!(
-        "{}:{}:{}",
-        review_status_str(rev.status),
-        rev.by.and_then(|id| pack.string(id)).unwrap_or(""),
-        rev.date.as_deref().unwrap_or("")
-    )
+fn format_review_id(rev_id: ReviewId, pack: &Pack) -> String {
+    match pack.resolve_review_id(rev_id) {
+        Ok(rev) => format!(
+            "{}:{}:{}",
+            review_status_str(rev.status),
+            rev.by.as_deref().unwrap_or(""),
+            rev.date.as_deref().unwrap_or("")
+        ),
+        Err(_) => String::new(),
+    }
 }
 
 fn format_review_input(rev: &ReviewInput) -> String {
@@ -1267,17 +1270,22 @@ fn format_source_input_comparable(src: &SourceInput) -> String {
     }
 }
 
-fn format_source_ref_comparable(src: &SourceRef, pack: &Pack) -> String {
+fn format_resolved_source(src: &ResolvedSource) -> String {
     match src {
-        SourceRef::Wiktionary(w) => format!("enwiktionary:{}", w.page),
-        SourceRef::Work(w) => {
-            let work = pack.string(w.work).unwrap_or("");
-            format!("work:{work}:{}", w.locator)
-        }
-        SourceRef::Inscription(i) => {
-            let id = pack.string(i.inscription).unwrap_or("");
-            format!("inscription:{id}")
-        }
+        ResolvedSource::Wiktionary {
+            page, dump_date, ..
+        } => format!("enwiktionary:{dump_date}:{page}"),
+        ResolvedSource::Work { work, locator } => format!("work:{work}:{locator}"),
+        ResolvedSource::Inscription { inscription } => format!("inscription:{inscription}"),
+    }
+}
+
+fn format_source_id_comparable(src: SourceId, pack: &Pack) -> String {
+    match pack.resolve_source_id(src) {
+        Ok(ResolvedSource::Wiktionary { page, .. }) => format!("enwiktionary:{page}"),
+        Ok(ResolvedSource::Work { work, locator }) => format!("work:{work}:{locator}"),
+        Ok(ResolvedSource::Inscription { inscription }) => format!("inscription:{inscription}"),
+        Err(_) => String::new(),
     }
 }
 
@@ -1313,18 +1321,9 @@ fn decode_old_runes_from_keys(
     }
 }
 
-fn format_source_ref(src: &SourceRef, pack: &Pack) -> String {
-    match src {
-        SourceRef::Wiktionary(w) => {
-            format!("enwiktionary:{}:{}", w.dump_date, w.page)
-        }
-        SourceRef::Work(w) => {
-            let work = pack.string(w.work).unwrap_or("");
-            format!("work:{work}:{}", w.locator)
-        }
-        SourceRef::Inscription(i) => {
-            let id = pack.string(i.inscription).unwrap_or("");
-            format!("inscription:{id}")
-        }
+fn format_source_id(src: SourceId, pack: &Pack) -> String {
+    match pack.resolve_source_id(src) {
+        Ok(resolved) => format_resolved_source(&resolved),
+        Err(_) => String::new(),
     }
 }

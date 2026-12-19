@@ -844,14 +844,10 @@ changes:
     .expect("etym case build succeeds");
     let ety_pack = Pack::open(Arc::from(fs::read(&ety_out.pack_path).expect("read pack")))
         .expect("open ety pack");
-    let link_target = ety_pack
-        .etymology("gem-pro/tiwaz-1")
-        .expect("tiwaz-1 etym")
-        .to_owned()
-        .expect("owned")
-        .links[0]
+    let ety_view = ety_pack.etymology("gem-pro/tiwaz-1").expect("tiwaz-1 etym");
+    let link_target = ety_view.etymology().links[0]
         .target_id
-        .clone();
+        .and_then(|sid| ety_pack.string(sid));
     assert_eq!(link_target.as_deref(), Some("gem-pro/tiwaz-2"));
     let _ = Resolution::NotFound;
 
@@ -1238,11 +1234,13 @@ fn verb_tense_sibling_suffix_dump_date_diff_and_old_runes_decode() {
     let alph = Alphabet::builtin();
     let v2_pack =
         Pack::open(Arc::from(fs::read(&sout2.pack_path).expect("read sout2"))).expect("open sv2");
-    let v2_rec = v2_pack
-        .entry("gem-pro/swerda-1")
-        .expect("rec")
-        .to_owned()
-        .expect("owned");
+    let v2_view = v2_pack.entry("gem-pro/swerda-1").expect("rec");
+    let v2_rec = v2_view.record();
+    let v2_rks: Vec<String> = v2_rec
+        .rune_keys
+        .iter()
+        .map(|&rk| v2_pack.resolve_rune_key(rk).expect("resolve rk"))
+        .collect();
     let cur_spellings = std::collections::BTreeMap::from([(
         "gem-pro/swerda-1".to_owned(),
         vec![wurda_lexicon_builder::EntrySpellingInfo {
@@ -1252,9 +1250,9 @@ fn verb_tense_sibling_suffix_dump_date_diff_and_old_runes_decode() {
         }],
     )]);
     let dummy_entry = wurda_lexicon_builder::EntryInput {
-        id: v2_rec.id.clone(),
+        id: v2_view.id().to_owned(),
         lang: "gem-pro".to_owned(),
-        lemma: v2_rec.lemma.clone(),
+        lemma: v2_view.lemma().to_owned(),
         pos: v2_rec.pos,
         affix: None,
         gender: None,
@@ -1276,7 +1274,7 @@ fn verb_tense_sibling_suffix_dump_date_diff_and_old_runes_decode() {
         },
         sources: Vec::new(),
         wiktionary_forms: Vec::new(),
-        rune_keys: v2_rec.rune_keys.clone(),
+        rune_keys: v2_rks,
     };
     mod_report
         .compute_diff(

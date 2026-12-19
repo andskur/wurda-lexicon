@@ -147,7 +147,7 @@ impl BlockIndex {
     }
 }
 
-fn new_bounded_decoder() -> FrameDecoder {
+pub(crate) fn new_bounded_decoder() -> FrameDecoder {
     let mut decoder = FrameDecoder::new();
     decoder.set_max_window_size(MAX_ZSTD_WINDOW_SIZE);
     decoder

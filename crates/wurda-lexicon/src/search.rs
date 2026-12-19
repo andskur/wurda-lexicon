@@ -6,9 +6,9 @@ use fst::{IntoStreamer, Streamer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::PackError;
-use crate::format::{MAX_QUERY_CHARS, Posting, fold_term};
+use crate::format::{MAX_QUERY_CHARS, fold_term};
 use crate::model::EntryRef;
-use crate::pack::Pack;
+use crate::pack::{EntryView, Pack};
 
 /// Default maximum number of results returned by [`Pack::search`].
 pub const DEFAULT_SEARCH_LIMIT: u16 = 20;
@@ -162,30 +162,29 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
     let mut best_by_entry: BTreeMap<u32, CandidateMatch> = BTreeMap::new();
     let mut scan_truncated = false;
 
-    if run_headword && search_headwords(pack, trimmed, q.typos, &mut best_by_entry) {
+    if run_headword && search_headwords(pack, trimmed, q.typos, &mut best_by_entry)? {
         scan_truncated = true;
     }
     if run_forms {
-        search_forms(pack, trimmed, &mut best_by_entry);
+        search_forms(pack, trimmed, &mut best_by_entry)?;
     }
-    if run_gloss && search_glosses(pack, trimmed, &mut best_by_entry) {
+    if run_gloss && search_glosses(pack, trimmed, &mut best_by_entry)? {
         scan_truncated = true;
     }
 
     let mut hits = Vec::with_capacity(best_by_entry.len());
     for (entry_idx, cand) in best_by_entry {
-        let Some(view) = pack.entry_by_index(entry_idx) else {
-            continue;
-        };
+        let view = pack.entry_by_index_result(entry_idx)?;
         let entry_ref = view.to_ref();
         if let Some(lang_filter) = q.language
             && entry_ref.lang != lang_filter
         {
             continue;
         }
-        let gloss_preview = cand
-            .gloss_preview
-            .unwrap_or_else(|| default_gloss_preview(&view));
+        let gloss_preview = match cand.gloss_preview {
+            Some(p) => p,
+            None => default_gloss_preview(pack, &view)?,
+        };
         hits.push(SearchHit {
             entry: entry_ref,
             matched: cand.matched,
@@ -267,8 +266,6 @@ fn has_pgmc_signal(query: &str) -> bool {
             return true;
         }
     }
-    // Also catch decomposed macrons (U+0304), ogoneks (U+0328), or combining underdots (U+0323)
-    // without flagging standard English diacritics (`café`, `naïve`) or punctuation (`king’s`).
     query
         .nfd()
         .any(|c| matches!(c, '\u{0304}' | '\u{0328}' | '\u{0323}'))
@@ -298,16 +295,16 @@ fn search_headwords(
     raw_query: &str,
     typos: bool,
     best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
-) -> bool {
+) -> Result<bool, PackError> {
     let folded = fold_term(raw_query);
     if folded.is_empty() {
-        return false;
+        return Ok(false);
     }
     let folded_chars: Vec<char> = folded.chars().collect();
     let query_folded_len = folded_chars.len();
 
     if let Some(offset) = pack.fst_lemma().get(&folded) {
-        for p in pack.read_postings_slice(offset) {
+        for p in pack.read_postings_result(offset)? {
             record_candidate(
                 best_by_entry,
                 p.entry_idx,
@@ -342,7 +339,7 @@ fn search_headwords(
         }
         let extra_chars = key_str.chars().count().saturating_sub(query_folded_len) as u32;
         let score = 700u32.saturating_sub(extra_chars).max(600);
-        for p in pack.read_postings_slice(offset) {
+        for p in pack.read_postings_result(offset)? {
             record_candidate(
                 best_by_entry,
                 p.entry_idx,
@@ -356,8 +353,7 @@ fn search_headwords(
         }
     }
 
-    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys (reusing three DP rows
-    // so digraph substitutions `th`/`hw`/`ae` <-> 1 char also cost 1 edit).
+    // Bounded length-filtered Levenshtein scan over FST_LEMMA keys.
     let mut typo_truncated = false;
     if typos && query_folded_len >= 4 {
         let max_edits: usize = if query_folded_len >= 8 { 2 } else { 1 };
@@ -376,7 +372,6 @@ fn search_headwords(
             let Ok(key_str) = std::str::from_utf8(key_bytes) else {
                 continue;
             };
-            // Cheap byte-length lower bound: each char is at least 1 UTF-8 byte.
             if key_bytes.len() + max_edits < query_folded_len {
                 continue;
             }
@@ -403,7 +398,7 @@ fn search_headwords(
             }
             let score = if dist == 1 { 500 } else { 400 };
             let rank = if dist == 1 { 6 } else { 7 };
-            for p in pack.read_postings_slice(offset) {
+            for p in pack.read_postings_result(offset)? {
                 record_candidate(
                     best_by_entry,
                     p.entry_idx,
@@ -418,50 +413,49 @@ fn search_headwords(
         }
     }
 
-    prefix_truncated || typo_truncated
+    Ok(prefix_truncated || typo_truncated)
 }
 
-fn search_forms(pack: &Pack, raw_query: &str, best_by_entry: &mut BTreeMap<u32, CandidateMatch>) {
+fn search_forms(
+    pack: &Pack,
+    raw_query: &str,
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+) -> Result<(), PackError> {
     let folded = fold_term(raw_query);
     if folded.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(offset) = pack.fst_form().get(&folded) else {
-        return;
+        return Ok(());
     };
-    for p in pack.read_postings_slice(offset) {
-        let Some(forms_view) = pack.forms_by_index(p.entry_idx) else {
+    for p in pack.read_postings_result(offset)? {
+        let forms_view = pack.forms_by_index_result(p.entry_idx)?;
+        let Some(row) = forms_view.forms().rows.get(p.secondary as usize) else {
             continue;
         };
-        let Some(row) = forms_view.archived().rows.get(p.secondary as usize) else {
-            continue;
-        };
-        let Some(slot) = pack.string(crate::model::StringId(row.slot.0.to_native())) else {
-            continue;
-        };
+        let slot = pack.string_result(row.slot)?;
         record_candidate(
             best_by_entry,
             p.entry_idx,
             CandidateMatch {
                 score: 550,
                 kind_rank: 5,
-                matched: MatchKind::Form {
-                    slot: slot.to_owned(),
-                },
+                matched: MatchKind::Form { slot },
                 gloss_preview: None,
             },
         );
     }
+    Ok(())
 }
 
 fn search_glosses(
     pack: &Pack,
     raw_query: &str,
     best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
-) -> bool {
+) -> Result<bool, PackError> {
     let raw_tokens = tokenize_gloss_words(raw_query);
     if raw_tokens.is_empty() {
-        return false;
+        return Ok(false);
     }
     let mut query_terms: Vec<String> = raw_tokens
         .iter()
@@ -474,13 +468,12 @@ fn search_glosses(
     query_terms.sort();
     query_terms.dedup();
 
-    // Intersect candidate `(entry_idx, sense_idx)` sets across all query words.
     let mut intersection: Option<BTreeSet<(u32, u32)>> = None;
     for term in &query_terms {
         let mut per_term: BTreeSet<(u32, u32)> = BTreeSet::new();
         for variant in gloss_query_variants(term) {
             if let Some(offset) = pack.fst_gloss().get(&variant) {
-                for p in pack.read_postings_slice(offset) {
+                for p in pack.read_postings_result(offset)? {
                     per_term.insert((p.entry_idx, p.secondary));
                 }
             }
@@ -493,12 +486,12 @@ fn search_glosses(
             }
         }
         if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
-            return false;
+            return Ok(false);
         }
     }
 
     let Some(candidates) = intersection else {
-        return false;
+        return Ok(false);
     };
 
     let lowered_query = raw_query.to_lowercase();
@@ -517,16 +510,15 @@ fn search_glosses(
             gloss_truncated = true;
             break;
         }
-        let Some(view) = pack.entry_by_index(entry_idx) else {
-            continue;
-        };
-        let Some(sense) = view.archived().senses.get(sense_idx as usize) else {
+        let view = pack.entry_by_index_result(entry_idx)?;
+        let Some(sense) = view.record().senses.get(sense_idx as usize) else {
             continue;
         };
 
         let mut best_for_sense: Option<(u32, u8, String)> = None;
-        for gloss in sense.glosses.iter() {
-            let trimmed_gloss = gloss.text.as_str().trim();
+        for gloss in &sense.glosses {
+            let full_gloss = pack.string_result(gloss.text)?;
+            let trimmed_gloss = full_gloss.trim();
             if trimmed_gloss.to_lowercase() == lowered_query
                 || is_stemmed_exact_gloss(trimmed_gloss, &raw_query_stem_sets)
             {
@@ -547,22 +539,21 @@ fn search_glosses(
         }
 
         if let Some((score, rank, preview)) = best_for_sense {
+            let sense_id = pack.string_result(sense.id)?;
             record_candidate(
                 best_by_entry,
                 entry_idx,
                 CandidateMatch {
                     score,
                     kind_rank: rank,
-                    matched: MatchKind::Gloss {
-                        sense: sense.id.as_str().to_owned(),
-                    },
+                    matched: MatchKind::Gloss { sense: sense_id },
                     gloss_preview: Some(preview),
                 },
             );
         }
     }
 
-    gloss_truncated
+    Ok(gloss_truncated)
 }
 
 fn is_stemmed_exact_gloss(gloss_text: &str, raw_query_stem_sets: &[BTreeSet<String>]) -> bool {
@@ -625,13 +616,11 @@ fn gloss_query_variants(word: &str) -> Vec<String> {
     variants
 }
 
-fn default_gloss_preview(view: &crate::pack::EntryView<'_>) -> String {
-    view.archived()
-        .senses
-        .first()
-        .and_then(|s| s.glosses.first())
-        .map(|g| g.text.as_str().to_owned())
-        .unwrap_or_default()
+fn default_gloss_preview(pack: &Pack, view: &EntryView) -> Result<String, PackError> {
+    let Some(gloss) = view.record().senses.first().and_then(|s| s.glosses.first()) else {
+        return Ok(String::new());
+    };
+    pack.string_result(gloss.text)
 }
 
 const fn is_folded_digraph(c0: char, c1: char) -> bool {
@@ -678,13 +667,4 @@ fn bounded_levenshtein(
         row_m1[..=m].copy_from_slice(&curr[..=m]);
     }
     (row_m1[m] <= max_edits).then_some(row_m1[m])
-}
-
-impl Pack {
-    pub(crate) fn read_postings_slice(&self, offset: u64) -> Vec<Posting> {
-        let Ok(off) = usize::try_from(offset) else {
-            return Vec::new();
-        };
-        crate::format::decode_postings(self.bytes_slice_postings(), off).unwrap_or_default()
-    }
 }

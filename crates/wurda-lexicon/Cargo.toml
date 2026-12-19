@@ -10,7 +10,6 @@ description = "Lexicon pack format and pure Rust reader for Wurda"
 fst.workspace = true
 minisign-verify.workspace = true
 postcard.workspace = true
-rkyv.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
