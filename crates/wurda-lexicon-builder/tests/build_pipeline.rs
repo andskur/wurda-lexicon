@@ -1488,3 +1488,50 @@ fn run_build_rejects_pack_exceeding_size_budget() {
             .exists()
     );
 }
+
+#[test]
+fn disambiguate_duplicate_keys_resolves_duplicate_entries_in_release_mode() {
+    let tmp = TempDirGuard::new("disambig-dups");
+    let d1 = r#"{"word":"amliz","original_title":"Reconstruction:Proto-Germanic/amliz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"m"}}],"forms":[{"form":"i-stem","tags":["class"]}],"senses":[{"glosses":["spelt"]}]}"#;
+    let d2 = r#"{"word":"amliz","original_title":"Reconstruction:Proto-Germanic/amliz","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"gem-noun","args":{"1":"f"}}],"forms":[{"form":"i-stem","tags":["class"]}],"senses":[{"glosses":["yellowhammer"]}]}"#;
+    let (extract_path, csha, uha) = write_extract_fixture(tmp.path(), &[d1, d2]);
+    let cfg = format!(
+        "[source]\nname = \"Wikt\"\ndump_date = \"2026-10-01\"\nextracted = \"2026-10-30\"\nwiktextract_commit = \"19f9a30\"\nextract = \"gem-pro-2026-10-01.jsonl.zst\"\nextract_sha256 = \"{csha}\"\nextract_content_sha256 = \"{uha}\"\n\n[language.gem-pro]\npairings = [\"gem-pro.elder-futhark\"]\ndisambiguate_duplicate_keys = true\n\n[release]\nmin_sdk = \"0.1.0\"\nfail_on_unexplained_form_differences = false\n"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/config.schema.json"))
+            .expect("config schema");
+    let cfg_json = serde_json::to_value(toml::from_str::<toml::Value>(&cfg).expect("toml"))
+        .expect("json value");
+    let validator = jsonschema::draft202012::new(&schema).expect("validator");
+    assert!(validator.is_valid(&cfg_json));
+
+    let repo = write_repo_files(
+        &tmp.path().join("repo"),
+        &csha,
+        &uha,
+        false,
+        WORKS_YAML,
+        REVIEWERS_YAML,
+        &[],
+    );
+    fs::write(&repo.config_path, &cfg).expect("write disambig config");
+    let out_dir = tmp.path().join("out");
+    let res = run_build(&BuildRequest {
+        language: "gem-pro",
+        data_version: "2026.10.01-1",
+        build_date: "2026-12-19",
+        mode: BuildMode::Release,
+        repo: &repo,
+        extract_path: &extract_path,
+        output_dir: &out_dir,
+        previous_pack_bytes: None,
+        download_base_url: None,
+        alphabet: None,
+        morphology: None,
+    })
+    .expect("release build with disambiguate_duplicate_keys succeeds");
+    assert!(res.report.ambiguous_records.is_empty());
+    assert!(res.report.errors.is_empty());
+    assert_eq!(res.report.counts.entries, 2);
+}

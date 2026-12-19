@@ -31,7 +31,7 @@ use crate::export::{
 };
 use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
-use crate::import::{ImportConfig, ImportError, ImportReport, import_jsonl};
+use crate::import::{ImportConfig, ImportError, ImportReport, ImportedEntry, import_jsonl};
 use crate::pack_writer::{
     DescendantInput, EntryInput, FormInput, FormOverrideInput, PackInput, PackMetaInput,
     PackWriter, SourceInput, WriterError,
@@ -248,6 +248,40 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
+    let mut used_nums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut empty_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+
+    for (idx, item) in imported.iter().enumerate() {
+        let key = (item.key.page.clone(), item.key.pos.clone());
+        if item.key.etymology_number.is_empty() {
+            empty_groups.entry(key).or_default().push(idx);
+        } else {
+            used_nums
+                .entry(key)
+                .or_default()
+                .insert(item.key.etymology_number.clone());
+        }
+    }
+
+    for (key, idxs) in empty_groups {
+        if idxs.len() <= 1 {
+            continue;
+        }
+        let used = used_nums.entry(key).or_default();
+        let mut next: u32 = 1;
+        for idx in idxs {
+            while used.contains(&next.to_string()) {
+                next += 1;
+            }
+            let assigned = next.to_string();
+            used.insert(assigned.clone());
+            imported[idx].key.etymology_number = assigned;
+            next += 1;
+        }
+    }
+}
+
 /// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
     run_build_with_max_pack_bytes(req, MAX_PACK_BYTES)
@@ -317,6 +351,9 @@ pub fn run_build_with_max_pack_bytes(
     let curated_files: Vec<CuratedFile> = load_curated_dir(&req.repo.curated_dir, req.language)?;
 
     let mut imported_work = import_report.imported;
+    if lang_cfg.disambiguate_duplicate_keys {
+        disambiguate_duplicate_import_keys(&mut imported_work);
+    }
     let mut working_id_map = id_map.clone();
     let (mut entries, apply_report) = apply_curated_on_import(
         &curated_files,
