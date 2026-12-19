@@ -18,9 +18,3 @@ jobs:
     uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@97df496bdfb74bf51fddba7985879f854dae3af8
     with:
       wasm-args: "-p wurda-lexicon"
-      checkout-siblings: "wurda-alphabet wurda-morphology"
-      alphabet-ref: "ad68ca31cc801e2780edbc814ddc553ea5183132"
-      morphology-ref: "55e021fdb6ff558ca2c02cf5b2a27ec571e5e051"
-    secrets:
-      WURDA_ALPHABET_READ_KEY: ${{ secrets.WURDA_ALPHABET_READ_KEY }}
-      WURDA_MORPHOLOGY_READ_KEY: ${{ secrets.WURDA_MORPHOLOGY_READ_KEY }}
