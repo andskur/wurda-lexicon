@@ -8,7 +8,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::error::PackError;
 use crate::format::{MAX_QUERY_CHARS, fold_term};
 use crate::model::EntryRef;
-use crate::pack::{EntryView, Pack};
+use crate::pack::Pack;
 
 /// Default maximum number of results returned by [`Pack::search`].
 pub const DEFAULT_SEARCH_LIMIT: u16 = 20;
@@ -127,6 +127,12 @@ struct CandidateMatch {
     kind_rank: u8,
     matched: MatchKind,
     gloss_preview: Option<String>,
+    entry_summary: Option<(
+        crate::model::StringId,
+        crate::model::StringId,
+        crate::model::StringId,
+        crate::model::Pos,
+    )>,
 }
 
 pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchResults, PackError> {
@@ -172,28 +178,61 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
         scan_truncated = true;
     }
 
-    let mut hits = Vec::with_capacity(best_by_entry.len());
+    let mut hits: Vec<(SearchHit, Option<crate::model::StringId>)> =
+        Vec::with_capacity(best_by_entry.len());
     for (entry_idx, cand) in best_by_entry {
-        let view = pack.entry_by_index_result(entry_idx)?;
-        let entry_ref = view.to_ref();
-        if let Some(lang_filter) = q.language
-            && entry_ref.lang != lang_filter
-        {
-            continue;
-        }
-        let gloss_preview = match cand.gloss_preview {
-            Some(p) => p,
-            None => default_gloss_preview(pack, &view)?,
-        };
-        hits.push(SearchHit {
-            entry: entry_ref,
-            matched: cand.matched,
-            score: cand.score,
-            gloss_preview,
-        });
+        let (entry_ref, default_gloss_id) =
+            if let (Some((id_sid, lang_sid, lemma_sid, pos)), Some(_)) =
+                (cand.entry_summary, cand.gloss_preview.as_ref())
+            {
+                let lang = pack.string_result(lang_sid)?;
+                if let Some(lang_filter) = q.language
+                    && lang != lang_filter
+                {
+                    continue;
+                }
+                let id = pack.string_result(id_sid)?;
+                let lemma = pack.string_result(lemma_sid)?;
+                (
+                    EntryRef {
+                        id,
+                        lemma,
+                        lang,
+                        pos,
+                    },
+                    None,
+                )
+            } else {
+                let view = pack.entry_by_index_result(entry_idx)?;
+                let entry_ref = view.to_ref();
+                if let Some(lang_filter) = q.language
+                    && entry_ref.lang != lang_filter
+                {
+                    continue;
+                }
+                let default_gloss_id = if cand.gloss_preview.is_none() {
+                    view.record()
+                        .senses
+                        .first()
+                        .and_then(|s| s.glosses.first())
+                        .map(|g| g.text)
+                } else {
+                    None
+                };
+                (entry_ref, default_gloss_id)
+            };
+        hits.push((
+            SearchHit {
+                entry: entry_ref,
+                matched: cand.matched,
+                score: cand.score,
+                gloss_preview: cand.gloss_preview.unwrap_or_default(),
+            },
+            default_gloss_id,
+        ));
     }
 
-    hits.sort_by(|a, b| {
+    hits.sort_by(|(a, _), (b, _)| {
         b.score
             .cmp(&a.score)
             .then_with(|| {
@@ -208,7 +247,17 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
 
     let truncated = hits.len() > effective_limit || scan_truncated;
     hits.truncate(effective_limit);
-    Ok(SearchResults { hits, truncated })
+    let mut final_hits = Vec::with_capacity(hits.len());
+    for (mut hit, default_gloss_id) in hits {
+        if let Some(gid) = default_gloss_id {
+            hit.gloss_preview = pack.string_result(gid)?;
+        }
+        final_hits.push(hit);
+    }
+    Ok(SearchResults {
+        hits: final_hits,
+        truncated,
+    })
 }
 
 fn has_pgmc_signal(query: &str) -> bool {
@@ -274,7 +323,7 @@ fn has_pgmc_signal(query: &str) -> bool {
 fn record_candidate(
     best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
     entry_idx: u32,
-    cand: CandidateMatch,
+    mut cand: CandidateMatch,
 ) {
     match best_by_entry.get_mut(&entry_idx) {
         None => {
@@ -284,7 +333,12 @@ fn record_candidate(
             let better = cand.score > existing.score
                 || (cand.score == existing.score && cand.kind_rank < existing.kind_rank);
             if better {
+                if cand.entry_summary.is_none() {
+                    cand.entry_summary = existing.entry_summary;
+                }
                 *existing = cand;
+            } else if existing.entry_summary.is_none() {
+                existing.entry_summary = cand.entry_summary;
             }
         }
     }
@@ -313,6 +367,7 @@ fn search_headwords(
                     kind_rank: 0,
                     matched: MatchKind::Headword,
                     gloss_preview: None,
+                    entry_summary: None,
                 },
             );
         }
@@ -348,6 +403,7 @@ fn search_headwords(
                     kind_rank: 3,
                     matched: MatchKind::HeadwordPrefix,
                     gloss_preview: None,
+                    entry_summary: None,
                 },
             );
         }
@@ -407,6 +463,7 @@ fn search_headwords(
                         kind_rank: rank,
                         matched: MatchKind::HeadwordTypo(dist as u8),
                         gloss_preview: None,
+                        entry_summary: None,
                     },
                 );
             }
@@ -442,6 +499,7 @@ fn search_forms(
                 kind_rank: 5,
                 matched: MatchKind::Form { slot },
                 gloss_preview: None,
+                entry_summary: None,
             },
         );
     }
@@ -505,13 +563,20 @@ fn search_glosses(
         .collect();
 
     let mut gloss_truncated = false;
+    let mut cached_entry: Option<(u32, crate::model::EntryRecord)> = None;
     for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
         if checked >= MAX_GLOSS_CANDIDATES {
             gloss_truncated = true;
             break;
         }
-        let view = pack.entry_by_index_result(entry_idx)?;
-        let Some(sense) = view.record().senses.get(sense_idx as usize) else {
+        let record = match &cached_entry {
+            Some((id, rec)) if *id == entry_idx => rec,
+            _ => {
+                let rec = pack.entry_record_by_index_result(entry_idx)?;
+                &cached_entry.insert((entry_idx, rec)).1
+            }
+        };
+        let Some(sense) = record.senses.get(sense_idx as usize) else {
             continue;
         };
 
@@ -548,6 +613,7 @@ fn search_glosses(
                     kind_rank: rank,
                     matched: MatchKind::Gloss { sense: sense_id },
                     gloss_preview: Some(preview),
+                    entry_summary: Some((record.id, record.lang, record.lemma, record.pos)),
                 },
             );
         }
@@ -614,13 +680,6 @@ fn gloss_query_variants(word: &str) -> Vec<String> {
     variants.sort();
     variants.dedup();
     variants
-}
-
-fn default_gloss_preview(pack: &Pack, view: &EntryView) -> Result<String, PackError> {
-    let Some(gloss) = view.record().senses.first().and_then(|s| s.glosses.first()) else {
-        return Ok(String::new());
-    };
-    pack.string_result(gloss.text)
 }
 
 const fn is_folded_digraph(c0: char, c1: char) -> bool {

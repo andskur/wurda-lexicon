@@ -1417,3 +1417,78 @@ fn bench_5mb_pack_open_and_verify() {
         shared.len()
     );
 }
+
+#[test]
+fn verify_rejects_deep_dag_descendant_count_mismatch_and_forged_postings_len() {
+    // 1. 65-node chain (height 65 > MAX_DESCENDANT_TREE_DEPTH = 64) rejected by Pack::verify.
+    let mut deep_input = sample_pack_input();
+    let src = wiktionary_source("swerda");
+    let rev = imported_review();
+    let mut node = DescendantInput {
+        lang: "enm".to_owned(),
+        term: "leaf".to_owned(),
+        target_id: None,
+        uncertain: false,
+        source: src.clone(),
+        review: rev.clone(),
+        children: Vec::new(),
+    };
+    for i in 0..64 {
+        node = DescendantInput {
+            lang: "ang".to_owned(),
+            term: format!("n{i}"),
+            target_id: None,
+            uncertain: false,
+            source: src.clone(),
+            review: rev.clone(),
+            children: vec![node],
+        };
+    }
+    deep_input.entries[0].etymology.descendants = vec![node];
+    let deep_bytes = PackWriter::write(&deep_input).expect("write deep chain");
+    let deep_pack = Pack::open(Arc::from(deep_bytes)).expect("open deep chain");
+    let err = deep_pack.verify().expect_err("depth 65 must fail verify");
+    assert_eq!(err.code(), "pack_archive");
+
+    // 2. Expanded descendant count mismatch against META.counts.descendants rejected by verify.
+    let mut mismatch_bytes = PackWriter::write(&sample_pack_input()).expect("write sample");
+    let table_end = HEADER_SIZE + 16 * SECTION_ENTRY_SIZE;
+    let meta_entry = SectionEntry::decode(
+        &mismatch_bytes[HEADER_SIZE..HEADER_SIZE + SECTION_ENTRY_SIZE],
+        table_end,
+        mismatch_bytes.len(),
+    )
+    .expect("meta entry");
+    let meta_range = meta_entry.byte_range().expect("meta range");
+    let mut meta: PackMeta =
+        postcard::from_bytes(&mismatch_bytes[meta_range.clone()]).expect("meta decode");
+    meta.counts.descendants = meta.counts.descendants.saturating_add(1);
+    let new_meta = postcard::to_stdvec(&meta).expect("meta encode");
+    assert_eq!(new_meta.len(), meta_range.len());
+    mismatch_bytes[meta_range.clone()].copy_from_slice(&new_meta);
+    let new_meta_hash: [u8; 32] = Sha256::digest(&new_meta).into();
+    mismatch_bytes[HEADER_SIZE + 24..HEADER_SIZE + 56].copy_from_slice(&new_meta_hash);
+    let mismatch_pack = Pack::open(Arc::from(mismatch_bytes)).expect("open mismatched META");
+    let err = mismatch_pack
+        .verify()
+        .expect_err("descendant count mismatch must fail verify");
+    assert_eq!(err.code(), "pack_archive");
+
+    // 3. Forged POSTINGS uncompressed_len = 0x7FFF_FFFF must fail verify without OOM/panic.
+    let mut forged_bytes = PackWriter::write(&sample_pack_input()).expect("write sample");
+    let post_dir = HEADER_SIZE + 4 * SECTION_ENTRY_SIZE;
+    let post_entry = SectionEntry::decode(
+        &forged_bytes[post_dir..post_dir + SECTION_ENTRY_SIZE],
+        table_end,
+        forged_bytes.len(),
+    )
+    .expect("postings entry");
+    let post_range = post_entry.byte_range().expect("postings range");
+    forged_bytes[post_range.start..post_range.start + 4]
+        .copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    let new_post_hash: [u8; 32] = Sha256::digest(&forged_bytes[post_range]).into();
+    forged_bytes[post_dir + 24..post_dir + 56].copy_from_slice(&new_post_hash);
+    let err = Pack::open(Arc::from(forged_bytes))
+        .expect_err("forged uncompressed_len must fail open without OOM/panic");
+    assert_eq!(err.code(), "pack_archive");
+}

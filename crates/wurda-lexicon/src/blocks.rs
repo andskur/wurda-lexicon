@@ -16,7 +16,7 @@ pub const BLOCK_SIZE: u32 = 32_768;
 pub const MAX_ZSTD_WINDOW_SIZE: u64 = 128 * 1024;
 
 /// Maximum number of decompressed blocks retained in [`BlockCache`].
-pub const BLOCK_CACHE_CAPACITY: usize = 8;
+pub const BLOCK_CACHE_CAPACITY: usize = 64;
 
 /// Section directory flag bit marking a block-compressed section.
 pub const SECTION_FLAG_BLOCK_COMPRESSED: u32 = 0x0000_0001;

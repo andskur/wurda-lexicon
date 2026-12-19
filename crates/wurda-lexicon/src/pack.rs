@@ -8,14 +8,15 @@ use fst::Streamer;
 use sha2::{Digest, Sha256};
 
 use crate::blocks::{
-    BlockCache, BlockIndex, SECTION_FLAG_BLOCK_COMPRESSED, SectionBacking, SectionReader,
-    decompress_zstd_block_with, new_bounded_decoder,
+    BLOCK_SIZE, BlockCache, BlockIndex, SECTION_FLAG_BLOCK_COMPRESSED, SectionBacking,
+    SectionReader, decompress_zstd_block_with, new_bounded_decoder,
 };
 use crate::codec::{
     ETYM_NODE_CHUNK_STRIDE, STRING_CHUNK_STRIDE, decode_delta_postings_at, decode_names_section,
-    decode_redirects_section, decode_reviews_section, decode_source_record, read_chunked_header,
-    read_chunked_item_with_header, read_indexed_header, read_indexed_item_with_header,
-    validate_chunked_section, validate_delta_postings_section, validate_indexed_section,
+    decode_redirects_section, decode_reviews_section, decode_source_record,
+    read_chunked_item_with_offsets, read_chunked_offsets, read_indexed_item_with_offsets,
+    read_indexed_offsets, validate_chunked_section, validate_delta_postings_section,
+    validate_indexed_section,
 };
 use crate::error::PackError;
 use crate::format::{
@@ -72,6 +73,7 @@ struct TableBacking {
     backing: SectionBacking,
     count: u32,
     data_start: usize,
+    offsets: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -153,24 +155,26 @@ impl Pack {
         let open_chunked = |kind: SectionKind, stride: u32| -> Result<TableBacking, PackError> {
             let backing = build_backing(kind)?;
             let reader = SectionReader::new(&bytes, kind.as_u32(), &backing, &cache);
-            let (count, data_start) = read_chunked_header(&reader, stride)?;
+            let (count, data_start, offsets) = read_chunked_offsets(&reader, stride)?;
             Ok(TableBacking {
                 kind: kind.as_u32(),
                 backing,
                 count,
                 data_start,
+                offsets,
             })
         };
 
         let open_indexed = |kind: SectionKind| -> Result<TableBacking, PackError> {
             let backing = build_backing(kind)?;
             let reader = SectionReader::new(&bytes, kind.as_u32(), &backing, &cache);
-            let (count, data_start) = read_indexed_header(&reader)?;
+            let (count, data_start, offsets) = read_indexed_offsets(&reader)?;
             Ok(TableBacking {
                 kind: kind.as_u32(),
                 backing,
                 count,
                 data_start,
+                offsets,
             })
         };
 
@@ -316,6 +320,8 @@ impl Pack {
         })?;
 
         let mut etym_node_count = 0u32;
+        let mut subtree_size: Vec<u64> = Vec::with_capacity(inner.etym_nodes.count as usize);
+        let mut subtree_height: Vec<u32> = Vec::with_capacity(inner.etym_nodes.count as usize);
         with_flat(
             &inner.etym_nodes.backing,
             inner.etym_nodes.kind,
@@ -323,7 +329,24 @@ impl Pack {
                 etym_node_count =
                     validate_chunked_section(reader, ETYM_NODE_CHUNK_STRIDE, |node_id, slice| {
                         let node = decode_etym_node(slice, node_id)?;
-                        validate_node_bounds(&node, string_count, source_count, review_count)
+                        validate_node_bounds(&node, string_count, source_count, review_count)?;
+                        let mut size = 1u64;
+                        let mut max_child_height = 0u32;
+                        for &child in &node.children {
+                            let cidx = child.0 as usize;
+                            size = size.saturating_add(subtree_size[cidx]);
+                            max_child_height = max_child_height.max(subtree_height[cidx]);
+                        }
+                        let height = max_child_height.saturating_add(1);
+                        if height as usize > crate::etymology::MAX_DESCENDANT_TREE_DEPTH {
+                            return Err(PackError::Archive(format!(
+                                "ETYM_NODES subtree depth {height} exceeds maximum of {}",
+                                crate::etymology::MAX_DESCENDANT_TREE_DEPTH
+                            )));
+                        }
+                        subtree_size.push(size);
+                        subtree_height.push(height);
+                        Ok(())
                     })?;
                 Ok(())
             },
@@ -351,6 +374,8 @@ impl Pack {
             Ok(())
         })?;
 
+        let expected_descendants = u64::from(inner.meta.counts.descendants);
+        let mut total_descendants = 0u64;
         with_flat(&inner.etym.backing, inner.etym.kind, &mut |reader| {
             let etym_count = validate_indexed_section(reader, |_id, slice| {
                 let etym = decode_etym_record(slice)?;
@@ -360,11 +385,26 @@ impl Pack {
                     source_count,
                     review_count,
                     etym_node_count,
-                )
+                )?;
+                for &nid in &etym.root_nodes {
+                    total_descendants =
+                        total_descendants.saturating_add(subtree_size[nid.0 as usize]);
+                    if total_descendants > expected_descendants {
+                        return Err(PackError::Archive(
+                            "expanded descendant count exceeds META counts.descendants".to_owned(),
+                        ));
+                    }
+                }
+                Ok(())
             })?;
             if etym_count != entry_count {
                 return Err(PackError::Archive(
                     "ETYM count does not match ENTRIES".to_owned(),
+                ));
+            }
+            if total_descendants != expected_descendants {
+                return Err(PackError::Archive(
+                    "expanded descendant count does not match META counts.descendants".to_owned(),
                 ));
             }
             Ok(())
@@ -436,11 +476,12 @@ impl Pack {
     pub fn string_result(&self, id: StringId) -> Result<String, PackError> {
         let t = &self.inner.strings;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_chunked_item_with_header(
+        let bytes = read_chunked_item_with_offsets(
             &reader,
             t.count,
             STRING_CHUNK_STRIDE,
             t.data_start,
+            &t.offsets,
             id.0,
         )?;
         String::from_utf8(bytes)
@@ -466,7 +507,8 @@ impl Pack {
     pub fn source(&self, id: SourceId) -> Result<SourceRef, PackError> {
         let t = &self.inner.sources;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_indexed_item_with_header(&reader, t.count, t.data_start, id.0)?;
+        let bytes =
+            read_indexed_item_with_offsets(&reader, t.count, t.data_start, &t.offsets, id.0)?;
         decode_source_record(&bytes)
     }
 
@@ -483,11 +525,12 @@ impl Pack {
     pub fn etym_node(&self, id: EtymNodeId) -> Result<DescendantNode, PackError> {
         let t = &self.inner.etym_nodes;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_chunked_item_with_header(
+        let bytes = read_chunked_item_with_offsets(
             &reader,
             t.count,
             ETYM_NODE_CHUNK_STRIDE,
             t.data_start,
+            &t.offsets,
             id.0,
         )?;
         decode_etym_node(&bytes, id.0)
@@ -548,12 +591,20 @@ impl Pack {
         self.entry_by_index(index)
     }
 
-    /// Looks up an entry directly by its zero-based entry number, surfacing decode errors.
-    pub fn entry_by_index_result(&self, index: u32) -> Result<EntryView, PackError> {
+    pub(crate) fn entry_record_by_index_result(
+        &self,
+        index: u32,
+    ) -> Result<EntryRecord, PackError> {
         let t = &self.inner.entries;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_indexed_item_with_header(&reader, t.count, t.data_start, index)?;
-        let record = decode_entry_record(&bytes)?;
+        let bytes =
+            read_indexed_item_with_offsets(&reader, t.count, t.data_start, &t.offsets, index)?;
+        decode_entry_record(&bytes)
+    }
+
+    /// Looks up an entry directly by its zero-based entry number, surfacing decode errors.
+    pub fn entry_by_index_result(&self, index: u32) -> Result<EntryView, PackError> {
+        let record = self.entry_record_by_index_result(index)?;
         let id = self.string_result(record.id)?;
         let lemma = self.string_result(record.lemma)?;
         let lang = self.string_result(record.lang)?;
@@ -581,7 +632,8 @@ impl Pack {
     pub fn forms_by_index_result(&self, index: u32) -> Result<FormsView, PackError> {
         let t = &self.inner.forms;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_indexed_item_with_header(&reader, t.count, t.data_start, index)?;
+        let bytes =
+            read_indexed_item_with_offsets(&reader, t.count, t.data_start, &t.offsets, index)?;
         let forms = decode_forms_record(&bytes)?;
         Ok(FormsView {
             pack: self.clone(),
@@ -604,7 +656,8 @@ impl Pack {
     pub fn etymology_by_index_result(&self, index: u32) -> Result<EtymologyView, PackError> {
         let t = &self.inner.etym;
         let reader = SectionReader::new(&self.inner.bytes, t.kind, &t.backing, &self.inner.cache);
-        let bytes = read_indexed_item_with_header(&reader, t.count, t.data_start, index)?;
+        let bytes =
+            read_indexed_item_with_offsets(&reader, t.count, t.data_start, &t.offsets, index)?;
         let etym = decode_etym_record(&bytes)?;
         Ok(EtymologyView {
             pack: self.clone(),
@@ -1031,7 +1084,7 @@ fn check_non_overlapping(sections: &[SectionEntry]) -> Result<(), PackError> {
 
 fn decompress_all_blocks(section: &[u8], index: &BlockIndex) -> Result<Vec<u8>, PackError> {
     let total = index.uncompressed_len() as usize;
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(total.min(BLOCK_SIZE as usize));
     let mut decoder = new_bounded_decoder();
     for block_idx in 0..index.block_count() {
         let expected_len = index.expected_block_len(block_idx)?;

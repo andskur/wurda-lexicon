@@ -28,7 +28,7 @@ The Lexicon is the dictionary behind Wurda. It has four parts joined by one pack
 
 ## Non-functional
 
-- Reader: no I/O, no `unsafe` code in Wurda code (`#![forbid(unsafe_code)]`), builds for `wasm32-unknown-unknown`, `Send + Sync`, and uses a bounded decompression cache of 8 blocks.
+- Reader: no I/O, no `unsafe` code in Wurda code (`#![forbid(unsafe_code)]`), builds for `wasm32-unknown-unknown`, `Send + Sync`, and uses a bounded decompression cache of 64 blocks (2 MiB max).
 - Reproducible: the same extract, curated layer, engine versions and config give a byte-identical pack. No timestamps beyond the configured data version. Compression uses single-threaded zstd at a fixed level, and interning and node numbering are deterministic.
 - Size budget: the Proto-Germanic pack with all forms is at most 5,000,000 bytes on disk and as a download.
 - Speed budget (measured in `--release` on the real Proto-Germanic pack, both cold cache and warm cache): `Pack::open` under 20 ms; `search` (exact, prefix, 1-typo, 2-typo, gloss), `forms`, `by_form`, `by_rune_key`, and `walk_etymology` each under 10 ms.
@@ -240,7 +240,7 @@ When `flags & 0x0000_0001 != 0`, the section payload is:
 
 Block `i` must decompress to exact length `min(32_768, uncompressed_len - i * 32_768)`. The writer compresses single-threaded at fixed zstd level `15` with `content_size_flag = true` and `checksum_flag = false`. The reader uses pure-Rust `ruzstd`, enforcing a window size cap of at most 128 KiB and a strict output length cap equal to the expected block length (at most 32,768 bytes), returning `pack_archive` on any error, truncation, bad frame, or excess output.
 
-Logical records, chunks, and posting lists are addressed by uncompressed byte offset and may straddle a 32 KiB block boundary. The reader assembles cross-block reads sequentially across consecutive blocks through the 8-block cache: if a single read spans more than 8 blocks, blocks are streamed in order and older blocks may be evicted from the cache without failing. Any read extending past `uncompressed_len`, or any block failing decompression or exact-length checks, returns `pack_archive`.
+Logical records, chunks, and posting lists are addressed by uncompressed byte offset and may straddle a 32 KiB block boundary. The reader assembles cross-block reads sequentially across consecutive blocks through the 64-block cache (2 MiB max): if a single read spans more than 64 blocks, blocks are streamed in order and older blocks may be evicted from the cache without failing. Any read extending past `uncompressed_len`, or any block failing decompression or exact-length checks, returns `pack_archive`.
 
 ### Binary record encodings
 
@@ -268,7 +268,7 @@ Section payloads (logical uncompressed bytes for block-compressed sections):
 ### Versioning and validation
 
 - A minor version may add section kinds; readers ignore kinds they do not know. A major version changes records; the SDK refuses an unsupported major.
-- `Pack::open` validates the magic, format major `2`, header and known-section flags, alignment and bounds, `META`, `NAMES`, `REDIRECTS`, `REVIEWS`, all five FST headers and CRC32C checksums, and the block index headers (plus item counts from block 0) of all block-compressed sections. It does not decompress all blocks on open so opening stays under 20 ms.
+- `Pack::open` validates the magic, format major `2`, header and known-section flags, alignment and bounds, `META`, `NAMES`, `REDIRECTS`, `REVIEWS`, all five FST headers and CRC32C checksums, and the block index headers plus table offset arrays (about 153 KiB total for the Proto-Germanic pack) of all block-compressed sections. It does not decompress all record payloads on open so opening stays under 20 ms.
 - `Pack::verify_bytes` validates the header, directory bounds, flags and alignment, and the SHA-256 of every section's stored bytes.
 - `Pack::verify` runs `verify_bytes`, decompresses and validates every block and every record of all compressed sections, checks all string, source, review and node bounds and DAG acyclicity (`child < parent`), and validates all five FST key streams and posting offsets.
 - On-demand decompression and record decoding validate lengths, bounds, flags, UTF-8 and DAG invariants, returning `pack_archive` and never panicking.
@@ -302,7 +302,7 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 
 - Owns the pack bytes as a shared buffer (`Arc<[u8]>`); immutable, `Send + Sync`, zero I/O, and zero `unsafe` in Wurda code.
 - Lookups: by ID with redirects, by exact lemma, search, forms of an entry, entries for a form, entries for a rune key, etymology and descendants, name elements by position.
-- Decodes compact records on demand through a bounded 8-block LRU cache of decompressed 32 KiB blocks and returns views (`EntryView`, `FormsView`, `EtymologyView`) holding owned decoded records rather than borrowing strings from the pack bytes.
+- Decodes compact records on demand through a bounded 64-block LRU cache (2 MiB max) of decompressed 32 KiB blocks and returns views (`EntryView`, `FormsView`, `EtymologyView`) holding owned decoded records rather than borrowing strings from the pack bytes.
 - Keeps existing method names and semantics; `.archived()` is replaced by `.record()` / `.forms()` / `.etymology()`, `Pack::string` returns `Option<String>`, and fallible accessors (`lookup`, `lookup_forms`, `lookup_etymology`, `string_result`, `resolve_source_id`, `resolve_review_id`, `resolve_rune_key`) surface `PackError`.
 - With on-demand block decoding, infallible-typed accessors (`entry`, `forms`, `etymology`, `by_lemma`, `by_form`, `by_rune_key`, `name_elements`) return `None` or an empty `Vec` (skipping unreadable entries) on a corrupt block or invalid record and never panic. Callers that need to distinguish corruption from not-found must use the fallible `lookup*` accessors (and `Pack::search` / `Pack::walk_etymology`, which return `Result`).
 
@@ -555,6 +555,6 @@ Implementation stages in order.
 
 - The stable ID format, and whether element entries (hlewa-) get their own IDs.
 - Whether to keep Wiktionary's forms in the pack for entries Wurda cannot generate yet.
-- postcard for the metadata section and bytecheck validation on open.
+- postcard for the metadata section and lazy header checks on open (full record validation in `Pack::verify`).
 - Stop words and plural stripping for gloss search.
 - Mirroring data releases to a CDN, and when.

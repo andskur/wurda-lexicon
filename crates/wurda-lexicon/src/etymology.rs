@@ -343,9 +343,20 @@ impl Pack {
             return Ok((Vec::new(), true));
         }
 
+        struct CachedDescNode {
+            lang: String,
+            term: String,
+            target_id: Option<String>,
+            uncertain: bool,
+            source: ResolvedSource,
+            review: ResolvedReview,
+            children: Vec<EtymNodeId>,
+        }
+
         let mut source_cache: HashMap<SourceId, ResolvedSource> = HashMap::new();
         source_cache.insert(inherited_source, self.resolve_source_id(inherited_source)?);
         let mut review_cache: HashMap<ReviewId, ResolvedReview> = HashMap::new();
+        let mut node_cache: HashMap<EtymNodeId, CachedDescNode> = HashMap::new();
 
         // Pre-order DFS frame: `(node_id, parent_slot_in_flat, depth)`.
         let mut stack: Vec<(EtymNodeId, Option<usize>, usize)> =
@@ -369,22 +380,36 @@ impl Pack {
             }
             *remaining_budget -= 1;
 
-            let node = self.etym_node(node_id)?;
-            let src_id = node.own_source.unwrap_or(inherited_source);
-            let source = match source_cache.get(&src_id) {
-                Some(s) => s.clone(),
-                None => {
-                    let s = self.resolve_source_id(src_id)?;
-                    source_cache.insert(src_id, s.clone());
-                    s
-                }
-            };
-            let review = match review_cache.get(&node.review) {
-                Some(r) => r.clone(),
-                None => {
-                    let r = self.resolve_review_id(node.review)?;
-                    review_cache.insert(node.review, r.clone());
-                    r
+            let cached = match node_cache.entry(node_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let node = self.etym_node(node_id)?;
+                    let src_id = node.own_source.unwrap_or(inherited_source);
+                    let source = match source_cache.get(&src_id) {
+                        Some(s) => s.clone(),
+                        None => {
+                            let s = self.resolve_source_id(src_id)?;
+                            source_cache.insert(src_id, s.clone());
+                            s
+                        }
+                    };
+                    let review = match review_cache.get(&node.review) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let r = self.resolve_review_id(node.review)?;
+                            review_cache.insert(node.review, r.clone());
+                            r
+                        }
+                    };
+                    e.insert(CachedDescNode {
+                        lang: self.string_result(node.lang)?,
+                        term: self.string_result(node.term)?,
+                        target_id: node.target_id.map(|s| self.string_result(s)).transpose()?,
+                        uncertain: node.uncertain,
+                        source,
+                        review,
+                        children: node.children,
+                    })
                 }
             };
 
@@ -392,17 +417,17 @@ impl Pack {
             flat.push((
                 parent_slot,
                 ResolvedDescendant {
-                    lang: self.string_result(node.lang)?,
-                    term: self.string_result(node.term)?,
-                    target_id: node.target_id.map(|s| self.string_result(s)).transpose()?,
-                    uncertain: node.uncertain,
-                    source,
-                    review,
+                    lang: cached.lang.clone(),
+                    term: cached.term.clone(),
+                    target_id: cached.target_id.clone(),
+                    uncertain: cached.uncertain,
+                    source: cached.source.clone(),
+                    review: cached.review.clone(),
                     children: Vec::new(),
                 },
             ));
 
-            for &child in node.children.iter().rev() {
+            for &child in cached.children.iter().rev() {
                 stack.push((child, Some(my_slot), depth + 1));
             }
         }
@@ -486,11 +511,11 @@ impl EtymologyView {
         if max_nodes == 0 {
             return Ok((Vec::new(), true));
         }
-        let entry_view = self.pack.entry_by_index_result(self.entry_index)?;
-        let inherited_source =
-            *entry_view.record().sources.first().ok_or_else(|| {
-                PackError::Archive("entry missing required sources[0]".to_owned())
-            })?;
+        let entry_rec = self.pack.entry_record_by_index_result(self.entry_index)?;
+        let inherited_source = *entry_rec
+            .sources
+            .first()
+            .ok_or_else(|| PackError::Archive("entry missing required sources[0]".to_owned()))?;
         let mut budget = max_nodes;
         self.pack.build_descendants_tree_bounded(
             &self.etym.root_nodes,

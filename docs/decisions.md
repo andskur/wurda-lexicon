@@ -237,24 +237,24 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
   2. Replace format 1.0 completely (format 1.0 was never published), define 16 required sections (`1..=16`), remove `rkyv` from both `wurda-lexicon` and `wurda-lexicon-builder`, encode all non-FST, non-`META` records with compact LEB128 varints, store strings/sources/reviews/descendant nodes by reference, chunk `STRINGS` and `ETYM_NODES` with stride 32, and delta-encode `POSTINGS` and `NAMES`.
 - **Choice:** Option 2.
   1. **16 required sections (`1..=16`)**: Add `ETYM_NODES = 14` (chunked stride 32, block-compressed), `SOURCES = 15` (offset-indexed, block-compressed, keeping Wiktionary URLs explicitly rather than deriving them), and `REVIEWS = 16` (raw, eagerly decoded at `Pack::open`). Drop `rkyv` from `ENTRIES`, `FORMS`, `ETYM`, `NAMES`, and `REDIRECTS` so `rkyv` is removed completely from both crates.
-  2. **Stride-32 chunked offset tables**: `STRINGS` and `ETYM_NODES` use `[count: u32 LE][stride: u32 LE (= 32)][chunk_offsets: [u32 LE; ceil(count / 32) + 1]][chunks]`, with each item prefixed by `byte_len: vu32`. This cuts offset tables from roughly 1.95 MB (62 blocks) to roughly 60 KB (3 blocks), reducing both size and cache pressure on the 8-block reader cache.
+  2. **Stride-32 chunked offset tables**: `STRINGS` and `ETYM_NODES` use `[count: u32 LE][stride: u32 LE (= 32)][chunk_offsets: [u32 LE; ceil(count / 32) + 1]][chunks]`, with each item prefixed by `byte_len: vu32`. This cuts offset tables from roughly 1.95 MB (62 blocks) to roughly 60 KB (3 blocks), reducing both size and cache pressure on the 64-block reader cache (2 MiB max).
   3. **Single string pool and rune keys**: Every string in the pack is stored once in `STRINGS`. Rune keys are stored as `(prefix: StringId, body: StringId)` split at the first `':'` inclusive (or `("", key)` when no `':'` is present), so `prefix + body` reproduces every rune key losslessly without repeating pairing prefixes.
   4. **Deterministic hash-consed descendant DAG**: `ETYM_NODES` deduplicates descendant nodes on `(lang, term, uncertain, target_id, own_source, review, children)` and numbers them in post-order (children before parents, first seen, entries in ascending ID order). Every child ID inside node `N` must satisfy `child < N`, preventing cycles in O(1) per edge. The writer sets `has_own_source = true` if and only if a node's source differs from its owning entry's `sources[0]`; otherwise it inherits the owning entry's `sources[0]`, so source-less nodes are safely shared even across entries with different first sources.
   5. **Delta-encoded postings and names**: `POSTINGS` lists store `(entry_idx_delta, secondary, flags)` triples, and `NAMES` stores delta-encoded `entry_idx` lists. `REDIRECTS` stores sorted inline length-prefixed UTF-8 strings so `Pack::open` requires zero decompression.
 - **Reason:** Eliminates duplicated wiktextract subtrees, inline unshared strings, and repeated Wiktionary provenance records while removing the `rkyv` dependency and keeping exact round-trip fidelity with zero `unsafe` in Wurda code.
 - **Spec section:** `docs/spec.md` (Summary, Non-functional, Pack format, Errors)
 
-## 2026-12-19: 32 KiB zstd block compression with ruzstd reader and bounded 8-block cache
+## 2026-12-19: 32 KiB zstd block compression with ruzstd reader and bounded 64-block cache
 
 - **Question:** Which compression scheme and pure-Rust decoder should format 2.0 use so packs stay under 5 MB both on disk and as a download, build deterministically, and stay `wasm32`-clean with bounded memory?
 - **Options:**
   1. Use C-backed `zstd-sys` in the reader (breaks `wasm32-unknown-unknown` builds) or compress whole sections as single streams (hurts random-access latency).
-  2. Compress `STRINGS`, `ENTRIES`, `FORMS`, `ETYM`, `ETYM_NODES`, `SOURCES`, and `POSTINGS` as 32 KiB independent zstd frames with a block index, encode with single-threaded `zstd` in the builder at fixed level `15` (`content_size_flag = true`, `checksum_flag = false`), and decode with pure-Rust `ruzstd` (`0.9`, MIT) in the reader through an 8-block LRU cache.
+  2. Compress `STRINGS`, `ENTRIES`, `FORMS`, `ETYM`, `ETYM_NODES`, `SOURCES`, and `POSTINGS` as 32 KiB independent zstd frames with a block index, encode with single-threaded `zstd` in the builder at fixed level `15` (`content_size_flag = true`, `checksum_flag = false`), and decode with pure-Rust `ruzstd` (`0.9`, MIT) in the reader through a 64-block LRU cache (2 MiB max).
 - **Choice:** Option 2.
   1. **Decoder selection**: `ruzstd` (`0.9`, MIT license, pure Rust, builds for `wasm32-unknown-unknown`, only optional transitive dep `twox-hash` under MIT, passes `cargo deny`, zero `unsafe` in Wurda code) replaces C-backed decompression in the reader. The builder keeps `zstd` (`=0.13.6`) solely for native compression.
   2. **Block container and flags**: Section flag bit 0 (`SECTION_FLAG_BLOCK_COMPRESSED = 0x0000_0001`) marks compressed sections; raw sections (`META`, the five FSTs, `NAMES`, `REDIRECTS`, `REVIEWS`) require `flags == 0`. Header `sha256` digests cover the stored (compressed) bytes.
-  3. **Bounds and concurrency**: Each block decompresses to exact expected length `min(32_768, uncompressed_len - i * 32_768)`. The reader caps zstd window size at 128 KiB and rejects any truncation, error, or excess output with `PackError::Archive`. Records, chunks, and posting lists may straddle 32 KiB block boundaries; cross-block reads stream consecutive blocks sequentially through the cache without requiring every block of one read to stay resident at once. A `Mutex<BlockCache>` holding at most 8 decompressed blocks inside `Arc<PackInner>` keeps `Pack` `Clone + Send + Sync` with bounded memory.
-  4. **Validation split**: `Pack::open` checks magic, major `2`, flags, bounds, alignment, raw sections (`META`, `NAMES`, `REDIRECTS`, `REVIEWS`), FST headers/CRC32C, and block index headers (plus item counts from block 0) without decompressing all blocks. `Pack::verify_bytes` checks stored SHA-256 digests, and `Pack::verify` decompresses and validates every block, record, table index, DAG invariant, and FST stream.
+  3. **Bounds and concurrency**: Each block decompresses to exact expected length `min(32_768, uncompressed_len - i * 32_768)`. The reader caps zstd window size at 128 KiB and rejects any truncation, error, or excess output with `PackError::Archive`. Records, chunks, and posting lists may straddle 32 KiB block boundaries; cross-block reads stream consecutive blocks sequentially through the cache without requiring every block of one read to stay resident at once. A `Mutex<BlockCache>` holding at most 64 decompressed blocks (2 MiB max) inside `Arc<PackInner>` keeps `Pack` `Clone + Send + Sync` with bounded memory.
+  4. **Validation split**: `Pack::open` checks magic, major `2`, flags, bounds, alignment, raw sections (`META`, `NAMES`, `REDIRECTS`, `REVIEWS`), FST headers/CRC32C, and block index headers (plus table offset arrays) without decompressing all record payloads. `Pack::verify_bytes` checks stored SHA-256 digests, and `Pack::verify` decompresses and validates every block, record, table index, DAG invariant, and FST stream.
 - **Reason:** Independent 32 KiB blocks give fast random access and small memory footprint while achieving the under-5 MB target deterministically across platforms and `wasm32`.
 - **Spec section:** `docs/spec.md` (Non-functional, Pack format, Security)
 
@@ -263,7 +263,7 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 - **Question:** How should `Pack` views and accessors change once records live inside compressed blocks rather than directly addressable `rkyv` archives?
 - **Options:**
   1. Keep lifetime-borrowed `EntryView<'a>` / `FormsView<'a>` / `EtymologyView<'a>` pointing into a global arena or keeping all blocks decompressed in memory.
-  2. Return owned views (`EntryView`, `FormsView`, `EtymologyView`) decoded on demand through the 8-block cache, pre-resolve `id`, `lemma`, and `lang` on `EntryView` while keeping `EntryRecord` ID-indexed, replace `.archived()` with `.record()` / `.forms()` / `.etymology()`, return `Option<String>` from `Pack::string`, and add fallible accessors returning `Result<_, PackError>`.
+  2. Return owned views (`EntryView`, `FormsView`, `EtymologyView`) decoded on demand through the 64-block cache (2 MiB max), pre-resolve `id`, `lemma`, and `lang` on `EntryView` while keeping `EntryRecord` ID-indexed, replace `.archived()` with `.record()` / `.forms()` / `.etymology()`, return `Option<String>` from `Pack::string`, and add fallible accessors returning `Result<_, PackError>`.
 - **Choice:** Option 2.
   - Keep existing method names and semantics where possible (`entry`, `by_lemma`, `search`, `forms`, `by_form`, `by_rune_key`, `etymology`, `name_elements`, `resolve`, `lookup`, `walk_etymology`).
   - Align the `docs/spec.md` Rust API snippet for `Pack::search` with its existing `Result<SearchResults, PackError>` signature (introduced in the 2026-12-17 reader search entry to report `query_too_long`).
@@ -272,3 +272,28 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
   - Add `lookup_forms`, `lookup_etymology`, `string_result`, `resolve_source_id`, `resolve_review_id`, and `resolve_rune_key` so callers can handle corrupt-block or out-of-range errors explicitly via `PackError`.
 - **Reason:** Matches the fact that compressed blocks cannot lend `&'a str` directly from pack bytes, keeps memory bounded, and lets the SDK copy/return values cleanly with explicit error propagation.
 - **Spec section:** `docs/spec.md` (Reader, Rust API, Errors)
+
+## 2026-12-19: Raise block cache to 64 blocks and pre-load table offset arrays
+
+- **Question:** Why did the initial 8-block shared LRU cache miss the 10 ms query latency budget on the real 5,760-entry Proto-Germanic pack (`4,703,602` bytes), and what bounded memory trade-off restores sub-10 ms latencies across lookups, walks, and gloss search?
+- **Options:**
+  1. Keep an 8-block cache (256 KiB): offset tables alone occupy roughly 5 of the 8 slots, so queries thrash across 7 compressed sections (with `search("the")` / `search("a")` at 26 to 53 ms and worst `walk_etymology` at 28 to 37 ms even after pre-loading offset tables).
+  2. Pre-load the 6 table offset arrays (about 153 KiB total) at `Pack::open`, raise `BLOCK_CACHE_CAPACITY` from `8` to `64` blocks (2 MiB max bounded LRU), cache `(id, lang, lemma, pos)` on gloss candidates in `search_glosses` so `execute_search` skips a second `ENTRIES` decode, and memoize decoded `EtymNodeId` entries within each `build_descendants_tree_bounded` walk.
+- **Choice:** Option 2.
+- **Measured `--release` timings** on the 5,760-entry Proto-Germanic pack (`4,703,602` bytes; `349,706` strings, `5,783` sources, `1` review, `133,654` unique `ETYM_NODES`, `480,269` expanded descendants):
+  - `Pack::open` median: `1.96 ms` (budget `< 20 ms`); `Pack::verify`: `151.6 ms`
+  - `search("sword")`: `3.02 ms` cold / `1.01 ms` warm
+  - `search("swerda")`: `1.94 ms` cold / `0.65 ms` warm
+  - 1-typo `search("swerdx")`: `1.53 ms` cold / `0.56 ms` warm
+  - 2-typo `search("thurasiz")`: `1.36 ms` cold / `0.88 ms` warm
+  - `forms("gem-pro/swerda-1")`: `0.22 ms` cold / `0.001 ms` warm
+  - `by_form`: `0.82 ms` cold / `0.007 ms` warm
+  - `by_rune_key`: `0.80 ms` cold / `0.008 ms` warm
+  - `walk_etymology("gem-pro/swerda-1", 4)`: `2.81 ms` cold / `0.044 ms` warm
+  - `walk_etymology("gem-pro/ertho-2", 4)`: `2.33 ms` cold / `0.039 ms` warm
+  - Worst `walk_etymology(*, 4)` (`gem-pro/steuraz-1`): `2.09 ms`
+  - Full `ertho-2` tree: `9.31 ms` (down from 650 to 990 ms)
+  - High-cardinality single-stop-word gloss queries (scanning up to `MAX_GLOSS_CANDIDATES = 2048` entries): `search("the")` `15.08 ms` cold / `1.54 ms` warm; `search("a")` `16.38 ms` cold / `3.46 ms` warm. On a completely cold cache these decompress over 40 blocks across `ENTRIES` and `STRINGS` on first touch; warm queries stay well under 10 ms.
+  - `report.compute_diff` (5,760 unchanged entries with structural bottom-up SHA-256 node digests): `705.73 ms` (down from about 56 s).
+- **Reason:** 2 MiB is still compact for desktop, mobile, and `wasm32`, eliminates cross-section cache thrashing, and brings every required lookup, search, and walk well under budget with zero format change.
+- **Spec section:** `docs/spec.md` (Non-functional, Pack format, Reader)

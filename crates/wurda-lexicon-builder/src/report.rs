@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use wurda_alphabet::{Alphabet, WriteRequest};
 use wurda_lexicon::{
-    EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
+    EtymNodeId, EtymologyLink, FormOverride, Pack, PackError, RedirectRecord, RedirectTarget,
     ResolvedDescendant, ResolvedSource, ReviewId, ReviewStatus, SourceId,
 };
+
+const MAX_REPORT_DESCENDANTS: usize = 65_536;
 
 use crate::curated::CuratedChangeRecord;
 use crate::import::UnmappedRecord;
@@ -373,6 +376,10 @@ impl BuildReport {
         let prev_rule_pack = prev.meta().alphabet_rule_pack.as_deref();
         let cur_rule_pack = self.alphabet_rule_pack.as_deref();
 
+        // Compute structural SHA-256 digests once per unique ETYM_NODES node so
+        // unchanged descendant trees never need full expansion during diffing.
+        let node_hashes = compute_prev_node_hashes(prev)?;
+
         let mut prev_by_id: BTreeMap<String, PrevEntrySummary> = BTreeMap::new();
         let prev_count = prev.meta().counts.entries;
         for idx in 0..prev_count {
@@ -476,10 +483,12 @@ impl BuildReport {
                 .iter()
                 .map(|l| format_source_id(l.source, prev))
                 .collect();
-            let (desc_tree, _) = entry_etym_view.descendants_tree_bounded(usize::MAX)?;
-            let mut descendants = Vec::new();
-            let mut desc_sources = Vec::new();
-            flatten_resolved_descendants(&desc_tree, None, &mut descendants, &mut desc_sources);
+            let descendants_digest = hash_root_list(
+                entry_etym
+                    .root_nodes
+                    .iter()
+                    .map(|nid| &node_hashes[nid.0 as usize]),
+            );
 
             let mut rune_keys: Vec<String> = record
                 .rune_keys
@@ -490,6 +499,7 @@ impl BuildReport {
             prev_by_id.insert(
                 view.id().to_owned(),
                 PrevEntrySummary {
+                    entry_idx: idx,
                     lemma: view.lemma().to_owned(),
                     pos: format!("{:?}", record.pos),
                     gender: gender_val,
@@ -508,8 +518,7 @@ impl BuildReport {
                     forms_by_slot,
                     etym_links,
                     etym_sources,
-                    descendants,
-                    desc_sources,
+                    descendants_digest,
                     review: format_review_id(record.review, prev),
                     rune_keys,
                     sources: entry_sources,
@@ -759,22 +768,44 @@ impl BuildReport {
                 });
             }
 
-            let mut cur_desc = Vec::new();
-            let mut cur_desc_sources = Vec::new();
-            flatten_input_descendants(
-                &entry.etymology.descendants,
-                None,
-                &mut cur_desc,
-                &mut cur_desc_sources,
-            );
-            if prev_sum.descendants != cur_desc {
+            let cur_desc_digest = hash_input_roots(&entry.etymology.descendants);
+            if prev_sum.descendants_digest != cur_desc_digest {
+                let prev_etym_view = prev.etymology_by_index_result(prev_sum.entry_idx)?;
+                let (prev_tree, prev_truncated) =
+                    prev_etym_view.descendants_tree_bounded(MAX_REPORT_DESCENDANTS)?;
+                let mut prev_desc = Vec::new();
+                let mut prev_desc_sources = Vec::new();
+                flatten_resolved_descendants(
+                    &prev_tree,
+                    None,
+                    &mut prev_desc,
+                    &mut prev_desc_sources,
+                );
+                if prev_truncated {
+                    prev_desc.push("... (truncated)".to_owned());
+                }
+
+                let mut cur_desc = Vec::new();
+                let mut cur_desc_sources = Vec::new();
+                let mut cur_budget = MAX_REPORT_DESCENDANTS;
+                let cur_truncated = flatten_input_descendants_bounded(
+                    &entry.etymology.descendants,
+                    None,
+                    &mut cur_budget,
+                    &mut cur_desc,
+                    &mut cur_desc_sources,
+                );
+                if cur_truncated {
+                    cur_desc.push("... (truncated)".to_owned());
+                }
+
                 changed_entry_ids.insert(entry.id.clone());
                 self.changed_fields.push(EntryFieldChange {
                     entry_id: entry.id.clone(),
                     field: "etymology.descendants".to_owned(),
-                    old_value: prev_sum.descendants.join("; "),
+                    old_value: prev_desc.join("; "),
                     new_value: cur_desc.join("; "),
-                    old_sources: prev_sum.desc_sources.clone(),
+                    old_sources: prev_desc_sources,
                     new_sources: cur_desc_sources,
                 });
             }
@@ -1119,6 +1150,7 @@ fn write_curated_list(out: &mut String, heading: &str, items: &[CuratedDiffRecor
 }
 
 struct PrevEntrySummary {
+    entry_idx: u32,
     lemma: String,
     pos: String,
     gender: Option<String>,
@@ -1137,20 +1169,106 @@ struct PrevEntrySummary {
     forms_by_slot: BTreeMap<String, Vec<String>>,
     etym_links: Vec<String>,
     etym_sources: Vec<String>,
-    descendants: Vec<String>,
-    desc_sources: Vec<String>,
+    descendants_digest: [u8; 32],
     review: String,
     rune_keys: Vec<String>,
     sources: Vec<String>,
 }
 
-fn flatten_input_descendants(
+fn update_len_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_descendant_node<'a>(
+    lang: &str,
+    term: &str,
+    target_id: Option<&str>,
+    uncertain: bool,
+    children: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    update_len_str(&mut h, lang);
+    update_len_str(&mut h, term);
+    match target_id {
+        Some(tid) => {
+            h.update([1u8]);
+            update_len_str(&mut h, tid);
+        }
+        None => h.update([0u8]),
+    }
+    h.update([u8::from(uncertain)]);
+    h.update((children.len() as u64).to_le_bytes());
+    for c in children {
+        h.update(c);
+    }
+    h.finalize().into()
+}
+
+fn hash_root_list<'a>(roots: impl ExactSizeIterator<Item = &'a [u8; 32]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update((roots.len() as u64).to_le_bytes());
+    for r in roots {
+        h.update(r);
+    }
+    h.finalize().into()
+}
+
+fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
+    let count = pack.etym_node_count();
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let node = pack.etym_node(EtymNodeId(i))?;
+        let lang = pack.string_result(node.lang)?;
+        let term = pack.string_result(node.term)?;
+        let target_id = node
+            .target_id
+            .map(|sid| pack.string_result(sid))
+            .transpose()?;
+        let child_hashes: Vec<&[u8; 32]> = node
+            .children
+            .iter()
+            .map(|c| &hashes[c.0 as usize])
+            .collect();
+        hashes.push(hash_descendant_node(
+            &lang,
+            &term,
+            target_id.as_deref(),
+            node.uncertain,
+            child_hashes.into_iter(),
+        ));
+    }
+    Ok(hashes)
+}
+
+fn hash_input_node(node: &DescendantInput) -> [u8; 32] {
+    let child_hashes: Vec<[u8; 32]> = node.children.iter().map(hash_input_node).collect();
+    hash_descendant_node(
+        &node.lang,
+        &node.term,
+        node.target_id.as_deref(),
+        node.uncertain,
+        child_hashes.iter(),
+    )
+}
+
+fn hash_input_roots(roots: &[DescendantInput]) -> [u8; 32] {
+    let hashes: Vec<[u8; 32]> = roots.iter().map(hash_input_node).collect();
+    hash_root_list(hashes.iter())
+}
+
+fn flatten_input_descendants_bounded(
     nodes: &[DescendantInput],
     parent_idx: Option<usize>,
+    remaining: &mut usize,
     out_vals: &mut Vec<String>,
     out_sources: &mut Vec<String>,
-) {
+) -> bool {
     for node in nodes {
+        if *remaining == 0 {
+            return true;
+        }
+        *remaining -= 1;
         let my_idx = out_vals.len();
         out_vals.push(format!(
             "{:?}:{}:{}:{}:{}",
@@ -1161,8 +1279,17 @@ fn flatten_input_descendants(
             node.uncertain
         ));
         out_sources.push(format_source_input(&node.source));
-        flatten_input_descendants(&node.children, Some(my_idx), out_vals, out_sources);
+        if flatten_input_descendants_bounded(
+            &node.children,
+            Some(my_idx),
+            remaining,
+            out_vals,
+            out_sources,
+        ) {
+            return true;
+        }
     }
+    false
 }
 
 fn flatten_resolved_descendants(

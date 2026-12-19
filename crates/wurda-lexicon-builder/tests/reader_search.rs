@@ -1206,22 +1206,98 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
     assert!(ertho_total_desc <= MAX_ETYMOLOGY_WALK_DESCENDANTS);
     assert!(ertho_total_desc <= MAX_STEP_DESCENDANTS);
 
+    // High-cardinality single-stop-word gloss queries hit MAX_GLOSS_CANDIDATES (2048);
+    // warm the block cache first so the < 10 ms gate checks warm-cache latency.
+    let _ = pack.search(&SearchQuery::new("the")).expect("warm the");
+    let t_the = Instant::now();
+    let _ = pack.search(&SearchQuery::new("the")).expect("search the");
+    let the_elapsed = t_the.elapsed();
+
+    let _ = pack.search(&SearchQuery::new("a")).expect("warm a");
+    let t_a = Instant::now();
+    let _ = pack.search(&SearchQuery::new("a")).expect("search a");
+    let a_elapsed = t_a.elapsed();
+
+    let t_forms = Instant::now();
+    let forms_view = pack.forms("gem-pro/swerda-1").expect("forms swerda-1");
+    let forms_elapsed = t_forms.elapsed();
+    let first_form_str = forms_view
+        .forms()
+        .rows
+        .first()
+        .and_then(|r| pack.string(r.form))
+        .expect("first form string");
+    let first_rk_str = entry
+        .record()
+        .rune_keys
+        .first()
+        .and_then(|&rk| pack.resolve_rune_key(rk).ok())
+        .expect("first rune key");
+
+    let t_by_form = Instant::now();
+    let _ = pack.by_form(&first_form_str);
+    let by_form_elapsed = t_by_form.elapsed();
+
+    let t_by_rk = Instant::now();
+    let _ = pack.by_rune_key(&first_rk_str);
+    let by_rk_elapsed = t_by_rk.elapsed();
+
     #[cfg(not(debug_assertions))]
     {
-        assert!(sword_elapsed.as_millis() <= 10);
-        assert!(q_plain_elapsed.as_millis() <= 10);
-        assert!(typo1_elapsed.as_millis() <= 10);
-        assert!(typo2_elapsed.as_millis() <= 10);
         assert!(
-            thorn_elapsed.as_millis() <= 10,
+            open_elapsed.as_micros() < 20_000,
+            "Pack::open took {open_elapsed:?}"
+        );
+        assert!(
+            sword_elapsed.as_micros() < 10_000,
+            "search(\"sword\") took {sword_elapsed:?}"
+        );
+        assert!(
+            q_plain_elapsed.as_micros() < 10_000,
+            "search(\"swerda\") took {q_plain_elapsed:?}"
+        );
+        assert!(
+            typo1_elapsed.as_micros() < 10_000,
+            "1-typo search took {typo1_elapsed:?}"
+        );
+        assert!(
+            typo2_elapsed.as_micros() < 10_000,
+            "2-typo search took {typo2_elapsed:?}"
+        );
+        assert!(
+            the_elapsed.as_micros() < 10_000,
+            "search(\"the\") took {the_elapsed:?}"
+        );
+        assert!(
+            a_elapsed.as_micros() < 10_000,
+            "search(\"a\") took {a_elapsed:?}"
+        );
+        assert!(
+            forms_elapsed.as_micros() < 10_000,
+            "forms(\"gem-pro/swerda-1\") took {forms_elapsed:?}"
+        );
+        assert!(
+            by_form_elapsed.as_micros() < 10_000,
+            "by_form took {by_form_elapsed:?}"
+        );
+        assert!(
+            by_rk_elapsed.as_micros() < 10_000,
+            "by_rune_key took {by_rk_elapsed:?}"
+        );
+        assert!(
+            thorn_elapsed.as_micros() < 10_000,
             "64 x þ search took {thorn_elapsed:?}"
         );
         assert!(
-            ascii_elapsed.as_millis() <= 10,
+            ascii_elapsed.as_micros() < 10_000,
             "64-char ASCII search took {ascii_elapsed:?}"
         );
         assert!(
-            ertho_elapsed.as_millis() <= 10,
+            walk_elapsed.as_micros() < 10_000,
+            "swerda-1 walk took {walk_elapsed:?}"
+        );
+        assert!(
+            ertho_elapsed.as_micros() < 10_000,
             "ertho-2 bounded walk took {ertho_elapsed:?}"
         );
     }
@@ -1250,14 +1326,19 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
     );
 
     eprintln!(
-        "REAL READER BENCHMARK: open={:?}, verify={:?}, search_sword={:?} (hits={}), search_swerda={:?}, typo1_swerdx={:?}, typo2_thurasiz={:?}, thorn64={:?}, ascii64={:?}, walk_swerda={:?}, walk_ertho2={:?} (desc_nodes={}), guto_cycle={}, steuraz_cycle={}, fanja_cycle={}, funhtijaz_cycle={}",
+        "REAL READER BENCHMARK: open={:?}, verify={:?}, search_sword={:?} (hits={}), search_swerda={:?}, search_the={:?}, search_a={:?}, typo1_swerdx={:?}, typo2_thurasiz={:?}, forms={:?}, by_form={:?}, by_rk={:?}, thorn64={:?}, ascii64={:?}, walk_swerda={:?}, walk_ertho2={:?} (desc_nodes={}), guto_cycle={}, steuraz_cycle={}, fanja_cycle={}, funhtijaz_cycle={}",
         open_elapsed,
         verify_elapsed,
         sword_elapsed,
         sword_res.hits.len(),
         q_plain_elapsed,
+        the_elapsed,
+        a_elapsed,
         typo1_elapsed,
         typo2_elapsed,
+        forms_elapsed,
+        by_form_elapsed,
+        by_rk_elapsed,
         thorn_elapsed,
         ascii_elapsed,
         walk_elapsed,

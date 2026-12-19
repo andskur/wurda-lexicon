@@ -172,6 +172,104 @@ fn chunk_header(
     Ok((count, data_start))
 }
 
+/// Reads and validates a chunked section header and offset table into memory.
+pub fn read_chunked_offsets(
+    reader: &SectionReader<'_>,
+    expected_stride: u32,
+) -> Result<(u32, usize, Vec<u32>), PackError> {
+    if reader.uncompressed_len() < 12 {
+        return Err(arch_err("truncated chunked section header"));
+    }
+    let count = reader.read_u32_le(0)?;
+    let stride = reader.read_u32_le(4)?;
+    if stride != expected_stride || stride == 0 {
+        return Err(arch_err("invalid chunk stride"));
+    }
+    let chunk_count = count.div_ceil(stride) as usize;
+    let offsets_count = chunk_count
+        .checked_add(1)
+        .ok_or_else(|| arch_err("chunk offset table overflow"))?;
+    let offsets_bytes = offsets_count
+        .checked_mul(4)
+        .ok_or_else(|| arch_err("chunk offset table overflow"))?;
+    let data_start = 8usize
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| arch_err("chunk data start overflow"))?;
+    if data_start > reader.uncompressed_len() {
+        return Err(arch_err("truncated chunk offset table"));
+    }
+    let raw = reader.read_range(8, data_start)?;
+    let mut offsets = Vec::with_capacity(offsets_count);
+    for chunk in raw.as_chunks::<4>().0 {
+        offsets.push(u32::from_le_bytes(*chunk));
+    }
+    let data_len = reader.uncompressed_len() - data_start;
+    if offsets[0] != 0 {
+        return Err(arch_err("first chunk offset must be zero"));
+    }
+    for pair in offsets.windows(2) {
+        if pair[1] < pair[0] {
+            return Err(arch_err("chunk offsets must be monotonic"));
+        }
+    }
+    if offsets[chunk_count] as usize != data_len {
+        return Err(arch_err("trailing bytes in chunked section"));
+    }
+    Ok((count, data_start, offsets))
+}
+
+/// Reads a single item payload from a chunked section using pre-loaded offsets.
+pub fn read_chunked_item_with_offsets(
+    reader: &SectionReader<'_>,
+    count: u32,
+    expected_stride: u32,
+    data_start: usize,
+    offsets: &[u32],
+    index: u32,
+) -> Result<Vec<u8>, PackError> {
+    if index >= count {
+        return Err(arch_err("chunked item index out of range"));
+    }
+    let chunk_idx = (index / expected_stride) as usize;
+    let in_chunk = (index % expected_stride) as usize;
+    let rel_start = *offsets
+        .get(chunk_idx)
+        .ok_or_else(|| arch_err("chunk offset index out of range"))? as usize;
+    let rel_end = *offsets
+        .get(chunk_idx + 1)
+        .ok_or_else(|| arch_err("chunk offset index out of range"))? as usize;
+    let chunk_start = data_start
+        .checked_add(rel_start)
+        .ok_or_else(|| arch_err("chunk start overflow"))?;
+    let chunk_end = data_start
+        .checked_add(rel_end)
+        .ok_or_else(|| arch_err("chunk end overflow"))?;
+    if rel_end < rel_start || chunk_end > reader.uncompressed_len() {
+        return Err(arch_err("invalid chunk offset range"));
+    }
+    let chunk = reader.read_range(chunk_start, chunk_end)?;
+    let mut r = SliceReader::new(&chunk);
+    let expected_items = (count - chunk_idx as u32 * expected_stride).min(expected_stride) as usize;
+    let mut found = None;
+    for i in 0..expected_items {
+        let len = r.vu32()? as usize;
+        let end = r
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| arch_err("chunk item length overflow"))?;
+        let slice = r
+            .bytes
+            .get(r.pos..end)
+            .ok_or_else(|| arch_err("truncated chunk item"))?;
+        r.pos = end;
+        if i == in_chunk {
+            found = Some(slice.to_vec());
+        }
+    }
+    r.finish()?;
+    found.ok_or_else(|| arch_err("missing item inside chunk"))
+}
+
 /// Validates and parses the header of a chunked section, returning `(count, data_start)`.
 pub fn read_chunked_header(
     reader: &SectionReader<'_>,
@@ -313,6 +411,75 @@ fn indexed_header(reader: &SectionReader<'_>) -> Result<(u32, usize), PackError>
         return Err(arch_err("trailing bytes in indexed section"));
     }
     Ok((count, data_start))
+}
+
+/// Reads and validates an offset-indexed section header and offset table into memory.
+pub fn read_indexed_offsets(
+    reader: &SectionReader<'_>,
+) -> Result<(u32, usize, Vec<u32>), PackError> {
+    if reader.uncompressed_len() < 8 {
+        return Err(arch_err("truncated indexed section header"));
+    }
+    let count = reader.read_u32_le(0)?;
+    let offsets_count = (count as usize)
+        .checked_add(1)
+        .ok_or_else(|| arch_err("indexed offset table overflow"))?;
+    let offsets_bytes = offsets_count
+        .checked_mul(4)
+        .ok_or_else(|| arch_err("indexed offset table overflow"))?;
+    let data_start = 4usize
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| arch_err("indexed data start overflow"))?;
+    if data_start > reader.uncompressed_len() {
+        return Err(arch_err("truncated indexed offset table"));
+    }
+    let raw = reader.read_range(4, data_start)?;
+    let mut offsets = Vec::with_capacity(offsets_count);
+    for chunk in raw.as_chunks::<4>().0 {
+        offsets.push(u32::from_le_bytes(*chunk));
+    }
+    let data_len = reader.uncompressed_len() - data_start;
+    if offsets[0] != 0 {
+        return Err(arch_err("first indexed offset must be zero"));
+    }
+    for pair in offsets.windows(2) {
+        if pair[1] < pair[0] {
+            return Err(arch_err("indexed offsets must be monotonic"));
+        }
+    }
+    if offsets[count as usize] as usize != data_len {
+        return Err(arch_err("trailing bytes in indexed section"));
+    }
+    Ok((count, data_start, offsets))
+}
+
+/// Reads a single blob from an offset-indexed section using pre-loaded offsets.
+pub fn read_indexed_item_with_offsets(
+    reader: &SectionReader<'_>,
+    count: u32,
+    data_start: usize,
+    offsets: &[u32],
+    index: u32,
+) -> Result<Vec<u8>, PackError> {
+    if index >= count {
+        return Err(arch_err("indexed item index out of range"));
+    }
+    let rel_start = *offsets
+        .get(index as usize)
+        .ok_or_else(|| arch_err("indexed offset out of range"))? as usize;
+    let rel_end = *offsets
+        .get(index as usize + 1)
+        .ok_or_else(|| arch_err("indexed offset out of range"))? as usize;
+    let start = data_start
+        .checked_add(rel_start)
+        .ok_or_else(|| arch_err("indexed item start overflow"))?;
+    let end = data_start
+        .checked_add(rel_end)
+        .ok_or_else(|| arch_err("indexed item end overflow"))?;
+    if rel_end < rel_start || end > reader.uncompressed_len() {
+        return Err(arch_err("invalid indexed item offset"));
+    }
+    reader.read_range(start, end)
 }
 
 /// Validates and parses an offset-indexed section header, returning `(count, data_start)`.
