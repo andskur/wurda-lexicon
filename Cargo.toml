@@ -13,7 +13,7 @@ license = "MPL-2.0"
 repository = "https://github.com/andskur/wurda-lexicon"
 
 [workspace.dependencies]
-base64 = "0.22"
+base64 = "0.23"
 blake2 = "0.11"
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -34,7 +34,7 @@ toml = "1.2"
 unicode-normalization = "0.1"
 wurda-alphabet = "0.1.0"
 wurda-morphology = "0.2.0"
-zstd = { version = "=0.13.6", default-features = false }
+zstd = { version = "=0.14.5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
