@@ -12,6 +12,7 @@ pub mod etymology;
 pub mod format;
 pub mod manifest;
 pub mod model;
+pub mod names;
 pub mod pack;
 #[doc(hidden)]
 pub mod record_codec;
@@ -39,6 +40,11 @@ pub use model::{
     PackMeta, PackSource, Pos, Position, RedirectRecord, RedirectTarget, RedirectsSection,
     Resolution, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef,
     StringId, WiktionaryForm, WiktionarySource, WorkSource,
+};
+pub use names::{
+    AttestedNameRecord, FemaleNameEnding, FemaleRuleMeta, FirstElementForm, FirstNameElement,
+    FirstPartRuleMeta, NameElementsData, NameEvidence, NameLemmaAlias, NameReview, NameSource,
+    SecondNameElement, decode_name_elements_section, encode_name_elements_section,
 };
 pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
 pub use search::{

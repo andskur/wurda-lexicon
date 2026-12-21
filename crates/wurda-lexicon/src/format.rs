@@ -62,11 +62,13 @@ pub enum SectionKind {
     Sources = 15,
     /// Deduplicated LEB128 varint review records table (`REVIEWS`).
     Reviews = 16,
+    /// Optional postcard-encoded name-elements dataset (`NAME_ELEMENTS`, format minor 1).
+    NameElements = 17,
 }
 
 impl SectionKind {
-    /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 16] = [
+    /// Required section kinds present in every Format 2.x pack (`1..=16`).
+    pub const REQUIRED: [Self; 16] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -83,6 +85,27 @@ impl SectionKind {
         Self::EtymNodes,
         Self::Sources,
         Self::Reviews,
+    ];
+
+    /// All known section kinds in canonical directory order.
+    pub const ALL: [Self; 17] = [
+        Self::Meta,
+        Self::Strings,
+        Self::Entries,
+        Self::Forms,
+        Self::Postings,
+        Self::FstId,
+        Self::FstLemma,
+        Self::FstForm,
+        Self::FstGloss,
+        Self::FstRunekey,
+        Self::Names,
+        Self::Etym,
+        Self::Redirects,
+        Self::EtymNodes,
+        Self::Sources,
+        Self::Reviews,
+        Self::NameElements,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -104,6 +127,7 @@ impl SectionKind {
             14 => Some(Self::EtymNodes),
             15 => Some(Self::Sources),
             16 => Some(Self::Reviews),
+            17 => Some(Self::NameElements),
             _ => None,
         }
     }

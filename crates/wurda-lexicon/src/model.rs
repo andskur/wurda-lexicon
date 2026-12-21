@@ -82,7 +82,9 @@ pub enum AffixKind {
 }
 
 /// Grammatical gender.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerdeSerialize, SerdeDeserialize,
+)]
 pub enum Gender {
     /// Masculine gender.
     Masc,
@@ -93,7 +95,9 @@ pub enum Gender {
 }
 
 /// Review status attached to a fact or entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerdeSerialize, SerdeDeserialize,
+)]
 pub enum ReviewStatus {
     /// Imported directly from Wiktionary without manual review.
     Imported,

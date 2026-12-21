@@ -12,8 +12,9 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
-    DataVersion, FormOrigin, Gender, ManifestError, OverrideKind, Pack, PackError, PackSource,
-    RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
+    DataVersion, FormOrigin, Gender, ManifestError, NameElementsData, NameKind, NameSource,
+    OverrideKind, Pack, PackError, PackSource, Position, RedirectRecord, RedirectTarget,
+    ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -32,9 +33,10 @@ use crate::export::{
 use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
 use crate::import::{ImportConfig, ImportError, ImportReport, ImportedEntry, import_jsonl};
+use crate::name_elements::{load_name_elements_file, validate_name_elements};
 use crate::pack_writer::{
-    DescendantInput, EntryInput, FormInput, FormOverrideInput, PackInput, PackMetaInput,
-    PackWriter, SourceInput, WriterError,
+    DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, PackInput, PackMetaInput,
+    PackWriter, ReviewInput, SourceInput, WriterError,
 };
 use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
@@ -468,6 +470,27 @@ pub fn run_build_with_max_pack_bytes(
         .map(|r| (r.old_id.clone(), r.target.clone()))
         .collect();
 
+    // Step 4b: Load optional data/<lang>/name-elements.yaml and populate section 11 metadata.
+    let name_elements_path = req
+        .repo
+        .config_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| {
+            root.join("data")
+                .join(req.language)
+                .join("name-elements.yaml")
+        });
+    let name_elements: Option<NameElementsData> = match name_elements_path {
+        Some(path) if path.exists() => {
+            let data = load_name_elements_file(&path)?;
+            validate_name_elements(&data, req.language, &active_ids)?;
+            apply_name_elements_to_entries(&mut entries, &data);
+            Some(data)
+        }
+        _ => None,
+    };
+
     // Step 5: Validate sources and classes.
     let classes_by_id: BTreeMap<String, &ClassInfo> = morphology
         .classes(req.language)
@@ -578,7 +601,10 @@ pub fn run_build_with_max_pack_bytes(
     let stem = format!("wurda-lexicon-{}-{}", req.language, req.data_version);
     let pack_filename = format!("{stem}.wpk");
     let pack_path = req.output_dir.join(&pack_filename);
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write(&pack_input)?);
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_name_elements(
+        &pack_input,
+        name_elements.as_ref(),
+    )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
     if pack_arc.len() > max_pack_bytes {
@@ -607,16 +633,20 @@ pub fn run_build_with_max_pack_bytes(
         )
     });
     let pack_url = format!("{}/{}", base_url.trim_end_matches('/'), pack_filename);
+    let mut manifest_pack = build_manifest_pack(
+        format!("lexicon-{}", req.language),
+        req.language,
+        pack_url,
+        &pack_arc,
+        format!("{pack_filename}.minisig"),
+    );
+    if name_elements.is_some() {
+        manifest_pack.format = format!("{}.1", wurda_lexicon::FORMAT_MAJOR);
+    }
     let manifest = ReleaseManifest::new(
         req.data_version,
         &config.release.min_sdk,
-        vec![build_manifest_pack(
-            format!("lexicon-{}", req.language),
-            req.language,
-            pack_url,
-            &pack_arc,
-            format!("{pack_filename}.minisig"),
-        )],
+        vec![manifest_pack],
     );
     let manifest_bytes = manifest.to_json_vec()?;
     let manifest_path = req.output_dir.join("manifest.json");
@@ -716,6 +746,86 @@ fn collect_redirects(id_map: &IdMap) -> Vec<RedirectRecord> {
     }
     out.sort_by(|a, b| a.old_id.cmp(&b.old_id));
     out
+}
+
+fn name_sources_to_inputs(sources: &[NameSource]) -> Vec<SourceInput> {
+    sources
+        .iter()
+        .map(|src| match src {
+            NameSource::Wiktionary { page, dump_date } => SourceInput::Wiktionary {
+                page: page.clone(),
+                url: format!("https://en.wiktionary.org/wiki/{}", page.replace(' ', "_")),
+                dump_date: dump_date.clone(),
+            },
+            NameSource::Inscription { inscription } => SourceInput::Inscription {
+                inscription: inscription.clone(),
+            },
+        })
+        .collect()
+}
+
+fn apply_name_elements_to_entries(entries: &mut [EntryInput], data: &NameElementsData) {
+    let first_by_id: BTreeMap<&str, _> = data
+        .first_elements
+        .iter()
+        .map(|el| (el.entry_id.as_str(), el))
+        .collect();
+    let second_by_id: BTreeMap<&str, _> = data
+        .second_elements
+        .iter()
+        .map(|el| (el.entry_id.as_str(), el))
+        .collect();
+
+    for entry in entries {
+        if entry.name.is_some() {
+            continue;
+        }
+        let first = first_by_id.get(entry.id.as_str()).copied();
+        let second = second_by_id.get(entry.id.as_str()).copied();
+        if first.is_none() && second.is_none() {
+            continue;
+        }
+
+        let mut positions = Vec::new();
+        let mut sources = Vec::new();
+        let mut compounding_stem = None;
+        let mut gender = None;
+        let mut review = None;
+
+        if let Some(el) = first {
+            positions.push(Position::First);
+            compounding_stem = el.forms.first().map(|f| f.form.clone());
+            sources.extend(name_sources_to_inputs(&el.sources));
+            review = Some(ReviewInput {
+                status: el.review.status,
+                by: el.review.by.clone(),
+                date: el.review.date.clone(),
+            });
+        }
+        if let Some(el) = second {
+            positions.push(Position::Second);
+            gender = Some(el.gender);
+            if sources.is_empty() {
+                sources.extend(name_sources_to_inputs(&el.sources));
+            }
+            if review.is_none() {
+                review = Some(ReviewInput {
+                    status: el.review.status,
+                    by: el.review.by.clone(),
+                    date: el.review.date.clone(),
+                });
+            }
+        }
+
+        entry.name = Some(NameInput {
+            kind: NameKind::Element,
+            positions,
+            compounding_stem,
+            gender,
+            sources,
+            review: review.expect("at least one element matched"),
+        });
+    }
 }
 
 fn validate_entry_sources(entries: &[EntryInput], works: &WorksFile, report: &mut BuildReport) {

@@ -27,6 +27,7 @@ use crate::model::{
     HitKind, PackMeta, Position, RedirectRecord, RedirectTarget, Resolution, ReviewId,
     ReviewRecord, RuneKeyRef, SourceId, SourceRef, StringId,
 };
+use crate::names::{NameElementsData, decode_name_elements_section};
 use crate::record_codec::{
     decode_entry_record, decode_etym_node, decode_etym_record, decode_forms_record,
 };
@@ -92,6 +93,7 @@ struct PackInner {
     meta: PackMeta,
     names_first: Vec<u32>,
     names_second: Vec<u32>,
+    name_elements_data: Option<NameElementsData>,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -205,6 +207,11 @@ impl Pack {
             check_opt_sid(rev.date, strings.count, "REVIEWS.date")?;
         }
 
+        let name_elements_data = known[(SectionKind::NameElements.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, _)| decode_name_elements_section(&bytes[range.clone()]))
+            .transpose()?;
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, _) = take(kind)?;
             let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
@@ -237,6 +244,7 @@ impl Pack {
                 meta,
                 names_first: names.first_position,
                 names_second: names.second_position,
+                name_elements_data,
                 redirects,
                 reviews,
                 fst_id,
@@ -692,6 +700,11 @@ impl Pack {
         out
     }
 
+    /// Returns the optional curated name-elements dataset from section `17`, if present.
+    pub fn name_elements_data(&self) -> Option<&NameElementsData> {
+        self.inner.name_elements_data.as_ref()
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -1026,7 +1039,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 16],
+    known: [Option<(Range<usize>, u32)>; 17],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1034,7 +1047,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 16] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; 17] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
@@ -1057,7 +1070,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     }
 
     check_non_overlapping(&sections)?;
-    for kind in SectionKind::ALL {
+    for kind in SectionKind::REQUIRED {
         if known[(kind.as_u32() as usize) - 1].is_none() {
             return Err(PackError::Bounds(format!(
                 "missing required section {}",
