@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fst",
  "minisign-verify",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon-builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "blake2",
@@ -1233,9 +1233,9 @@ dependencies = [
 
 [[package]]
 name = "wurda-morphology"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc4018a427add2ef71fd023bbc9a631aeb65d58310ad7e9ee34af3f667895087"
+checksum = "ab6ac8a4266b98e80bb21dfdec5ac0564b84d4f5c80e9fedbfe554344726c17a"
 dependencies = [
  "postcard",
  "serde",
