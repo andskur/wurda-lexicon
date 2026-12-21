@@ -10,6 +10,7 @@ pub mod export;
 pub mod extract;
 pub mod ids;
 pub mod import;
+pub mod name_elements;
 pub mod pack_writer;
 pub mod report;
 #[cfg(feature = "test-signing")]
@@ -50,6 +51,7 @@ pub use ids::{
 pub use import::{
     ImportConfig, ImportError, ImportKey, ImportReport, ImportedEntry, UnmappedRecord, import_jsonl,
 };
+pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,

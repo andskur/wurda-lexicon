@@ -14,16 +14,17 @@ use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
     SectionKind, align_up_16, encode_indexed_blobs, fold_term,
 };
+use wurda_lexicon::names::encode_name_elements_section;
 use wurda_lexicon::record_codec::{
     encode_entry_record, encode_etym_node, encode_etym_record, encode_forms_record,
 };
 use wurda_lexicon::{
     AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymNodeId, EtymologyLink,
     EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, InscriptionSource,
-    LEMMA_POSTING_SLOT, NameData, NameKind, NamesSection, OverrideKind, PackCounts, PackError,
-    PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord, ReviewId, ReviewRecord,
-    ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef, StringId, WiktionaryForm,
-    WiktionarySource, WorkSource,
+    LEMMA_POSTING_SLOT, NameData, NameElementsData, NameKind, NamesSection, OverrideKind,
+    PackCounts, PackError, PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord,
+    ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef, StringId,
+    WiktionaryForm, WiktionarySource, WorkSource,
 };
 
 use crate::block_writer::compress_block_section;
@@ -497,12 +498,21 @@ impl Interners {
     }
 }
 
-/// Serializes [`PackInput`] into the deterministic Format 2.0 `WURDAPK\0` pack format.
+/// Serializes [`PackInput`] into the deterministic Format 2.0 or 2.1 `WURDAPK\0` pack format.
 pub struct PackWriter;
 
 impl PackWriter {
     /// Builds a deterministic, 16-byte section-aligned Format 2.0 lexicon pack buffer.
     pub fn write(input: &PackInput) -> Result<Vec<u8>, WriterError> {
+        Self::write_with_name_elements(input, None)
+    }
+
+    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer, optionally
+    /// embedding section 17 (`NAME_ELEMENTS`) with format minor version `1`.
+    pub fn write_with_name_elements(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+    ) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -739,7 +749,7 @@ impl PackWriter {
         let meta_bytes =
             postcard::to_stdvec(&meta).map_err(|err| WriterError::Postcard(err.to_string()))?;
 
-        let sections = [
+        let mut sections = vec![
             (SectionKind::Meta, 0u32, meta_bytes),
             (
                 SectionKind::Strings,
@@ -782,11 +792,25 @@ impl PackWriter {
             (SectionKind::Reviews, 0, reviews_bytes),
         ];
 
-        assemble_container(&sections)
+        let minor = if let Some(data) = name_elements {
+            sections.push((
+                SectionKind::NameElements,
+                0,
+                encode_name_elements_section(data)?,
+            ));
+            1
+        } else {
+            FORMAT_MINOR
+        };
+
+        assemble_container(&sections, minor)
     }
 }
 
-fn assemble_container(sections: &[(SectionKind, u32, Vec<u8>)]) -> Result<Vec<u8>, WriterError> {
+fn assemble_container(
+    sections: &[(SectionKind, u32, Vec<u8>)],
+    minor: u16,
+) -> Result<Vec<u8>, WriterError> {
     let dir_size = HEADER_SIZE + sections.len() * SECTION_ENTRY_SIZE;
     let mut out = vec![0u8; dir_size];
 
@@ -813,7 +837,7 @@ fn assemble_container(sections: &[(SectionKind, u32, Vec<u8>)]) -> Result<Vec<u8
 
     let header = PackHeader {
         major: FORMAT_MAJOR,
-        minor: FORMAT_MINOR,
+        minor,
         flags: 0,
         section_count: u32::try_from(entries.len()).map_err(|_| WriterError::InvalidEntry {
             id: String::new(),

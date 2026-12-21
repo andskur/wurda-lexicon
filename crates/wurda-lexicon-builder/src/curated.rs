@@ -2156,7 +2156,7 @@ fn default_en() -> String {
     "en".to_owned()
 }
 
-fn read_yaml_bounded(path: &Path) -> Result<String, CuratedError> {
+pub(crate) fn read_yaml_bounded(path: &Path) -> Result<String, CuratedError> {
     let label = path.display().to_string();
     let meta = fs::metadata(path)?;
     if meta.len() > MAX_CURATED_YAML_BYTES as u64 {
@@ -2181,7 +2181,7 @@ fn read_yaml_bounded(path: &Path) -> Result<String, CuratedError> {
     })
 }
 
-fn parse_yaml_strict<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_yaml_strict<T: serde::de::DeserializeOwned>(
     input: &str,
     label: &str,
 ) -> Result<T, CuratedError> {
