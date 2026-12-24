@@ -143,6 +143,8 @@ struct JsonlEtymLink<'a> {
 struct JsonlDescendant<'a> {
     lang: &'a str,
     term: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roman: Option<&'a str>,
     target_id: Option<&'a str>,
     uncertain: bool,
     source: JsonlSource<'a>,
@@ -273,6 +275,7 @@ fn descendant_from_resolved(d: ResolvedDescendant) -> DescendantInput {
     DescendantInput {
         lang: d.lang,
         term: d.term,
+        roman: d.roman,
         target_id: d.target_id,
         uncertain: d.uncertain,
         source: source_from_resolved(d.source),
@@ -738,6 +741,7 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
             parent_index INTEGER,
             lang TEXT NOT NULL,
             term TEXT NOT NULL,
+            roman TEXT,
             target_id TEXT,
             uncertain INTEGER NOT NULL,
             source_json TEXT NOT NULL,
@@ -849,8 +853,8 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut desc_stmt = tx.prepare(
-            "INSERT INTO descendants (entry_id, node_index, parent_index, lang, term, target_id, uncertain, source_json, review_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO descendants (entry_id, node_index, parent_index, lang, term, roman, target_id, uncertain, source_json, review_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut name_stmt = tx.prepare(
             "INSERT INTO names (entry_id, kind, positions_json, compounding_stem, gender, sources_json, review_json)
@@ -1014,6 +1018,7 @@ fn write_sqlite_inner(path: &Path, input: &PackInput) -> Result<usize, ExportErr
                     parent_idx.map(|p| p as i64),
                     node.lang,
                     node.term,
+                    node.roman,
                     node.target_id,
                     i64::from(node.uncertain),
                     serde_json::to_string(&to_jsonl_source(&node.source))?,
@@ -1210,6 +1215,7 @@ fn to_jsonl_descendant(node: &DescendantInput) -> JsonlDescendant<'_> {
     JsonlDescendant {
         lang: &node.lang,
         term: &node.term,
+        roman: node.roman.as_deref(),
         target_id: node.target_id.as_deref(),
         uncertain: node.uncertain,
         source: to_jsonl_source(&node.source),

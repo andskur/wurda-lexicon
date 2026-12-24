@@ -7,8 +7,8 @@ use thiserror::Error;
 use wurda_lexicon::blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 use wurda_lexicon::codec::{
     ETYM_NODE_CHUNK_STRIDE, STRING_CHUNK_STRIDE, encode_chunked_blobs, encode_delta_postings,
-    encode_names_section, encode_redirects_section, encode_reviews_section, encode_source_record,
-    split_rune_key,
+    encode_descendant_romans_section, encode_names_section, encode_redirects_section,
+    encode_reviews_section, encode_source_record, split_rune_key,
 };
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
@@ -214,6 +214,8 @@ pub struct DescendantInput {
     pub lang: String,
     /// Reflex term in the descendant language.
     pub term: String,
+    /// Optional Latin-script spelling preserved verbatim from Wiktionary's `roman` field.
+    pub roman: Option<String>,
     /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
     /// Whether this descendant link is marked uncertain.
@@ -318,8 +320,9 @@ struct Interners {
     sources: Vec<SourceRef>,
     rev_map: HashMap<ReviewRecord, ReviewId>,
     reviews: Vec<ReviewRecord>,
-    node_map: HashMap<DescendantNode, EtymNodeId>,
+    node_map: HashMap<(DescendantNode, Option<StringId>), EtymNodeId>,
     nodes: Vec<DescendantNode>,
+    node_romans: Vec<(u32, StringId)>,
 }
 
 impl Interners {
@@ -470,7 +473,15 @@ impl Interners {
                         review: self.intern_review(&node.review)?,
                         children,
                     };
-                    let id = if let Some(&existing) = self.node_map.get(&compact) {
+                    let roman_sid = node
+                        .roman
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| self.intern_str(r))
+                        .transpose()?;
+                    let key = (compact.clone(), roman_sid);
+                    let id = if let Some(&existing) = self.node_map.get(&key) {
                         existing
                     } else {
                         let idx = u32::try_from(self.nodes.len()).map_err(|_| {
@@ -480,8 +491,11 @@ impl Interners {
                             }
                         })?;
                         let nid = EtymNodeId(idx);
-                        self.nodes.push(compact.clone());
-                        self.node_map.insert(compact, nid);
+                        self.nodes.push(compact);
+                        self.node_map.insert(key, nid);
+                        if let Some(rsid) = roman_sid {
+                            self.node_romans.push((idx, rsid));
+                        }
                         nid
                     };
                     child_ids.push(id);
@@ -792,16 +806,23 @@ impl PackWriter {
             (SectionKind::Reviews, 0, reviews_bytes),
         ];
 
-        let minor = if let Some(data) = name_elements {
+        let mut minor = FORMAT_MINOR;
+        if let Some(data) = name_elements {
             sections.push((
                 SectionKind::NameElements,
                 0,
                 encode_name_elements_section(data)?,
             ));
-            1
-        } else {
-            FORMAT_MINOR
-        };
+            minor = minor.max(1);
+        }
+        if !interners.node_romans.is_empty() {
+            sections.push((
+                SectionKind::DescendantRomans,
+                0,
+                encode_descendant_romans_section(&interners.node_romans)?,
+            ));
+            minor = minor.max(2);
+        }
 
         assemble_container(&sections, minor)
     }

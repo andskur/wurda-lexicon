@@ -640,9 +640,7 @@ pub fn run_build_with_max_pack_bytes(
         &pack_arc,
         format!("{pack_filename}.minisig"),
     );
-    if name_elements.is_some() {
-        manifest_pack.format = format!("{}.1", wurda_lexicon::FORMAT_MAJOR);
-    }
+    manifest_pack.format = format!("{}.{}", opened.header().major, opened.header().minor);
     let manifest = ReleaseManifest::new(
         req.data_version,
         &config.release.min_sdk,

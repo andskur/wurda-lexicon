@@ -12,11 +12,11 @@ use crate::blocks::{
     SectionReader, decompress_zstd_block_with, new_bounded_decoder,
 };
 use crate::codec::{
-    ETYM_NODE_CHUNK_STRIDE, STRING_CHUNK_STRIDE, decode_delta_postings_at, decode_names_section,
-    decode_redirects_section, decode_reviews_section, decode_source_record,
-    read_chunked_item_with_offsets, read_chunked_offsets, read_indexed_item_with_offsets,
-    read_indexed_offsets, validate_chunked_section, validate_delta_postings_section,
-    validate_indexed_section,
+    ETYM_NODE_CHUNK_STRIDE, STRING_CHUNK_STRIDE, decode_delta_postings_at,
+    decode_descendant_romans_section, decode_names_section, decode_redirects_section,
+    decode_reviews_section, decode_source_record, read_chunked_item_with_offsets,
+    read_chunked_offsets, read_indexed_item_with_offsets, read_indexed_offsets,
+    validate_chunked_section, validate_delta_postings_section, validate_indexed_section,
 };
 use crate::error::PackError;
 use crate::format::{
@@ -94,6 +94,7 @@ struct PackInner {
     names_first: Vec<u32>,
     names_second: Vec<u32>,
     name_elements_data: Option<NameElementsData>,
+    descendant_romans: Vec<(u32, StringId)>,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -212,6 +213,18 @@ impl Pack {
             .map(|(range, _)| decode_name_elements_section(&bytes[range.clone()]))
             .transpose()?;
 
+        let descendant_romans = known[(SectionKind::DescendantRomans.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, _)| {
+                decode_descendant_romans_section(
+                    &bytes[range.clone()],
+                    etym_nodes.count,
+                    strings.count,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, _) = take(kind)?;
             let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
@@ -245,6 +258,7 @@ impl Pack {
                 names_first: names.first_position,
                 names_second: names.second_position,
                 name_elements_data,
+                descendant_romans,
                 redirects,
                 reviews,
                 fst_id,
@@ -420,6 +434,15 @@ impl Pack {
         })?;
 
         validate_fst_id(&inner.fst_id, entry_count)?;
+
+        for &(node_id, sid) in &inner.descendant_romans {
+            if node_id >= etym_node_count {
+                return Err(PackError::Archive(format!(
+                    "DESCENDANT_ROMANS node ID {node_id} out of range ({etym_node_count})"
+                )));
+            }
+            check_sid(sid, string_count, "DESCENDANT_ROMANS.roman")?;
+        }
 
         with_flat(
             &inner.postings,
@@ -703,6 +726,15 @@ impl Pack {
     /// Returns the optional curated name-elements dataset from section `17`, if present.
     pub fn name_elements_data(&self) -> Option<&NameElementsData> {
         self.inner.name_elements_data.as_ref()
+    }
+
+    /// Returns the optional Wiktionary `roman` spelling string ID for `node_id` from section `18`.
+    pub fn descendant_roman(&self, node_id: EtymNodeId) -> Option<StringId> {
+        self.inner
+            .descendant_romans
+            .binary_search_by_key(&node_id.0, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.inner.descendant_romans[idx].1)
     }
 
     /// Finds entries whose folded lemma matches `lemma` deterministically.
@@ -1039,7 +1071,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 17],
+    known: [Option<(Range<usize>, u32)>; 18],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1047,7 +1079,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 17] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; 18] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;

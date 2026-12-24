@@ -146,6 +146,7 @@ struct RawForm {
 struct RawDescendant {
     lang_code: Option<String>,
     word: Option<String>,
+    roman: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -982,9 +983,17 @@ fn collect_descendants(
         .chain(raw.raw_tags.iter())
         .any(|t| t.eq_ignore_ascii_case("uncertain"));
 
+    let roman = raw
+        .roman
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     out.push(DescendantInput {
         lang: lang.to_owned(),
         term: term.to_owned(),
+        roman,
         target_id: None,
         uncertain,
         source: source.clone(),

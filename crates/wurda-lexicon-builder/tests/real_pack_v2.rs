@@ -230,6 +230,7 @@ fn cvt_desc(d: DescLine) -> DescendantInput {
     DescendantInput {
         lang: d.lang,
         term: d.term,
+        roman: None,
         target_id: d.target_id,
         uncertain: d.uncertain,
         source: cvt_src(d.source),
@@ -499,6 +500,7 @@ fn fixture_pack_v2_lossless_size_and_determinism() {
     let child = DescendantInput {
         lang: "enm".to_owned(),
         term: "swerd".to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: src_a.clone(),
@@ -583,6 +585,7 @@ fn fixture_pack_v2_lossless_size_and_determinism() {
                 descendants: vec![DescendantInput {
                     lang: "ang".to_owned(),
                     term: "sweord".to_owned(),
+                    roman: None,
                     target_id: None,
                     uncertain: false,
                     source: src_a,
@@ -629,6 +632,7 @@ fn verify_pack_matches_jsonl_rejects_mutations_and_line_count_mismatches() {
     let child_a = DescendantInput {
         lang: "enm".to_owned(),
         term: "swerd".to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: src.clone(),
@@ -638,6 +642,7 @@ fn verify_pack_matches_jsonl_rejects_mutations_and_line_count_mismatches() {
     let child_b = DescendantInput {
         lang: "non".to_owned(),
         term: "sverd".to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: src.clone(),
@@ -694,6 +699,7 @@ fn verify_pack_matches_jsonl_rejects_mutations_and_line_count_mismatches() {
                     descendants: vec![DescendantInput {
                         lang: "ang".to_owned(),
                         term: "sweord".to_owned(),
+                        roman: None,
                         target_id: None,
                         uncertain: false,
                         source: src.clone(),

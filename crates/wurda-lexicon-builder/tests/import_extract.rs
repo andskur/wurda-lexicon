@@ -497,3 +497,33 @@ fn verify_real_gem_pro_extract_import() {
         );
     }
 }
+
+#[test]
+fn import_preserves_wiktionary_roman_and_never_fabricates() {
+    let jsonl = concat!(
+        r#"{"lang_code":"gem-pro","word":"hurną","original_title":"Reconstruction:Proto-Germanic/hurną","pos":"noun","senses":[{"glosses":["horn"]}],"descendants":["#,
+        r#"{"lang_code":"gmq-pro","word":"ᚺᛟᚱᚾᚨ","roman":"horna"},"#,
+        r#"{"lang_code":"got","word":"𐌷𐌰𐌿𐍂𐌽","roman":"haurn"},"#,
+        r#"{"lang_code":"yi","word":"האָרן","roman":"horn"},"#,
+        r#"{"lang_code":"gmq-pro","word":"*ᚺᛚᛖᚹᚨᛉ","roman":"*hlewaʀ"},"#,
+        r#"{"lang_code":"got","word":"𐍅𐌿𐌻𐍆𐍃"},"#,
+        r#"{"lang_code":"got","word":"𐌱𐌰𐌿𐍂","roman":"   "}"#,
+        "]}\n"
+    );
+    let cfg = ImportConfig {
+        dump_date: "2026-10-01".to_owned(),
+        lang_code: "gem-pro".to_owned(),
+    };
+    let report = import_jsonl(BufReader::new(Cursor::new(jsonl)), &cfg).expect("import");
+    assert_eq!(report.imported.len(), 1);
+    let desc = &report.imported[0].entry.etymology.descendants;
+    assert_eq!(desc.len(), 6);
+    assert_eq!(desc[0].roman.as_deref(), Some("horna"));
+    assert_eq!(desc[1].roman.as_deref(), Some("haurn"));
+    assert_eq!(desc[2].roman.as_deref(), Some("horn"));
+    // Wiktionary's Proto-Norse `ʀ` is preserved verbatim.
+    assert_eq!(desc[3].roman.as_deref(), Some("*hlewaʀ"));
+    // Missing or whitespace-only `roman` stays None; never fabricated.
+    assert_eq!(desc[4].roman, None);
+    assert_eq!(desc[5].roman, None);
+}

@@ -88,6 +88,11 @@ pub struct ResolvedDescendant {
     pub lang: String,
     /// Reflex term in the daughter language.
     pub term: String,
+    /// Optional Latin-script spelling preserved verbatim from Wiktionary's `roman` field.
+    ///
+    /// Never fabricated or transliterated at runtime. For example, Wiktionary writes
+    /// Proto-Norse `*ᚺᛚᛖᚹᚨᛉ` as `*hlewaʀ`, whereas Wurda's own transliteration uses `z`.
+    pub roman: Option<String>,
     /// Target Wurda entry ID when present in the pack.
     pub target_id: Option<String>,
     /// Whether this reflex derivation is marked uncertain.
@@ -346,6 +351,7 @@ impl Pack {
         struct CachedDescNode {
             lang: String,
             term: String,
+            roman: Option<String>,
             target_id: Option<String>,
             uncertain: bool,
             source: ResolvedSource,
@@ -404,6 +410,10 @@ impl Pack {
                     e.insert(CachedDescNode {
                         lang: self.string_result(node.lang)?,
                         term: self.string_result(node.term)?,
+                        roman: self
+                            .descendant_roman(node_id)
+                            .map(|sid| self.string_result(sid))
+                            .transpose()?,
                         target_id: node.target_id.map(|s| self.string_result(s)).transpose()?,
                         uncertain: node.uncertain,
                         source,
@@ -419,6 +429,7 @@ impl Pack {
                 ResolvedDescendant {
                     lang: cached.lang.clone(),
                     term: cached.term.clone(),
+                    roman: cached.roman.clone(),
                     target_id: cached.target_id.clone(),
                     uncertain: cached.uncertain,
                     source: cached.source.clone(),
@@ -472,6 +483,7 @@ fn empty_desc() -> ResolvedDescendant {
     ResolvedDescendant {
         lang: String::new(),
         term: String::new(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: ResolvedSource::Inscription {

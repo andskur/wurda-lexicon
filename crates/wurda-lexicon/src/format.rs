@@ -64,6 +64,8 @@ pub enum SectionKind {
     Reviews = 16,
     /// Optional postcard-encoded name-elements dataset (`NAME_ELEMENTS`, format minor 1).
     NameElements = 17,
+    /// Optional sparse `(EtymNodeId, StringId)` table of Wiktionary `roman` spellings (`DESCENDANT_ROMANS`, format minor 2).
+    DescendantRomans = 18,
 }
 
 impl SectionKind {
@@ -88,7 +90,7 @@ impl SectionKind {
     ];
 
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -106,6 +108,7 @@ impl SectionKind {
         Self::Sources,
         Self::Reviews,
         Self::NameElements,
+        Self::DescendantRomans,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -128,6 +131,7 @@ impl SectionKind {
             15 => Some(Self::Sources),
             16 => Some(Self::Reviews),
             17 => Some(Self::NameElements),
+            18 => Some(Self::DescendantRomans),
             _ => None,
         }
     }

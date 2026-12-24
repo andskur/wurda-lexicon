@@ -843,6 +843,70 @@ pub fn decode_redirects_section(bytes: &[u8]) -> Result<Vec<RedirectRecord>, Pac
     Ok(out)
 }
 
+/// Encodes the sparse optional `DESCENDANT_ROMANS` section (section 18).
+///
+/// Entries must be sorted strictly ascending by `EtymNodeId`.
+pub fn encode_descendant_romans_section(entries: &[(u32, StringId)]) -> Result<Vec<u8>, PackError> {
+    let mut out = Vec::new();
+    push_count(entries.len(), &mut out)?;
+    let mut prev: Option<u32> = None;
+    for &(node_id, sid) in entries {
+        let delta = match prev {
+            None => node_id,
+            Some(p) => {
+                if node_id <= p {
+                    return Err(arch_err(
+                        "DESCENDANT_ROMANS node IDs must be strictly ascending",
+                    ));
+                }
+                node_id - p - 1
+            }
+        };
+        encode_varint_u32(delta, &mut out);
+        encode_varint_u32(sid.0, &mut out);
+        prev = Some(node_id);
+    }
+    Ok(out)
+}
+
+/// Decodes and validates the sparse optional `DESCENDANT_ROMANS` section (section 18).
+pub fn decode_descendant_romans_section(
+    bytes: &[u8],
+    node_count: u32,
+    string_count: u32,
+) -> Result<Vec<(u32, StringId)>, PackError> {
+    let mut r = SliceReader::new(bytes);
+    let count = r.vu32()?;
+    let mut out = cap_vec(count, r.rem() / 2);
+    let mut prev: Option<u32> = None;
+    for _ in 0..count {
+        let delta = r.vu32()?;
+        let node_id = match prev {
+            None => delta,
+            Some(p) => p
+                .checked_add(1)
+                .and_then(|v| v.checked_add(delta))
+                .ok_or_else(|| arch_err("DESCENDANT_ROMANS node ID overflow"))?,
+        };
+        if node_id >= node_count {
+            return Err(arch_err(format!(
+                "DESCENDANT_ROMANS node ID {node_id} out of range ({node_count})"
+            )));
+        }
+        let sid = r.sid()?;
+        if sid.0 >= string_count {
+            return Err(arch_err(format!(
+                "DESCENDANT_ROMANS string ID {} out of range ({string_count})",
+                sid.0
+            )));
+        }
+        out.push((node_id, sid));
+        prev = Some(node_id);
+    }
+    r.finish()?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

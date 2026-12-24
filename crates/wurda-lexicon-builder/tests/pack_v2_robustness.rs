@@ -46,6 +46,7 @@ fn leaf(lang: &str, term: &str, source: SourceInput) -> DescendantInput {
     DescendantInput {
         lang: lang.to_owned(),
         term: term.to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source,
@@ -118,6 +119,7 @@ fn sample_input() -> PackInput {
             descendants: vec![DescendantInput {
                 lang: "ang".to_owned(),
                 term: "sweord".to_owned(),
+                roman: None,
                 target_id: Some("gem-pro/ertho-1".to_owned()),
                 uncertain: false,
                 source: src_swerda.clone(),
@@ -660,6 +662,7 @@ fn cross_entry_shared_sourceless_nodes_inherit_owning_entry_source_and_preserve_
         vec![DescendantInput {
             lang: "ang".to_owned(),
             term: "shared-root".to_owned(),
+            roman: None,
             target_id: None,
             uncertain: false,
             source: entry_src.clone(),
