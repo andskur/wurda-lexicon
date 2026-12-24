@@ -33,7 +33,7 @@ thiserror.workspace = true
 toml.workspace = true
 unicode-normalization.workspace = true
 wurda-alphabet.workspace = true
-wurda-lexicon = { version = "0.2.0", path = "../wurda-lexicon" }
+wurda-lexicon = { version = "0.3.0", path = "../wurda-lexicon" }
 wurda-morphology.workspace = true
 zstd.workspace = true
 
