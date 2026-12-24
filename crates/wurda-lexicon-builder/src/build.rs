@@ -1659,14 +1659,21 @@ fn generate_and_compare_forms(
         let morph_stems = match build_principal_parts(class_info, entry) {
             Ok(stems) => stems,
             Err(detail) => {
-                report.errors.push(DiagnosticItem {
-                    code: "morphology_error".to_owned(),
-                    entry_id: entry.id.clone(),
-                    detail,
-                });
-                if let Some(wm) = wik_map_opt {
+                if wik_ctx.enabled
+                    && let Some(wm) = wik_map_opt
+                {
                     store_wikt_only(entry, &wm, class_info, &mut runic_texts);
                     expected_wikt_tables.insert(entry.id.clone(), wm);
+                } else {
+                    report.errors.push(DiagnosticItem {
+                        code: "morphology_error".to_owned(),
+                        entry_id: entry.id.clone(),
+                        detail,
+                    });
+                    if let Some(wm) = wik_map_opt {
+                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
+                        expected_wikt_tables.insert(entry.id.clone(), wm);
+                    }
                 }
                 continue;
             }
@@ -1674,14 +1681,21 @@ fn generate_and_compare_forms(
         let mut morph_overrides = match convert_overrides(&entry.overrides) {
             Ok(ovs) => ovs,
             Err(detail) => {
-                report.errors.push(DiagnosticItem {
-                    code: "morphology_error".to_owned(),
-                    entry_id: entry.id.clone(),
-                    detail,
-                });
-                if let Some(wm) = wik_map_opt {
+                if wik_ctx.enabled
+                    && let Some(wm) = wik_map_opt
+                {
                     store_wikt_only(entry, &wm, class_info, &mut runic_texts);
                     expected_wikt_tables.insert(entry.id.clone(), wm);
+                } else {
+                    report.errors.push(DiagnosticItem {
+                        code: "morphology_error".to_owned(),
+                        entry_id: entry.id.clone(),
+                        detail,
+                    });
+                    if let Some(wm) = wik_map_opt {
+                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
+                        expected_wikt_tables.insert(entry.id.clone(), wm);
+                    }
                 }
                 continue;
             }
@@ -1886,14 +1900,21 @@ fn generate_and_compare_forms(
                 );
             }
             Err(err) => {
-                report.errors.push(DiagnosticItem {
-                    code: "morphology_error".to_owned(),
-                    entry_id: entry.id.clone(),
-                    detail: err.to_string(),
-                });
-                if let Some(wm) = wik_map_opt {
+                if wik_ctx.enabled
+                    && let Some(wm) = wik_map_opt
+                {
                     store_wikt_only(entry, &wm, class_info, &mut runic_texts);
                     expected_wikt_tables.insert(entry.id.clone(), wm);
+                } else {
+                    report.errors.push(DiagnosticItem {
+                        code: "morphology_error".to_owned(),
+                        entry_id: entry.id.clone(),
+                        detail: err.to_string(),
+                    });
+                    if let Some(wm) = wik_map_opt {
+                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
+                        expected_wikt_tables.insert(entry.id.clone(), wm);
+                    }
                 }
             }
         }
@@ -2412,10 +2433,16 @@ fn spell_entries_and_forms(
             entry_spellings.insert(entry.id.clone(), Vec::new());
             continue;
         }
-        let lemma_spelling_input = runic_texts
+        let lemma_raw = runic_texts
             .get(&(entry.id.clone(), entry.lemma.clone()))
             .map(String::as_str)
             .unwrap_or(entry.lemma.as_str());
+        let lemma_norm = if entry.lang == "non" {
+            normalize_non_for_runic_spelling(lemma_raw)
+        } else {
+            std::borrow::Cow::Borrowed(lemma_raw)
+        };
+        let lemma_spelling_input = lemma_norm.as_ref();
         let mut entry_keys = BTreeSet::new();
         let mut per_entry_info = Vec::with_capacity(pairings.len());
         for pairing_id in pairings {
@@ -2451,10 +2478,16 @@ fn spell_entries_and_forms(
         entry_spellings.insert(entry.id.clone(), per_entry_info);
 
         for form in &mut entry.forms {
-            let spelling_input = runic_texts
+            let raw_input = runic_texts
                 .get(&(entry.id.clone(), form.form.clone()))
                 .map(String::as_str)
                 .unwrap_or(form.form.as_str());
+            let norm_input = if entry.lang == "non" {
+                normalize_non_for_runic_spelling(raw_input)
+            } else {
+                std::borrow::Cow::Borrowed(raw_input)
+            };
+            let spelling_input = norm_input.as_ref();
             let mut form_keys = BTreeSet::new();
             for pairing_id in pairings {
                 let key = (spelling_input.to_owned(), pairing_id.clone());
@@ -2487,6 +2520,65 @@ fn spell_entries_and_forms(
     }
 
     Ok((orthography_majors, entry_spellings))
+}
+
+/// Normalizes scholarly Old Norse diacritics used in some Wiktionary entries to standard
+/// normalized Old Norse solely for Younger Futhark runic spelling lookup (stored lemma/form text
+/// is never modified).
+///
+/// - Macrons mark vowel length, equivalent to normalized acute accents (`ā -> á`, `ē -> é`,
+///   `ī -> í`, `ō -> ó`, `ū -> ú`, `ȳ -> ý`; `ǣ -> æ` since `æ` is inherently long; Barnes 3rd ed.
+///   section 1.2).
+/// - `ę` / `Ę` (e-ogonek) denotes i-umlauted `a`, written with the same rune as `e` in Younger
+///   Futhark (Barnes 3rd ed. section 1.2).
+fn normalize_non_for_runic_spelling(text: &str) -> std::borrow::Cow<'_, str> {
+    let needs_norm = text.chars().any(|c| {
+        matches!(
+            c,
+            'ā' | 'ē'
+                | 'ī'
+                | 'ō'
+                | 'ū'
+                | 'ȳ'
+                | 'ǣ'
+                | 'ę'
+                | 'Ā'
+                | 'Ē'
+                | 'Ī'
+                | 'Ō'
+                | 'Ū'
+                | 'Ȳ'
+                | 'Ǣ'
+                | 'Ę'
+        )
+    });
+    if !needs_norm {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let mapped = match ch {
+            'ā' => 'á',
+            'ē' => 'é',
+            'ī' => 'í',
+            'ō' => 'ó',
+            'ū' => 'ú',
+            'ȳ' => 'ý',
+            'ǣ' => 'æ',
+            'ę' => 'e',
+            'Ā' => 'Á',
+            'Ē' => 'É',
+            'Ī' => 'Í',
+            'Ō' => 'Ó',
+            'Ū' => 'Ú',
+            'Ȳ' => 'Ý',
+            'Ǣ' => 'Æ',
+            'Ę' => 'E',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn compute_rune_keys_traced(
@@ -2947,5 +3039,110 @@ mod part_a_tests {
             MappedSlot::Slot("Case=Dat|Definite=Def|Number=Sing".to_owned())
         );
         assert!(unmapped.is_empty(), "unexpected unmapped: {unmapped:?}");
+    }
+
+    #[test]
+    fn normalize_non_for_runic_spelling_maps_macrons_and_ogonek() {
+        assert_eq!(normalize_non_for_runic_spelling("brō").as_ref(), "bró");
+        assert_eq!(normalize_non_for_runic_spelling("diūʀ").as_ref(), "diúʀ");
+        assert_eq!(
+            normalize_non_for_runic_spelling("ávęxti").as_ref(),
+            "ávexti"
+        );
+        assert_eq!(
+            normalize_non_for_runic_spelling("Æilīfʀ").as_ref(),
+            "Æilífʀ"
+        );
+        assert_eq!(normalize_non_for_runic_spelling("ǣr").as_ref(), "ær");
+        assert_eq!(
+            normalize_non_for_runic_spelling("ĀĒĪŌŪȲǢĘ").as_ref(),
+            "ÁÉÍÓÚÝÆE"
+        );
+        assert!(matches!(
+            normalize_non_for_runic_spelling("konungr"),
+            std::borrow::Cow::Borrowed("konungr")
+        ));
+    }
+
+    #[test]
+    fn wiktionary_lead_falls_back_without_blocking_morphology_error() {
+        use crate::pack_writer::WiktionaryFormInput;
+
+        let slot = "nominative.indefinite.singular".to_owned();
+        let mut entry = minimal_entry("non/afl-1", "afl", Vec::new());
+        entry.class = Some(FactInput {
+            value: "noun.a.m".to_owned(),
+            source: entry.sources[0].clone(),
+            review: entry.review.clone(),
+        });
+        entry.wiktionary_forms = vec![WiktionaryFormInput {
+            slot: slot.clone(),
+            form: "afl".to_owned(),
+        }];
+        let morph = Morphology::builtin();
+        let classes: BTreeMap<String, &ClassInfo> = morph
+            .classes("non")
+            .expect("non classes")
+            .iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let suffix_rules = SuffixExpansionRules {
+            pairs: Vec::new(),
+            endings: Vec::new(),
+        };
+        let mut report = BuildReport::default();
+        let mut entries_lead = vec![entry.clone()];
+        let lead_ctx = WiktionaryLeadContext {
+            enabled: true,
+            extra_by_id: &BTreeMap::new(),
+            defective_slots_by_id: &BTreeMap::new(),
+            defective_table_ids: &BTreeSet::new(),
+        };
+        generate_and_compare_forms(
+            &mut entries_lead,
+            morph,
+            &classes,
+            &[],
+            &suffix_rules,
+            false,
+            BuildMode::Preview,
+            &lead_ctx,
+            &mut report,
+        );
+        assert!(
+            report.errors.is_empty(),
+            "expected no blocking morphology_error when Wiktionary supplies table: {:?}",
+            report.errors
+        );
+        assert_eq!(entries_lead[0].forms.len(), 1);
+        assert_eq!(entries_lead[0].forms[0].form, "afl");
+        assert_eq!(entries_lead[0].forms[0].origin, FormOrigin::Wiktionary);
+
+        // Non-Wiktionary-lead mode (e.g. gem-pro) keeps morphology_error blocking.
+        let mut report_strict = BuildReport::default();
+        let mut entries_strict = vec![entry];
+        let strict_ctx = WiktionaryLeadContext {
+            enabled: false,
+            extra_by_id: &BTreeMap::new(),
+            defective_slots_by_id: &BTreeMap::new(),
+            defective_table_ids: &BTreeSet::new(),
+        };
+        generate_and_compare_forms(
+            &mut entries_strict,
+            morph,
+            &classes,
+            &[],
+            &suffix_rules,
+            false,
+            BuildMode::Preview,
+            &strict_ctx,
+            &mut report_strict,
+        );
+        assert!(
+            report_strict
+                .errors
+                .iter()
+                .any(|e| e.code == "morphology_error")
+        );
     }
 }
