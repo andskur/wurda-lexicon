@@ -44,6 +44,7 @@ enum CliErr {
 
 fn parse_and_run() -> Result<(), CliErr> {
     let mut data_repo: Option<PathBuf> = None;
+    let mut config_override: Option<PathBuf> = None;
     let mut extract: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
     let mut language = "gem-pro".to_owned();
@@ -62,6 +63,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--data-repo" => {
                 data_repo = Some(PathBuf::from(next_val(&mut args, "--data-repo")?));
+            }
+            "--config" => {
+                config_override = Some(PathBuf::from(next_val(&mut args, "--config")?));
             }
             "--extract" => {
                 extract = Some(PathBuf::from(next_val(&mut args, "--extract")?));
@@ -116,7 +120,10 @@ fn parse_and_run() -> Result<(), CliErr> {
         .transpose()
         .map_err(|err| CliErr::Other(format!("failed to read --prev-pack: {err}")))?;
 
-    let repo = DataRepoLayout::from_root(&data_repo, &language);
+    let mut repo = DataRepoLayout::from_root(&data_repo, &language);
+    if let Some(cfg) = config_override {
+        repo.config_path = cfg;
+    }
     match run_build(&BuildRequest {
         language: &language,
         data_version: &data_version,
@@ -171,6 +178,7 @@ fn print_usage() {
 
 Options:
   --language <CODE>           Target language code (default: gem-pro)
+  --config <PATH>             Override config TOML path (default: config/<lang>.toml or config/build.toml)
   --mode <preview|release>    Build mode (default: preview)
   --prev-pack <PATH>          Previous .wpk pack for diff reporting
   --download-base-url <URL>   Override manifest download URL prefix

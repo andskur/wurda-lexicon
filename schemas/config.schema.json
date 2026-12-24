@@ -59,6 +59,34 @@
           },
           "disambiguate_duplicate_keys": {
             "type": "boolean"
+          },
+          "skip_form_of": {
+            "type": "boolean"
+          },
+          "dictionary_attested": {
+            "type": "boolean"
+          },
+          "shared_rune_key_family": {
+            "type": "string",
+            "minLength": 1
+          },
+          "slug_replacements": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "head_templates": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "template_classes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       }

@@ -100,6 +100,26 @@ pub struct LanguageConfig {
     /// sharing the same `(page, pos, "")` key in file order before ID assignment.
     #[serde(default)]
     pub disambiguate_duplicate_keys: bool,
+    /// When `true`, skip Wiktionary records whose senses are all tagged `"form-of"`.
+    #[serde(default)]
+    pub skip_form_of: bool,
+    /// When `true`, treat entries as attested by their dictionary source.
+    #[serde(default)]
+    pub dictionary_attested: bool,
+    /// Optional shared rune key family prefix (for example `"younger-futhark"`).
+    /// When set, one shared rune key is stored per spelling instead of one per variant.
+    #[serde(default)]
+    pub shared_rune_key_family: Option<String>,
+    /// Optional character-to-ASCII replacements for deterministic lemma slugs
+    /// (for example `{ "ð" = "d", "ø" = "oe", "œ" = "oe", "ǫ" = "o" }`).
+    #[serde(default)]
+    pub slug_replacements: BTreeMap<String, String>,
+    /// Optional list of Wiktionary head template names carrying noun gender in arg `1`.
+    #[serde(default)]
+    pub head_templates: Vec<String>,
+    /// Optional map from Wiktionary inflection template name to Morphology class ID.
+    #[serde(default)]
+    pub template_classes: BTreeMap<String, String>,
 }
 
 /// `[release]` section from `config/build.toml`.

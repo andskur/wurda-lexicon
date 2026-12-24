@@ -66,6 +66,12 @@ pub enum SectionKind {
     NameElements = 17,
     /// Optional sparse `(EtymNodeId, StringId)` table of Wiktionary `roman` spellings (`DESCENDANT_ROMANS`, format minor 2).
     DescendantRomans = 18,
+    /// Optional sparse per-entry metadata (`ENTRY_META`, format minor 3): dictionary attestation,
+    /// `no_table_reason`, and reconstructed sense indices.
+    EntryMeta = 19,
+    /// Optional reverse cross-language link index (`CROSS_LINKS`, format minor 3): sorted target
+    /// entry IDs mapped to local entry indices.
+    CrossLinks = 20,
 }
 
 impl SectionKind {
@@ -90,7 +96,7 @@ impl SectionKind {
     ];
 
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -109,6 +115,8 @@ impl SectionKind {
         Self::Reviews,
         Self::NameElements,
         Self::DescendantRomans,
+        Self::EntryMeta,
+        Self::CrossLinks,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -132,6 +140,8 @@ impl SectionKind {
             16 => Some(Self::Reviews),
             17 => Some(Self::NameElements),
             18 => Some(Self::DescendantRomans),
+            19 => Some(Self::EntryMeta),
+            20 => Some(Self::CrossLinks),
             _ => None,
         }
     }
@@ -420,7 +430,7 @@ pub const fn align_up_16(len: usize) -> usize {
 ///
 /// Follows the Lexicon specification: NFD decomposition, removal of combining
 /// marks, subscript digits, `*` and `-`, lowercasing, and mapping `þ -> th`,
-/// `ƕ -> hw`, `æ -> ae`, `ǫ -> o`.
+/// `ð -> d`, `ƕ -> hw`, `æ -> ae`, `ǫ -> o`.
 pub fn fold_term(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.nfd() {
@@ -430,6 +440,7 @@ pub fn fold_term(input: &str) -> String {
         for lower in ch.to_lowercase() {
             match lower {
                 'þ' => out.push_str("th"),
+                'ð' => out.push('d'),
                 'ƕ' => out.push_str("hw"),
                 'æ' => out.push_str("ae"),
                 'ǫ' => out.push('o'),
