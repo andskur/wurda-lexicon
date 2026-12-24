@@ -7,7 +7,7 @@ This report records the import rules, source checks, and verification counts for
 - Digital input: `zoega-no-markup.json` from npm package `old-icelandic-zoega` 1.2.5 (`https://github.com/stscoundrel/old-icelandic-zoega`, wrapper code licensed MIT).
 - Pinned SHA-256: `c5ebeb8d628c439d5cc7155a30d3a1732ef6f0d981b5ba454d29432b6ed685b3`.
 - Record count: `29,951` entries.
-- Provenance status: The printed 1910 dictionary is in the public domain. The upstream npm package does not include a separate statement documenting the full digitization lineage of its text. The maintainer has a tracked item to confirm that lineage before any Old Norse data release. Wiktionary-only builds remain supported when `--zoega` is omitted.
+- Provenance status: The printed 1910 dictionary is in the public domain. The upstream npm package does not include a separate statement documenting the full digitization lineage of its text. The maintainer has a tracked item to confirm that lineage before any Old Norse data release. Release builds (`--mode release`) with `--zoega` are currently rejected by `wurda-lexicon-builder` until that provenance is confirmed. Wiktionary-only builds remain supported when `--zoega` is omitted.
 - OCR reference check: Cleasby-Vigfusson (1874), `cleasby-vigfusson-no-markup.json` (SHA-256 `d0225cd6c11dd0ce559e90771c4cc49eddb44359e61eb251638a07f6e4788bd8`, 35,207 entries). Cleasby-Vigfusson is used only to verify scanned readings and is not bundled in the pack.
 
 ## Merge results against pinned Wiktionary extract

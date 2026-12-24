@@ -246,3 +246,43 @@ fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
         Some("noun.o.f")
     );
 }
+
+#[test]
+fn zoega_release_mode_is_gated_until_provenance_confirmed() {
+    use std::path::Path;
+    use wurda_lexicon_builder::{
+        BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+        PINNED_ZOEGA_SHA256, run_build_with_options,
+    };
+
+    let tmp = std::env::temp_dir().join("wurda_zoega_release_gate");
+    let repo = DataRepoLayout::from_root(&tmp, "non");
+    let err = run_build_with_options(
+        &BuildRequest {
+            language: "non",
+            data_version: "2026.12.24-1",
+            build_date: "2026-12-24",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: Path::new("missing.jsonl.gz"),
+            output_dir: &tmp,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions {
+            zoega: Some(ZoegaSource {
+                path: Path::new("zoega-no-markup.json"),
+                sha256: PINNED_ZOEGA_SHA256,
+            }),
+        },
+    )
+    .expect_err("release build with --zoega must be gated");
+    assert!(
+        err.to_string()
+            .contains("gated until the digital text provenance"),
+        "unexpected error: {err}"
+    );
+}
