@@ -46,7 +46,10 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
     SkippedWiktionaryCell,
 };
-use crate::zoega::{ZoegaError, ZoegaSource, is_zoega_only, madr_compound_overrides, merge_zoega};
+use crate::zoega::{
+    ZoegaError, ZoegaFormPointer, ZoegaSource, is_zoega_only, madr_compound_overrides,
+    merge_zoega_with_pointers,
+};
 
 /// Maximum allowed size in bytes for a generated `.wpk` lexicon pack (5,000,000 bytes).
 pub const MAX_PACK_BYTES: usize = 5_000_000;
@@ -483,35 +486,37 @@ pub fn run_build_with_options(
         attach_adj_form_of_records(&entries, &adj_form_of_records, &mut extra_wikt_by_id);
     }
 
-    let zoega_stats = if let Some(zoega_src) = extra.zoega {
-        let mut alt_spellings_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for row in working_id_map.entries().values() {
-            if row.state == IdState::Active
-                && let Some(alts) = alt_spellings_by_key.get(&row.import_key())
-            {
-                alt_spellings_by_id.insert(row.id.clone(), alts.clone());
+    let (zoega_stats, zoega_pointers): (Option<_>, Vec<ZoegaFormPointer>) =
+        if let Some(zoega_src) = extra.zoega {
+            let mut alt_spellings_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in working_id_map.entries().values() {
+                if row.state == IdState::Active
+                    && let Some(alts) = alt_spellings_by_key.get(&row.import_key())
+                {
+                    alt_spellings_by_id.insert(row.id.clone(), alts.clone());
+                }
             }
-        }
-        for entry in &entries {
-            working_id_map.ensure_reserved_id(
-                &entry.id,
-                &entry.lemma,
-                &format!("{:?}", entry.pos).to_ascii_lowercase(),
+            for entry in &entries {
+                working_id_map.ensure_reserved_id(
+                    &entry.id,
+                    &entry.lemma,
+                    &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                    req.build_date,
+                );
+            }
+            let (stats, pointers) = merge_zoega_with_pointers(
+                zoega_src,
+                req.language,
                 req.build_date,
-            );
-        }
-        let stats = merge_zoega(
-            zoega_src,
-            req.language,
-            req.build_date,
-            &mut entries,
-            &alt_spellings_by_id,
-            &mut working_id_map,
-        )?;
-        Some(stats)
-    } else {
-        None
-    };
+                &mut entries,
+                &alt_spellings_by_id,
+                &mut working_id_map,
+                true,
+            )?;
+            (Some(stats), pointers)
+        } else {
+            (None, Vec::new())
+        };
 
     if req.mode == BuildMode::Release {
         id_map = working_id_map.clone();
@@ -621,7 +626,7 @@ pub fn run_build_with_options(
         }
     }
 
-    let redirects = collect_redirects(&working_id_map);
+    let mut redirects = collect_redirects(&working_id_map);
     let active_ids: BTreeSet<String> = working_id_map
         .entries()
         .values()
@@ -629,6 +634,44 @@ pub fn run_build_with_options(
         .map(|e| e.id.clone())
         .chain(entries.iter().map(|e| e.id.clone()))
         .collect();
+    if !zoega_pointers.is_empty() {
+        let mut lemma_to_ids: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for entry in &entries {
+            lemma_to_ids
+                .entry(entry.lemma.clone())
+                .or_default()
+                .push(&entry.id);
+        }
+        let mut seen_redir: BTreeSet<String> = redirects.iter().map(|r| r.old_id.clone()).collect();
+        for ptr in &zoega_pointers {
+            let Some(cands) = lemma_to_ids.get(&ptr.target_lemma) else {
+                continue;
+            };
+            if cands.len() != 1 {
+                continue;
+            }
+            let target_id = cands[0];
+            let slug = crate::ids::lemma_slug_with_replacements(
+                &ptr.form_lemma,
+                &lang_cfg.slug_replacements,
+            );
+            if slug.is_empty() {
+                continue;
+            }
+            let old_id = format!("{}/{slug}-1", req.language);
+            if old_id == target_id
+                || active_ids.contains(&old_id)
+                || !seen_redir.insert(old_id.clone())
+            {
+                continue;
+            }
+            redirects.push(RedirectRecord {
+                old_id,
+                target: RedirectTarget::Redirect(target_id.to_owned()),
+            });
+        }
+        redirects.sort_by(|a, b| a.old_id.cmp(&b.old_id));
+    }
     let redirect_map: BTreeMap<String, RedirectTarget> = redirects
         .iter()
         .map(|r| (r.old_id.clone(), r.target.clone()))
@@ -676,7 +719,7 @@ pub fn run_build_with_options(
         defective_slots_by_id: &defective_slots_by_id,
         defective_table_ids: &defective_table_ids,
     };
-    let (runic_texts, expected_wikt_tables) = generate_and_compare_forms(
+    let (runic_texts, _expected_wikt_tables) = generate_and_compare_forms(
         &mut entries,
         morphology,
         &classes_by_id,
@@ -689,9 +732,15 @@ pub fn run_build_with_options(
     );
 
     // Anti-regression gate: fail BOTH preview and release builds if any stored form contradicts
-    // Wiktionary's table for that cell.
+    // an independently rebuilt Wiktionary cell list for that entry (including form order).
     if wiktionary_forms_lead {
-        verify_no_wiktionary_contradictions(&entries, &expected_wikt_tables)?;
+        let independent_expected = rebuild_expected_wiktionary_tables(
+            &entries,
+            &extra_wikt_by_id,
+            &classes_by_id,
+            &suffix_rules,
+        );
+        verify_no_wiktionary_contradictions(&entries, &independent_expected)?;
     }
 
     if req.mode == BuildMode::Release {
@@ -1439,6 +1488,35 @@ fn apply_class_runic_ending(
         }
     }
     best.map(|(_, s)| s)
+}
+
+fn rebuild_expected_wiktionary_tables(
+    entries: &[EntryInput],
+    extra_by_id: &BTreeMap<String, Vec<crate::pack_writer::WiktionaryFormInput>>,
+    classes_by_id: &BTreeMap<String, &ClassInfo>,
+    suffix_rules: &SuffixExpansionRules,
+) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let mut out = BTreeMap::new();
+    let mut scratch_report = BuildReport::default();
+    for entry in entries {
+        if is_zoega_only(entry) {
+            continue;
+        }
+        if let Some(cls) = &entry.class
+            && !classes_by_id.contains_key(cls.value.as_str())
+        {
+            continue;
+        }
+        let extra = extra_by_id.get(&entry.id).map(Vec::as_slice).unwrap_or(&[]);
+        if entry.wiktionary_forms.is_empty() && extra.is_empty() {
+            continue;
+        }
+        let tbl = collect_ordered_wiktionary_forms(entry, extra, suffix_rules, &mut scratch_report);
+        if !tbl.is_empty() {
+            out.insert(entry.id.clone(), tbl);
+        }
+    }
+    out
 }
 
 fn verify_no_wiktionary_contradictions(

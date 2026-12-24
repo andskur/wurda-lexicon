@@ -64,8 +64,9 @@ pub use pack_writer::{
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
 pub use zoega::{
     CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256, ZOEGA_WORK_ID,
-    ZoegaError, ZoegaOcrFix, ZoegaSource, ZoegaStats, ZoegaUnsureMatch, is_zoega_only,
-    madr_compound_overrides, merge_zoega, normalize_zoega_word,
+    ZoegaError, ZoegaFormPointer, ZoegaOcrFix, ZoegaSource, ZoegaStats, ZoegaUnsureMatch,
+    is_zoega_only, madr_compound_overrides, merge_zoega, merge_zoega_with_pointers,
+    normalize_zoega_word,
 };
 
 /// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.
