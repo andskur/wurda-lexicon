@@ -19,6 +19,10 @@ use crate::codec::{
     validate_chunked_section, validate_delta_postings_section, validate_indexed_section,
 };
 use crate::error::PackError;
+use crate::extensions::{
+    CrossLinksSection, EntryMetaRecord, EntryMetaSection, decode_cross_links_section,
+    decode_entry_meta_section,
+};
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
 };
@@ -95,6 +99,8 @@ struct PackInner {
     names_second: Vec<u32>,
     name_elements_data: Option<NameElementsData>,
     descendant_romans: Vec<(u32, StringId)>,
+    entry_meta: EntryMetaSection,
+    cross_links: CrossLinksSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -225,6 +231,18 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let entry_meta = known[(SectionKind::EntryMeta.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, _)| decode_entry_meta_section(&bytes[range.clone()], entries.count))
+            .transpose()?
+            .unwrap_or_default();
+
+        let cross_links = known[(SectionKind::CrossLinks.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, _)| decode_cross_links_section(&bytes[range.clone()], entries.count))
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, _) = take(kind)?;
             let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
@@ -259,6 +277,8 @@ impl Pack {
                 names_second: names.second_position,
                 name_elements_data,
                 descendant_romans,
+                entry_meta,
+                cross_links,
                 redirects,
                 reviews,
                 fst_id,
@@ -737,6 +757,27 @@ impl Pack {
             .map(|idx| self.inner.descendant_romans[idx].1)
     }
 
+    /// Returns the optional sparse entry metadata record for `entry_idx` from section `19`.
+    pub fn entry_meta(&self, entry_idx: u32) -> Option<&EntryMetaRecord> {
+        let recs = &self.inner.entry_meta.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| &recs[i])
+    }
+
+    /// Returns local entry indices linking to external `target_id` from section `20`.
+    pub fn cross_links_to(&self, target_id: &str) -> Vec<EntryRef> {
+        let buckets = &self.inner.cross_links.buckets;
+        let Ok(idx) = buckets.binary_search_by(|b| b.target_id.as_str().cmp(target_id)) else {
+            return Vec::new();
+        };
+        buckets[idx]
+            .entry_indices
+            .iter()
+            .filter_map(|&i| self.entry_by_index(i).map(|v| v.to_ref()))
+            .collect()
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -1071,7 +1112,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 18],
+    known: [Option<(Range<usize>, u32)>; 20],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1079,7 +1120,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 18] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; 20] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;

@@ -46,10 +46,12 @@ pub use extract::{
 };
 pub use ids::{
     AssignMode, ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId,
-    UnassignedRecord, lemma_slug, parse_entry_id,
+    UnassignedRecord, lemma_slug, lemma_slug_for_lang, lemma_slug_with_replacements,
+    parse_entry_id,
 };
 pub use import::{
-    ImportConfig, ImportError, ImportKey, ImportReport, ImportedEntry, UnmappedRecord, import_jsonl,
+    ImportConfig, ImportError, ImportKey, ImportOptions, ImportReport, ImportedEntry,
+    UnmappedRecord, import_jsonl, import_jsonl_with_options,
 };
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{

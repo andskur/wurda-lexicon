@@ -242,12 +242,22 @@ pub struct ParsedId<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IdMap {
     entries: BTreeMap<String, IdMapEntry>,
+    slug_replacements: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl IdMap {
     /// Creates an empty ID map.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures per-language character-to-ASCII slug replacements used when minting new IDs.
+    pub fn set_slug_replacements(&mut self, lang: &str, replacements: BTreeMap<String, String>) {
+        if replacements.is_empty() {
+            self.slug_replacements.remove(lang);
+        } else {
+            self.slug_replacements.insert(lang.to_owned(), replacements);
+        }
     }
 
     /// Parses and validates an ID map from TSV text.
@@ -306,7 +316,10 @@ impl IdMap {
         }
 
         validate_redirects_map(&entries)?;
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            slug_replacements: BTreeMap::new(),
+        })
     }
 
     /// Loads and validates an ID map from disk.
@@ -546,7 +559,11 @@ impl IdMap {
             }
         } else {
             for idx in new_indices {
-                let slug = lemma_slug(&imported[idx].entry.lemma);
+                let slug = if let Some(repls) = self.slug_replacements.get(lang) {
+                    lemma_slug_with_replacements(&imported[idx].entry.lemma, repls)
+                } else {
+                    lemma_slug_for_lang(lang, &imported[idx].entry.lemma)
+                };
                 let prefix = format!("{lang}/{slug}");
                 let next_n = max_n.get(&prefix).copied().unwrap_or(0) + 1;
                 max_n.insert(prefix.clone(), next_n);
@@ -800,6 +817,32 @@ fn validate_redirects_map(entries: &BTreeMap<String, IdMapEntry>) -> Result<(), 
 /// and `æ` to `ae`, lowercases, maps non-`[a-z0-9]` characters to `-`, collapses
 /// consecutive hyphens, and trims leading/trailing hyphens (falling back to `"entry"` if empty).
 pub fn lemma_slug(lemma: &str) -> String {
+    lemma_slug_for_lang("gem-pro", lemma)
+}
+
+/// Normalizes a lemma to its ASCII-safe URL slug using language-specific transliteration.
+///
+/// For `gem-pro`, maps `þ -> th`, `ƕ -> hw`, `æ -> ae`.
+/// For `non`, also maps `ð -> d`, `ø -> oe`, `œ -> oe`, `ǫ -> o` (and strips accents via NFD).
+pub fn lemma_slug_for_lang(lang: &str, lemma: &str) -> String {
+    let mut repls = BTreeMap::new();
+    if lang == "non" {
+        repls.insert("ð".to_owned(), "d".to_owned());
+        repls.insert("ø".to_owned(), "oe".to_owned());
+        repls.insert("œ".to_owned(), "oe".to_owned());
+        repls.insert("ǫ".to_owned(), "o".to_owned());
+    }
+    lemma_slug_with_replacements(lemma, &repls)
+}
+
+/// Normalizes a lemma to its ASCII-safe URL slug using caller-supplied character replacements.
+///
+/// Always applies `þ -> th`, `ƕ -> hw`, and `æ -> ae`, strips combining marks via NFD,
+/// lowercases, and applies `extra_replacements` keyed by lowercased base scalar string.
+pub fn lemma_slug_with_replacements(
+    lemma: &str,
+    extra_replacements: &BTreeMap<String, String>,
+) -> String {
     let mut slug = String::with_capacity(lemma.len());
     let mut pending_hyphen = false;
 
@@ -819,7 +862,10 @@ pub fn lemma_slug(lemma: &str) -> String {
             }
             other => {
                 for lower in other.to_lowercase() {
-                    if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                    let key = lower.to_string();
+                    if let Some(rep) = extra_replacements.get(&key) {
+                        push_segment(&mut slug, &mut pending_hyphen, rep);
+                    } else if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
                         if pending_hyphen && !slug.is_empty() {
                             slug.push('-');
                         }

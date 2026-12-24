@@ -10,6 +10,7 @@ use wurda_lexicon::codec::{
     encode_descendant_romans_section, encode_names_section, encode_redirects_section,
     encode_reviews_section, encode_source_record, split_rune_key,
 };
+use wurda_lexicon::extensions::{encode_cross_links_section, encode_entry_meta_section};
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
     SectionKind, align_up_16, encode_indexed_blobs, fold_term,
@@ -19,12 +20,12 @@ use wurda_lexicon::record_codec::{
     encode_entry_record, encode_etym_node, encode_etym_record, encode_forms_record,
 };
 use wurda_lexicon::{
-    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymNodeId, EtymologyLink,
-    EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, InscriptionSource,
-    LEMMA_POSTING_SLOT, NameData, NameElementsData, NameKind, NamesSection, OverrideKind,
-    PackCounts, PackError, PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord,
-    ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef, StringId,
-    WiktionaryForm, WiktionarySource, WorkSource,
+    AffixKind, CrossLinksSection, DescendantNode, EntryEtymology, EntryForms, EntryMetaSection,
+    EntryRecord, EtymNodeId, EtymologyLink, EtymologyRelation, Fact, FormOrigin, FormOverride,
+    FormRow, Gender, Gloss, InscriptionSource, LEMMA_POSTING_SLOT, NameData, NameElementsData,
+    NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta, PackSource,
+    Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense,
+    SourceId, SourceRef, StringId, WiktionaryForm, WiktionarySource, WorkSource,
 };
 
 use crate::block_writer::compress_block_section;
@@ -527,6 +528,18 @@ impl PackWriter {
         input: &PackInput,
         name_elements: Option<&NameElementsData>,
     ) -> Result<Vec<u8>, WriterError> {
+        Self::write_extended(input, name_elements, None, None)
+    }
+
+    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer with optional
+    /// section 17 (`NAME_ELEMENTS`), section 19 (`ENTRY_META`), and section 20 (`CROSS_LINKS`).
+    /// Omits empty optional sections so packs without them keep format minor `<= 2`.
+    pub fn write_extended(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+    ) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -822,6 +835,22 @@ impl PackWriter {
                 encode_descendant_romans_section(&interners.node_romans)?,
             ));
             minor = minor.max(2);
+        }
+        if let Some(meta) = entry_meta
+            && !meta.records.is_empty()
+        {
+            sections.push((SectionKind::EntryMeta, 0, encode_entry_meta_section(meta)?));
+            minor = minor.max(3);
+        }
+        if let Some(links) = cross_links
+            && !links.buckets.is_empty()
+        {
+            sections.push((
+                SectionKind::CrossLinks,
+                0,
+                encode_cross_links_section(links)?,
+            ));
+            minor = minor.max(3);
         }
 
         assemble_container(&sections, minor)

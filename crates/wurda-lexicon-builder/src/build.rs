@@ -12,9 +12,9 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
-    DataVersion, FormOrigin, Gender, ManifestError, NameElementsData, NameKind, NameSource,
-    OverrideKind, Pack, PackError, PackSource, Position, RedirectRecord, RedirectTarget,
-    ReleaseManifest, sha256_hex,
+    CrossLinksSection, DataVersion, EntryMetaRecord, EntryMetaSection, FormOrigin, Gender,
+    ManifestError, NameElementsData, NameKind, NameSource, OverrideKind, Pack, PackError,
+    PackSource, Position, RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -32,7 +32,10 @@ use crate::export::{
 };
 use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
-use crate::import::{ImportConfig, ImportError, ImportReport, ImportedEntry, import_jsonl};
+use crate::import::{
+    ImportConfig, ImportError, ImportOptions, ImportReport, ImportedEntry,
+    import_jsonl_with_options, is_runic_headword,
+};
 use crate::name_elements::{load_name_elements_file, validate_name_elements};
 use crate::pack_writer::{
     DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, PackInput, PackMetaInput,
@@ -135,14 +138,21 @@ pub struct DataRepoLayout {
 
 impl DataRepoLayout {
     /// Resolves standard `wurda-lexicon-data` paths for `lang` under `root`.
+    /// Prefers `config/<lang>.toml` when present and falls back to `config/build.toml`.
     pub fn from_root(root: &Path, lang: &str) -> Self {
         let safe_lang = if validate_language_tag(lang).is_ok() {
             lang
         } else {
             "_invalid_lang"
         };
+        let lang_cfg_path = root.join("config").join(format!("{safe_lang}.toml"));
+        let config_path = if lang_cfg_path.is_file() {
+            lang_cfg_path
+        } else {
+            root.join("config").join("build.toml")
+        };
         Self {
-            config_path: root.join("config").join("build.toml"),
+            config_path,
             id_map_path: root.join("ids").join(format!("{safe_lang}.tsv")),
             curated_dir: root.join("curated").join(safe_lang),
             works_path: root.join("sources").join("works.yaml"),
@@ -332,7 +342,13 @@ pub fn run_build_with_max_pack_bytes(
     let morphology = req.morphology.unwrap_or_else(|| Morphology::builtin());
 
     // Step 1 & Step 2: Single-open streaming SHA-256 verification alongside JSONL import.
-    let import_report = stream_verify_and_import(&config, req.extract_path, req.language)?;
+    let import_opts = ImportOptions {
+        skip_form_of: lang_cfg.skip_form_of,
+        head_templates: lang_cfg.head_templates.clone(),
+        template_classes: lang_cfg.template_classes.clone(),
+    };
+    let import_report =
+        stream_verify_and_import(&config, req.extract_path, req.language, &import_opts)?;
 
     // Step 3 & 4: Load ID map + catalogs + curated files and apply transitions cleanly.
     let works = if req.repo.works_path.exists() {
@@ -350,6 +366,9 @@ pub fn run_build_with_max_pack_bytes(
     } else {
         IdMap::default()
     };
+    if !lang_cfg.slug_replacements.is_empty() {
+        id_map.set_slug_replacements(req.language, lang_cfg.slug_replacements.clone());
+    }
     let curated_files: Vec<CuratedFile> = load_curated_dir(&req.repo.curated_dir, req.language)?;
 
     let mut imported_work = import_report.imported;
@@ -506,7 +525,7 @@ pub fn run_build_with_max_pack_bytes(
 
     // Step 6: Generate forms with Morphology and compare against Wiktionary.
     let suffix_rules = SuffixExpansionRules::from_language_config(req.language, lang_cfg);
-    generate_and_compare_forms(
+    let runic_texts = generate_and_compare_forms(
         &mut entries,
         morphology,
         &classes_by_id,
@@ -535,8 +554,14 @@ pub fn run_build_with_max_pack_bytes(
     }
 
     // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
-    let (orthography_majors, current_spellings) =
-        spell_entries_and_forms(&mut entries, alphabet, &lang_cfg.pairings, &mut report)?;
+    let (orthography_majors, current_spellings) = spell_entries_and_forms(
+        &mut entries,
+        alphabet,
+        &lang_cfg.pairings,
+        lang_cfg.shared_rune_key_family.as_deref(),
+        &runic_texts,
+        &mut report,
+    )?;
 
     // Step 8: Resolve etymology and descendant targets and check dangling explicit IDs.
     resolve_and_validate_targets(&mut entries, &active_ids, &redirect_map, &mut report);
@@ -601,9 +626,17 @@ pub fn run_build_with_max_pack_bytes(
     let stem = format!("wurda-lexicon-{}-{}", req.language, req.data_version);
     let pack_filename = format!("{stem}.wpk");
     let pack_path = req.output_dir.join(&pack_filename);
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_name_elements(
+    let entry_meta = if lang_cfg.dictionary_attested {
+        Some(build_entry_meta_section(&pack_input.entries))
+    } else {
+        None
+    };
+    let cross_links: Option<CrossLinksSection> = None;
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended(
         &pack_input,
         name_elements.as_ref(),
+        entry_meta.as_ref(),
+        cross_links.as_ref(),
     )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
@@ -670,14 +703,17 @@ fn stream_verify_and_import(
     config: &BuildConfig,
     extract_path: &Path,
     language: &str,
+    import_opts: &ImportOptions,
 ) -> Result<ImportReport, BuildError> {
-    let is_zst = extract_path
+    let ext = extract_path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
-    if !is_zst {
+        .map(str::to_ascii_lowercase);
+    let is_zst = ext.as_deref() == Some("zst");
+    let is_gz = ext.as_deref() == Some("gz");
+    if !is_zst && !is_gz {
         return Err(BuildError::Extract(ExtractError::InvalidConfig(format!(
-            "extract '{}' must be a pinned .jsonl.zst file",
+            "extract '{}' must be a pinned .jsonl.zst or .jsonl.gz file",
             extract_path.display()
         ))));
     }
@@ -688,18 +724,48 @@ fn stream_verify_and_import(
         lang_code: language.to_owned(),
     };
 
-    let compressed_hasher = HashingReader::new(file);
-    let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
-    let mut content_hasher = HashingReader::new(decoder);
-    let import_res = {
-        let reader = BufReader::new(&mut content_hasher);
-        import_jsonl(reader, &import_cfg)
-    };
-    let drain_content_err = io::copy(&mut content_hasher, &mut io::sink()).err();
-    let (decoder, content_sha) = content_hasher.finish();
-    let mut compressed_reader = decoder.finish();
-    let drain_compressed_err = io::copy(&mut compressed_reader, &mut io::sink()).err();
-    let (_file, compressed_sha) = compressed_reader.into_inner().finish();
+    let (import_res, drain_content_err, drain_compressed_err, content_sha, compressed_sha) =
+        if is_zst {
+            let compressed_hasher = HashingReader::new(file);
+            let decoder = zstd::stream::read::Decoder::new(compressed_hasher)?;
+            let mut content_hasher = HashingReader::new(decoder);
+            let import_res = {
+                let reader = BufReader::new(&mut content_hasher);
+                import_jsonl_with_options(reader, &import_cfg, import_opts)
+            };
+            let drain_content_err = io::copy(&mut content_hasher, &mut io::sink()).err();
+            let (decoder, content_sha) = content_hasher.finish();
+            let mut compressed_reader = decoder.finish();
+            let drain_compressed_err = io::copy(&mut compressed_reader, &mut io::sink()).err();
+            let (_file, compressed_sha) = compressed_reader.into_inner().finish();
+            (
+                import_res,
+                drain_content_err,
+                drain_compressed_err,
+                content_sha,
+                compressed_sha,
+            )
+        } else {
+            let compressed_hasher = HashingReader::new(file);
+            let decoder = flate2::read::MultiGzDecoder::new(compressed_hasher);
+            let mut content_hasher = HashingReader::new(decoder);
+            let import_res = {
+                let reader = BufReader::new(&mut content_hasher);
+                import_jsonl_with_options(reader, &import_cfg, import_opts)
+            };
+            let drain_content_err = io::copy(&mut content_hasher, &mut io::sink()).err();
+            let (decoder, content_sha) = content_hasher.finish();
+            let mut compressed_reader = decoder.into_inner();
+            let drain_compressed_err = io::copy(&mut compressed_reader, &mut io::sink()).err();
+            let (_file, compressed_sha) = compressed_reader.finish();
+            (
+                import_res,
+                drain_content_err,
+                drain_compressed_err,
+                content_sha,
+                compressed_sha,
+            )
+        };
 
     // Always report compressed or uncompressed checksum mismatch before any zstd/JSON parse error.
     if compressed_sha != config.source.extract_sha256 {
@@ -944,7 +1010,8 @@ fn generate_and_compare_forms(
     fail_on_diff: bool,
     mode: BuildMode,
     report: &mut BuildReport,
-) {
+) -> BTreeMap<(String, String), String> {
+    let mut runic_texts = BTreeMap::new();
     for entry in entries {
         let Some(class_fact) = &entry.class else {
             continue;
@@ -1001,6 +1068,11 @@ fn generate_and_compare_forms(
                             MorphOrigin::Generated => FormOrigin::Generated,
                             MorphOrigin::Override => FormOrigin::Overridden,
                         };
+                        if let Some(rt) = &form.runic_text {
+                            runic_texts
+                                .entry((entry.id.clone(), form.text.clone()))
+                                .or_insert_with(|| rt.clone());
+                        }
                         form_rows.push(FormInput {
                             slot: slot.clone(),
                             form: form.text.clone(),
@@ -1031,6 +1103,7 @@ fn generate_and_compare_forms(
             }
         }
     }
+    runic_texts
 }
 
 fn build_principal_parts(
@@ -1071,6 +1144,7 @@ fn build_principal_parts(
 
 fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, String> {
     let mut out = Vec::with_capacity(overrides.len());
+    let mut form_rows: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
     let mut full_rows: BTreeMap<Slot, Vec<wurda_morphology::Form>> = BTreeMap::new();
 
     for ov in overrides {
@@ -1082,10 +1156,10 @@ fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, S
                     .form
                     .clone()
                     .ok_or_else(|| format!("form override for '{}' missing form text", ov.slot))?;
-                out.push(Override::Forms {
-                    slot,
-                    forms: vec![text],
-                });
+                let bucket = form_rows.entry(slot).or_default();
+                if !bucket.contains(&text) {
+                    bucket.push(text);
+                }
             }
             OverrideKind::Addition => {
                 let text = ov.form.clone().ok_or_else(|| {
@@ -1105,6 +1179,7 @@ fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, S
                     .or_default()
                     .push(wurda_morphology::Form {
                         text,
+                        runic_text: None,
                         origin: MorphOrigin::Override,
                         rules: Vec::new(),
                     });
@@ -1112,6 +1187,9 @@ fn convert_overrides(overrides: &[FormOverrideInput]) -> Result<Vec<Override>, S
         }
     }
 
+    for (slot, forms) in form_rows {
+        out.push(Override::Forms { slot, forms });
+    }
     if !full_rows.is_empty() {
         let rows = full_rows
             .into_iter()
@@ -1444,11 +1522,48 @@ fn map_wiktextract_slot_to_ud(
     }
 }
 
+fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
+    let mut sorted: Vec<&EntryInput> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut records = Vec::new();
+    for (idx, entry) in sorted.iter().enumerate() {
+        let reconstructed_senses: Vec<u16> = entry
+            .senses
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.tags
+                    .iter()
+                    .any(|t| t == "reconstruction" || t == "reconstructed")
+            })
+            .filter_map(|(i, _)| u16::try_from(i).ok())
+            .collect();
+        let no_table_reason = if entry.class.is_none()
+            && matches!(
+                entry.pos,
+                wurda_lexicon::Pos::Noun | wurda_lexicon::Pos::Verb | wurda_lexicon::Pos::Adj
+            ) {
+            Some("no safe inflection class identified".to_owned())
+        } else {
+            None
+        };
+        records.push(EntryMetaRecord {
+            entry_idx: idx as u32,
+            dictionary_attested: true,
+            no_table_reason,
+            reconstructed_senses,
+        });
+    }
+    EntryMetaSection { records }
+}
+
 #[allow(clippy::type_complexity)]
 fn spell_entries_and_forms(
     entries: &mut [EntryInput],
     alphabet: &Alphabet,
     pairings: &[String],
+    shared_family: Option<&str>,
+    runic_texts: &BTreeMap<(String, String), String>,
     report: &mut BuildReport,
 ) -> Result<
     (
@@ -1491,15 +1606,29 @@ fn spell_entries_and_forms(
     let mut entry_spellings: BTreeMap<String, Vec<EntrySpellingInfo>> = BTreeMap::new();
 
     for entry in entries {
+        if is_runic_headword(&entry.lemma) {
+            entry.rune_keys = Vec::new();
+            entry_spellings.insert(entry.id.clone(), Vec::new());
+            continue;
+        }
+        let lemma_spelling_input = runic_texts
+            .get(&(entry.id.clone(), entry.lemma.clone()))
+            .map(String::as_str)
+            .unwrap_or(entry.lemma.as_str());
         let mut entry_keys = BTreeSet::new();
         let mut per_entry_info = Vec::with_capacity(pairings.len());
         for pairing_id in pairings {
-            let key = (entry.lemma.clone(), pairing_id.clone());
+            let key = (lemma_spelling_input.to_owned(), pairing_id.clone());
             let res = if let Some(cached) = lemma_cache.get(&key) {
                 cached.clone()
             } else {
-                let computed = compute_rune_keys_traced(alphabet, &entry.lemma, pairing_id)
-                    .map_err(|e| e.to_string());
+                let computed = compute_rune_keys_traced(
+                    alphabet,
+                    lemma_spelling_input,
+                    pairing_id,
+                    shared_family,
+                )
+                .map_err(|e| e.to_string());
                 lemma_cache.insert(key, computed.clone());
                 computed
             };
@@ -1521,14 +1650,23 @@ fn spell_entries_and_forms(
         entry_spellings.insert(entry.id.clone(), per_entry_info);
 
         for form in &mut entry.forms {
+            let spelling_input = runic_texts
+                .get(&(entry.id.clone(), form.form.clone()))
+                .map(String::as_str)
+                .unwrap_or(form.form.as_str());
             let mut form_keys = BTreeSet::new();
             for pairing_id in pairings {
-                let key = (form.form.clone(), pairing_id.clone());
+                let key = (spelling_input.to_owned(), pairing_id.clone());
                 let res = if let Some(cached) = form_cache.get(&key) {
                     cached.clone()
                 } else {
-                    let computed = compute_rune_keys_untraced(alphabet, &form.form, pairing_id)
-                        .map_err(|e| e.to_string());
+                    let computed = compute_rune_keys_untraced(
+                        alphabet,
+                        spelling_input,
+                        pairing_id,
+                        shared_family,
+                    )
+                    .map_err(|e| e.to_string());
                     form_cache.insert(key, computed.clone());
                     computed
                 };
@@ -1554,6 +1692,7 @@ fn compute_rune_keys_traced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
+    shared_family: Option<&str>,
 ) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
     let rendering = alphabet.write(&WriteRequest {
         text,
@@ -1563,7 +1702,7 @@ fn compute_rune_keys_traced(
         max_alternatives: 4,
         trace: true,
     })?;
-    let keys = collect_rune_keys_from_rendering(&rendering);
+    let keys = collect_rune_keys_from_rendering(&rendering, shared_family);
     let mut fired_rules = Vec::new();
     let mut seen_rules = BTreeSet::new();
     for step in &rendering.trace {
@@ -1583,13 +1722,17 @@ fn compute_rune_keys_untraced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
+    shared_family: Option<&str>,
 ) -> Result<Vec<String>, AlphabetError> {
     let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
-    Ok(collect_rune_keys_from_rendering(&rendering))
+    Ok(collect_rune_keys_from_rendering(&rendering, shared_family))
 }
 
-fn collect_rune_keys_from_rendering(rendering: &wurda_alphabet::Rendering) -> Vec<String> {
-    let ortho_id = &rendering.pairing.orthography.id;
+fn collect_rune_keys_from_rendering(
+    rendering: &wurda_alphabet::Rendering,
+    shared_family: Option<&str>,
+) -> Vec<String> {
+    let ortho_id = shared_family.unwrap_or(rendering.pairing.orthography.id.as_str());
     let ortho_major = rendering
         .pairing
         .orthography
