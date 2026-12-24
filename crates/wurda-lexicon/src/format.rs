@@ -154,9 +154,16 @@ impl SectionKind {
                 | Self::Entries
                 | Self::Forms
                 | Self::Postings
+                | Self::FstId
+                | Self::FstLemma
+                | Self::FstForm
+                | Self::FstGloss
+                | Self::FstRunekey
                 | Self::Etym
                 | Self::EtymNodes
                 | Self::Sources
+                | Self::EntryMeta
+                | Self::CrossLinks
         )
     }
 

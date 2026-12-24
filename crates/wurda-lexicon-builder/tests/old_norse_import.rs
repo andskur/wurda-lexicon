@@ -95,13 +95,13 @@ fn old_norse_wiktionary_import_skips_form_of_and_detects_runes() {
 }
 
 #[test]
-fn released_proto_germanic_pack_opens_if_present() {
-    let path = Path::new(
-        "/Users/an/.wurda-sources/pgmc-2026.10.01-3/wurda-lexicon-gem-pro-2026.10.01-3.wpk",
-    );
-    if !path.is_file() {
+#[ignore = "set WURDA_GEM_PRO_PACK to test opening a released Proto-Germanic pack"]
+fn released_proto_germanic_pack_opens_when_env_set() {
+    let Ok(raw_path) = std::env::var("WURDA_GEM_PRO_PACK") else {
+        eprintln!("skipping: WURDA_GEM_PRO_PACK is not set");
         return;
-    }
+    };
+    let path = Path::new(&raw_path);
     let bytes = std::fs::read(path).expect("read released pgmc pack");
     let pack = Pack::open(Arc::from(bytes)).expect("open released pgmc pack");
     pack.verify().expect("verify released pgmc pack");

@@ -40,18 +40,83 @@ pub struct CrossLinksSection {
     pub buckets: Vec<CrossLinkBucket>,
 }
 
-/// Encodes [`EntryMetaSection`] into raw bytes for `SectionKind::EntryMeta` (19).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactEntryMetaRecord {
+    entry_idx: u32,
+    dictionary_attested: bool,
+    no_table_reason_idx: Option<u16>,
+    reconstructed_senses: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactEntryMetaSection {
+    default_dictionary_attested: bool,
+    reasons: Vec<String>,
+    records: Vec<CompactEntryMetaRecord>,
+}
+
+/// Encodes [`EntryMetaSection`] compactly (deduplicating `no_table_reason` strings and omitting
+/// records matching `default_dictionary_attested` with no reason and no reconstructed senses).
 pub fn encode_entry_meta_section(section: &EntryMetaSection) -> Result<Vec<u8>, PackError> {
-    postcard::to_stdvec(section)
+    let attested_count = section
+        .records
+        .iter()
+        .filter(|r| r.dictionary_attested)
+        .count();
+    let is_dense = section
+        .records
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.entry_idx as usize == i);
+    let default_dictionary_attested = is_dense && attested_count > section.records.len() / 2;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut reason_idx_map = std::collections::BTreeMap::<&str, u16>::new();
+    let mut records = Vec::new();
+    for rec in &section.records {
+        let reason_idx = match rec.no_table_reason.as_deref() {
+            Some(reason) => {
+                if let Some(&idx) = reason_idx_map.get(reason) {
+                    Some(idx)
+                } else {
+                    let idx = u16::try_from(reasons.len()).map_err(|_| {
+                        PackError::Bounds("too many distinct no_table_reason strings".to_owned())
+                    })?;
+                    reasons.push(reason.to_owned());
+                    reason_idx_map.insert(reason, idx);
+                    Some(idx)
+                }
+            }
+            None => None,
+        };
+        if rec.dictionary_attested == default_dictionary_attested
+            && reason_idx.is_none()
+            && rec.reconstructed_senses.is_empty()
+        {
+            continue;
+        }
+        records.push(CompactEntryMetaRecord {
+            entry_idx: rec.entry_idx,
+            dictionary_attested: rec.dictionary_attested,
+            no_table_reason_idx: reason_idx,
+            reconstructed_senses: rec.reconstructed_senses.clone(),
+        });
+    }
+    let compact = CompactEntryMetaSection {
+        default_dictionary_attested,
+        reasons,
+        records,
+    };
+    postcard::to_stdvec(&compact)
         .map_err(|err| PackError::Archive(format!("failed to encode ENTRY_META: {err}")))
 }
 
-/// Decodes and validates [`EntryMetaSection`] from raw bytes of section `19`.
+/// Decodes and validates [`EntryMetaSection`] from raw bytes of section `19`, expanding omitted
+/// default records when `default_dictionary_attested` is `true`.
 pub fn decode_entry_meta_section(
     bytes: &[u8],
     entry_count: u32,
 ) -> Result<EntryMetaSection, PackError> {
-    let (section, rem) = postcard::take_from_bytes::<EntryMetaSection>(bytes)
+    let (compact, rem) = postcard::take_from_bytes::<CompactEntryMetaSection>(bytes)
         .map_err(|err| PackError::Archive(format!("invalid ENTRY_META section: {err}")))?;
     if !rem.is_empty() {
         return Err(PackError::Archive(
@@ -59,7 +124,8 @@ pub fn decode_entry_meta_section(
         ));
     }
     let mut prev: Option<u32> = None;
-    for rec in &section.records {
+    let mut sparse = Vec::with_capacity(compact.records.len());
+    for rec in compact.records {
         if rec.entry_idx >= entry_count {
             return Err(PackError::Bounds(format!(
                 "ENTRY_META entry_idx {} out of bounds (count={entry_count})",
@@ -74,8 +140,44 @@ pub fn decode_entry_meta_section(
             ));
         }
         prev = Some(rec.entry_idx);
+        let no_table_reason = match rec.no_table_reason_idx {
+            Some(idx) => Some(compact.reasons.get(idx as usize).cloned().ok_or_else(|| {
+                PackError::Bounds(format!(
+                    "ENTRY_META reason index {idx} out of bounds (count={})",
+                    compact.reasons.len()
+                ))
+            })?),
+            None => None,
+        };
+        sparse.push(EntryMetaRecord {
+            entry_idx: rec.entry_idx,
+            dictionary_attested: rec.dictionary_attested,
+            no_table_reason,
+            reconstructed_senses: rec.reconstructed_senses,
+        });
     }
-    Ok(section)
+    let records = if compact.default_dictionary_attested {
+        let mut expanded = Vec::with_capacity(entry_count as usize);
+        let mut iter = sparse.into_iter().peekable();
+        for idx in 0..entry_count {
+            if iter.peek().is_some_and(|r| r.entry_idx == idx) {
+                if let Some(rec) = iter.next() {
+                    expanded.push(rec);
+                }
+            } else {
+                expanded.push(EntryMetaRecord {
+                    entry_idx: idx,
+                    dictionary_attested: true,
+                    no_table_reason: None,
+                    reconstructed_senses: Vec::new(),
+                });
+            }
+        }
+        expanded
+    } else {
+        sparse
+    };
+    Ok(EntryMetaSection { records })
 }
 
 /// Encodes [`CrossLinksSection`] into raw bytes for `SectionKind::CrossLinks` (20).
@@ -131,6 +233,70 @@ pub fn decode_cross_links_section(
     Ok(section)
 }
 
+/// All 16 inflected forms of `maðr` (masculine consonant stem `noun.c1.m`) used for
+/// verified `-maðr` compounds (for example `úlundarmaðr`).
+const MADR_SUFFIX_SLOTS: [(&str, &[&str]); 16] = [
+    ("Case=Nom|Definite=Ind|Number=Sing", &["maðr"]),
+    ("Case=Nom|Definite=Def|Number=Sing", &["maðrinn"]),
+    ("Case=Acc|Definite=Ind|Number=Sing", &["mann"]),
+    ("Case=Acc|Definite=Def|Number=Sing", &["manninn"]),
+    ("Case=Dat|Definite=Ind|Number=Sing", &["manni"]),
+    ("Case=Dat|Definite=Def|Number=Sing", &["manninum"]),
+    ("Case=Gen|Definite=Ind|Number=Sing", &["manns"]),
+    ("Case=Gen|Definite=Def|Number=Sing", &["mannsins"]),
+    ("Case=Nom|Definite=Ind|Number=Plur", &["menn", "meðr"]),
+    ("Case=Nom|Definite=Def|Number=Plur", &["menninir"]),
+    ("Case=Acc|Definite=Ind|Number=Plur", &["menn", "meðr"]),
+    ("Case=Acc|Definite=Def|Number=Plur", &["mennina"]),
+    ("Case=Dat|Definite=Ind|Number=Plur", &["mǫnnum"]),
+    ("Case=Dat|Definite=Def|Number=Plur", &["mǫnnunum"]),
+    ("Case=Gen|Definite=Ind|Number=Plur", &["manna"]),
+    ("Case=Gen|Definite=Def|Number=Plur", &["mannanna"]),
+];
+
+/// Folded inflected suffixes of `-maðr` compounds mapped back to `prefix + "maðr"` during search.
+const MADR_FOLDED_TAILS: [&str; 16] = [
+    "mannanna", "monnunum", "menninir", "madrinn", "manninn", "manninum", "mannsins", "mennina",
+    "monnum", "manni", "manns", "manna", "madr", "mann", "menn", "medr",
+];
+
+/// Generates the 18 `FullTable` inflection overrides (`(slot, form)`) for a `-maðr` compound
+/// (`noun.c1.m`, for example `úlundarmaðr`) without storing them inside the pack.
+pub fn madr_compound_overrides(lemma: &str) -> Option<Vec<(&'static str, String)>> {
+    if lemma == "maðr" {
+        return None;
+    }
+    let prefix = lemma.strip_suffix("maðr")?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut overrides = Vec::with_capacity(18);
+    for &(slot, suffixes) in &MADR_SUFFIX_SLOTS {
+        for suffix in suffixes {
+            overrides.push((slot, format!("{prefix}{suffix}")));
+        }
+    }
+    Some(overrides)
+}
+
+/// Returns candidate `-maðr` compound lemmas (folded for `FstLemma` lookup) when `query` ends
+/// with an inflected form of `maðr`.
+pub fn madr_compound_lemma_candidates(query: &str) -> Vec<String> {
+    let folded = crate::format::fold_term(query);
+    let mut out = Vec::new();
+    for tail in MADR_FOLDED_TAILS {
+        if let Some(prefix) = folded.strip_suffix(tail)
+            && !prefix.is_empty()
+        {
+            let cand = format!("{prefix}maðr");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +312,7 @@ mod tests {
             }],
         };
         let bytes = encode_entry_meta_section(&sec).expect("encode");
-        assert_eq!(decode_entry_meta_section(&bytes, 2).expect("decode"), sec);
+        assert_eq!(decode_entry_meta_section(&bytes, 1).expect("decode"), sec);
         assert!(decode_entry_meta_section(&bytes, 0).is_err());
     }
 

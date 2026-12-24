@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
+pub use wurda_lexicon::madr_compound_overrides;
 use wurda_lexicon::{Gender, OverrideKind, Pos, ReviewStatus, sha256_hex};
 
 use crate::ids::{AssignMode, IdError, IdMap};
@@ -38,27 +39,6 @@ pub const DOUBTFUL_O_DIAERESIS_HEADWORDS: [&str; 6] =
 /// Curated OCR fixes verified against Cleasby-Vigfússon (1874).
 /// Always emitted with `ReviewStatus::Imported` (never marked human-reviewed).
 const OCR_CORRECTIONS: [(&str, &str, &str, &str); 1] = [("vatn", "vatris", "vatns", "s.v. vatn")];
-
-/// All 16 inflected forms of `maðr` (masculine consonant stem `noun.c1.m`) used for
-/// verified `-maðr` compounds (for example `úlundarmaðr`).
-const MADR_SUFFIX_SLOTS: [(&str, &[&str]); 16] = [
-    ("Case=Nom|Definite=Ind|Number=Sing", &["maðr"]),
-    ("Case=Nom|Definite=Def|Number=Sing", &["maðrinn"]),
-    ("Case=Acc|Definite=Ind|Number=Sing", &["mann"]),
-    ("Case=Acc|Definite=Def|Number=Sing", &["manninn"]),
-    ("Case=Dat|Definite=Ind|Number=Sing", &["manni"]),
-    ("Case=Dat|Definite=Def|Number=Sing", &["manninum"]),
-    ("Case=Gen|Definite=Ind|Number=Sing", &["manns"]),
-    ("Case=Gen|Definite=Def|Number=Sing", &["mannsins"]),
-    ("Case=Nom|Definite=Ind|Number=Plur", &["menn", "meðr"]),
-    ("Case=Nom|Definite=Def|Number=Plur", &["menninir"]),
-    ("Case=Acc|Definite=Ind|Number=Plur", &["menn", "meðr"]),
-    ("Case=Acc|Definite=Def|Number=Plur", &["mennina"]),
-    ("Case=Dat|Definite=Ind|Number=Plur", &["mǫnnum"]),
-    ("Case=Dat|Definite=Def|Number=Plur", &["mǫnnunum"]),
-    ("Case=Gen|Definite=Ind|Number=Plur", &["manna"]),
-    ("Case=Gen|Definite=Def|Number=Plur", &["mannanna"]),
-];
 
 /// Location and pinned SHA-256 digest of a Zoëga JSON file.
 #[derive(Debug, Clone, Copy)]
@@ -165,25 +145,6 @@ pub fn is_zoega_only(entry: &EntryInput) -> bool {
             .sources
             .iter()
             .all(|s| matches!(s, SourceInput::Work { work, .. } if work == ZOEGA_WORK_ID))
-}
-
-/// Generates the 18 `FullTable` inflection overrides (`(slot, form)`) for a `-maðr` compound
-/// (`noun.c1.m`, for example `úlundarmaðr`) without storing them inside the pack.
-pub fn madr_compound_overrides(lemma: &str) -> Option<Vec<(&'static str, String)>> {
-    if lemma == "maðr" {
-        return None;
-    }
-    let prefix = lemma.strip_suffix("maðr")?;
-    if prefix.is_empty() {
-        return None;
-    }
-    let mut overrides = Vec::with_capacity(18);
-    for &(slot, suffixes) in &MADR_SUFFIX_SLOTS {
-        for suffix in suffixes {
-            overrides.push((slot, format!("{prefix}{suffix}")));
-        }
-    }
-    Some(overrides)
 }
 
 /// Verifies `source` SHA-256, parses Zoëga entries, strictly merges matching records into

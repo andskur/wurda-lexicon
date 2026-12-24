@@ -12,6 +12,9 @@ use crate::error::PackError;
 /// Logical uncompressed block size for block-compressed sections (32 KiB).
 pub const BLOCK_SIZE: u32 = 32_768;
 
+/// Maximum supported uncompressed block size for block-compressed sections (128 KiB).
+pub const MAX_BLOCK_SIZE: u32 = 131_072;
+
 /// Maximum zstd window size accepted when decompressing a block (128 KiB).
 pub const MAX_ZSTD_WINDOW_SIZE: u64 = 128 * 1024;
 
@@ -44,9 +47,9 @@ impl BlockIndex {
         let block_size = read_u32_le(section, 4)?;
         let block_count = read_u32_le(section, 8)?;
 
-        if block_size != BLOCK_SIZE {
+        if !matches!(block_size, BLOCK_SIZE | 65_536 | MAX_BLOCK_SIZE) {
             return Err(PackError::Archive(format!(
-                "invalid block size {block_size} (expected {BLOCK_SIZE})"
+                "invalid block size {block_size} (expected 32768, 65536, or 131072)"
             )));
         }
 
@@ -110,6 +113,11 @@ impl BlockIndex {
         self.uncompressed_len
     }
 
+    /// Returns the uncompressed block size used by this section.
+    pub const fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
     /// Returns the number of compressed blocks in the section.
     pub const fn block_count(&self) -> u32 {
         self.block_count
@@ -165,7 +173,7 @@ pub fn decompress_zstd_block_with(
     compressed: &[u8],
     expected_len: usize,
 ) -> Result<Vec<u8>, PackError> {
-    if expected_len == 0 || expected_len > BLOCK_SIZE as usize {
+    if expected_len == 0 || expected_len > MAX_BLOCK_SIZE as usize {
         return Err(PackError::Archive(format!(
             "invalid expected block length {expected_len}"
         )));
@@ -432,8 +440,8 @@ impl<'a> SectionReader<'a> {
                     })?;
                 Ok(slice.to_vec())
             }
-            SectionBacking::Compressed { .. } => {
-                let block_size = BLOCK_SIZE as usize;
+            SectionBacking::Compressed { index, .. } => {
+                let block_size = index.block_size() as usize;
                 let first_block = start / block_size;
                 let last_block = (end - 1) / block_size;
                 let mut out = Vec::with_capacity((end - start).min(block_size));
@@ -465,8 +473,8 @@ impl<'a> SectionReader<'a> {
                     .ok_or_else(|| PackError::Bounds("raw u32 read out of bounds".to_owned()))?;
                 Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
             }
-            SectionBacking::Compressed { .. } => {
-                let block_size = BLOCK_SIZE as usize;
+            SectionBacking::Compressed { index, .. } => {
+                let block_size = index.block_size() as usize;
                 let block_idx = offset / block_size;
                 let in_block = offset % block_size;
                 if in_block + 4 <= block_size {
@@ -540,8 +548,8 @@ impl BlockCursor<'_> {
                 self.pos += 1;
                 Ok(byte)
             }
-            SectionBacking::Compressed { .. } => {
-                let block_size = BLOCK_SIZE as usize;
+            SectionBacking::Compressed { index, .. } => {
+                let block_size = index.block_size() as usize;
                 let block_idx = (self.pos / block_size) as u32;
                 let in_block = self.pos % block_size;
                 if self.cached_block_idx != Some(block_idx) {

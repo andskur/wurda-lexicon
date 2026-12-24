@@ -29,7 +29,7 @@ pub use etymology::{
 pub use extensions::{
     CrossLinkBucket, CrossLinksSection, EntryMetaRecord, EntryMetaSection,
     decode_cross_links_section, decode_entry_meta_section, encode_cross_links_section,
-    encode_entry_meta_section,
+    encode_entry_meta_section, madr_compound_lemma_candidates, madr_compound_overrides,
 };
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,

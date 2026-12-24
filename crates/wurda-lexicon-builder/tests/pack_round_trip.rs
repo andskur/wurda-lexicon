@@ -835,10 +835,18 @@ fn round_trip_pack_is_deterministic_and_complete() {
     assert_eq!(pack.entry_count(), 5);
     for section in pack.sections() {
         assert_eq!(section.offset % 16, 0, "section must be 16-byte aligned");
-        let expected_flags = if section
-            .kind
-            .is_some_and(SectionKind::allows_block_compression)
-        {
+        let expected_flags = if matches!(
+            section.kind,
+            Some(
+                SectionKind::Strings
+                    | SectionKind::Entries
+                    | SectionKind::Forms
+                    | SectionKind::Postings
+                    | SectionKind::Etym
+                    | SectionKind::EtymNodes
+                    | SectionKind::Sources
+            )
+        ) {
             SECTION_FLAG_BLOCK_COMPRESSED
         } else {
             0

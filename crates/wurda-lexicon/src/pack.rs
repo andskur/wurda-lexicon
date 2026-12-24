@@ -231,21 +231,43 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let read_section_span =
+            |range: Range<usize>, flags: u32, kind: u32| -> Result<ArcSpan, PackError> {
+                if flags & SECTION_FLAG_BLOCK_COMPRESSED == 0 {
+                    return Ok(ArcSpan::from_range(Arc::clone(&bytes), range));
+                }
+                let index = BlockIndex::parse(&bytes[range.clone()])?;
+                let backing = SectionBacking::Compressed { range, index };
+                let reader = SectionReader::new(&bytes, kind, &backing, &cache);
+                let buf = reader.read_range(0, reader.uncompressed_len())?;
+                let len = buf.len();
+                Ok(ArcSpan::from_range(Arc::from(buf), 0..len))
+            };
+
         let entry_meta = known[(SectionKind::EntryMeta.as_u32() as usize) - 1]
             .as_ref()
-            .map(|(range, _)| decode_entry_meta_section(&bytes[range.clone()], entries.count))
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::EntryMeta.as_u32())?;
+                decode_entry_meta_section(span.as_ref(), entries.count)
+            })
             .transpose()?
             .unwrap_or_default();
 
         let cross_links = known[(SectionKind::CrossLinks.as_u32() as usize) - 1]
             .as_ref()
-            .map(|(range, _)| decode_cross_links_section(&bytes[range.clone()], entries.count))
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::CrossLinks.as_u32())?;
+                decode_cross_links_section(span.as_ref(), entries.count)
+            })
             .transpose()?
             .unwrap_or_default();
 
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
-            let (range, _) = take(kind)?;
-            let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
+            let (range, flags) = take(kind)?;
+            let span = read_section_span(range, flags, kind.as_u32())?;
+            let map = fst::Map::new(span)
                 .map_err(|_| PackError::Archive("invalid FST header or footer".to_owned()))?;
             map.as_fst()
                 .verify()
