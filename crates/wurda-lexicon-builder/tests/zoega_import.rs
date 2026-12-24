@@ -277,6 +277,7 @@ fn zoega_release_mode_is_gated_until_provenance_confirmed() {
                 path: Path::new("zoega-no-markup.json"),
                 sha256: PINNED_ZOEGA_SHA256,
             }),
+            cross_pack: None,
         },
     )
     .expect_err("release build with --zoega must be gated");

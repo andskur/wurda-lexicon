@@ -19,7 +19,7 @@ pub mod zoega;
 
 pub use build::{
     BuildError, BuildExtraOptions, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
-    run_build, run_build_with_max_pack_bytes, run_build_with_options,
+    resolve_cross_pack_links, run_build, run_build_with_max_pack_bytes, run_build_with_options,
 };
 pub use export::{
     ExportError, compress_asset_zst, reconstruct_pack_input_from_pack, verify_pack_matches_jsonl,

@@ -58,6 +58,7 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut download_base_url: Option<String> = None;
     let mut zoega_path: Option<PathBuf> = None;
     let mut zoega_sha256: Option<String> = None;
+    let mut cross_pack: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -104,6 +105,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--zoega-sha256" => {
                 zoega_sha256 = Some(next_val(&mut args, "--zoega-sha256")?);
+            }
+            "--cross-pack" => {
+                cross_pack = Some(PathBuf::from(next_val(&mut args, "--cross-pack")?));
             }
             other => {
                 return Err(CliErr::Other(format!(
@@ -154,7 +158,10 @@ fn parse_and_run() -> Result<(), CliErr> {
             morphology: None,
         },
         MAX_PACK_BYTES,
-        &BuildExtraOptions { zoega: zoega_src },
+        &BuildExtraOptions {
+            zoega: zoega_src,
+            cross_pack: cross_pack.as_deref(),
+        },
     ) {
         Ok(out) => {
             println!("pack: {}", out.pack_path.display());
@@ -203,6 +210,7 @@ Options:
   --download-base-url <URL>   Override manifest download URL prefix
   --zoega <PATH>              Optional Zoega (1910) zoega-no-markup.json file
   --zoega-sha256 <HEX>        Expected SHA-256 of --zoega (defaults to pinned 1.2.5 digest)
+  --cross-pack <PATH>         Optional verified sibling-language .wpk pack for cross links
   -h, --help                  Show this help message"
     );
 }
