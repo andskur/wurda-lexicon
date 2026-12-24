@@ -7,7 +7,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use wurda_lexicon_builder::{BuildError, BuildMode, BuildRequest, DataRepoLayout, run_build};
+use wurda_lexicon_builder::{
+    BuildError, BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+    PINNED_ZOEGA_SHA256, ZoegaSource, run_build_with_options,
+};
 
 enum CliExit {
     Ok,
@@ -53,6 +56,8 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut mode = BuildMode::Preview;
     let mut prev_pack: Option<PathBuf> = None;
     let mut download_base_url: Option<String> = None;
+    let mut zoega_path: Option<PathBuf> = None;
+    let mut zoega_sha256: Option<String> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -94,6 +99,12 @@ fn parse_and_run() -> Result<(), CliErr> {
             "--download-base-url" => {
                 download_base_url = Some(next_val(&mut args, "--download-base-url")?);
             }
+            "--zoega" => {
+                zoega_path = Some(PathBuf::from(next_val(&mut args, "--zoega")?));
+            }
+            "--zoega-sha256" => {
+                zoega_sha256 = Some(next_val(&mut args, "--zoega-sha256")?);
+            }
             other => {
                 return Err(CliErr::Other(format!(
                     "unknown argument '{other}' (see --help)"
@@ -124,19 +135,27 @@ fn parse_and_run() -> Result<(), CliErr> {
     if let Some(cfg) = config_override {
         repo.config_path = cfg;
     }
-    match run_build(&BuildRequest {
-        language: &language,
-        data_version: &data_version,
-        build_date: &build_date,
-        mode,
-        repo: &repo,
-        extract_path: &extract,
-        output_dir: &output_dir,
-        previous_pack_bytes: prev_bytes.as_deref(),
-        download_base_url: download_base_url.as_deref(),
-        alphabet: None,
-        morphology: None,
-    }) {
+    let zoega_src = zoega_path.as_ref().map(|p| ZoegaSource {
+        path: p.as_path(),
+        sha256: zoega_sha256.as_deref().unwrap_or(PINNED_ZOEGA_SHA256),
+    });
+    match run_build_with_options(
+        &BuildRequest {
+            language: &language,
+            data_version: &data_version,
+            build_date: &build_date,
+            mode,
+            repo: &repo,
+            extract_path: &extract,
+            output_dir: &output_dir,
+            previous_pack_bytes: prev_bytes.as_deref(),
+            download_base_url: download_base_url.as_deref(),
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions { zoega: zoega_src },
+    ) {
         Ok(out) => {
             println!("pack: {}", out.pack_path.display());
             println!("sha256: {}", out.pack_sha256);
@@ -182,6 +201,8 @@ Options:
   --mode <preview|release>    Build mode (default: preview)
   --prev-pack <PATH>          Previous .wpk pack for diff reporting
   --download-base-url <URL>   Override manifest download URL prefix
+  --zoega <PATH>              Optional Zoega (1910) zoega-no-markup.json file
+  --zoega-sha256 <HEX>        Expected SHA-256 of --zoega (defaults to pinned 1.2.5 digest)
   -h, --help                  Show this help message"
     );
 }

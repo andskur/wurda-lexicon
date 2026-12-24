@@ -15,10 +15,11 @@ pub mod pack_writer;
 pub mod report;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod zoega;
 
 pub use build::{
-    BuildError, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES, run_build,
-    run_build_with_max_pack_bytes,
+    BuildError, BuildExtraOptions, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+    run_build, run_build_with_max_pack_bytes, run_build_with_options,
 };
 pub use export::{
     ExportError, compress_asset_zst, reconstruct_pack_input_from_pack, verify_pack_matches_jsonl,
@@ -61,6 +62,11 @@ pub use pack_writer::{
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
+pub use zoega::{
+    CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256, ZOEGA_WORK_ID,
+    ZoegaError, ZoegaOcrFix, ZoegaSource, ZoegaStats, ZoegaUnsureMatch, is_zoega_only,
+    madr_compound_overrides, merge_zoega, normalize_zoega_word,
+};
 
 /// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.
 pub fn build_manifest_pack(

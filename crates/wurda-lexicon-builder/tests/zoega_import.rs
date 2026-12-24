@@ -1,0 +1,288 @@
+//! Integration tests for the Zoëga (1910) Old Icelandic importer.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use wurda_lexicon::{Gender, Pos, ReviewStatus, sha256_hex};
+use wurda_lexicon_builder::pack_writer::{
+    EntryInput, EtymologyInput, FactInput, GlossInput, ReviewInput, SenseInput, SourceInput,
+};
+use wurda_lexicon_builder::{
+    CLEASBY_WORK_ID, IdMap, ZOEGA_WORK_ID, ZoegaSource, is_zoega_only, madr_compound_overrides,
+    merge_zoega, normalize_zoega_word,
+};
+use wurda_morphology::tags::{Gender as MorphGender, Slot};
+use wurda_morphology::{
+    Form as MorphForm, GenerateRequest, Morphology, Origin as MorphOrigin, Override,
+    Row as MorphRow,
+};
+
+fn temp_json_file(name: &str, content: &str) -> (std::path::PathBuf, String) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("wurda_zoega_{name}_{nanos}.json"));
+    let mut f = std::fs::File::create(&path).expect("create temp json");
+    f.write_all(content.as_bytes()).expect("write temp json");
+    let sha = sha256_hex(content.as_bytes());
+    (path, sha)
+}
+
+fn wikt_entry(id: &str, lemma: &str, pos: Pos, gender: Option<Gender>, gloss: &str) -> EntryInput {
+    let src = SourceInput::Wiktionary {
+        page: lemma.to_owned(),
+        url: format!("https://en.wiktionary.org/wiki/{lemma}"),
+        dump_date: "2026-10-01".to_owned(),
+    };
+    let rev = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+    EntryInput {
+        id: id.to_owned(),
+        lang: "non".to_owned(),
+        lemma: lemma.to_owned(),
+        pos,
+        affix: None,
+        gender: gender.map(|value| FactInput {
+            value,
+            source: src.clone(),
+            review: rev.clone(),
+        }),
+        class: None,
+        stems: None,
+        overrides: Vec::new(),
+        senses: vec![SenseInput {
+            id: "s1".to_owned(),
+            glosses: vec![GlossInput {
+                lang: "en".to_owned(),
+                text: gloss.to_owned(),
+                source: src.clone(),
+                review: rev.clone(),
+            }],
+            tags: Vec::new(),
+        }],
+        name: None,
+        wiktionary_forms: Vec::new(),
+        rune_keys: Vec::new(),
+        sources: vec![src],
+        review: rev,
+        forms: Vec::new(),
+        etymology: EtymologyInput::default(),
+    }
+}
+
+#[test]
+fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
+    assert_eq!(normalize_zoega_word("lönd"), "lǫnd");
+    assert_eq!(normalize_zoega_word("Öx"), "Ǫx");
+
+    let json = r#"[
+        {"word":"ulfr","definitions":["(-s, -ar), m. wolf (Zoega gloss)."]},
+        {"word":"vatn","definitions":["(gen. vatris or vatz), n. water."]},
+        {"word":"lurkr","definitions":["(-s, -ar), m. cudgel."]},
+        {"word":"stubbr","definitions":["m. stub, stump."]},
+        {"word":"ræna","definitions":["(-ta, -tr), v. to rob, plunder."]},
+        {"word":"einhugsa","definitions":["(að), v. to make up one's mind."]},
+        {"word":"úlundarmaðr","definitions":["m. ill-tempered man."]},
+        {"word":"hentiligr","definitions":["a. befitting."]},
+        {"word":"afbrugðning","definitions":["f. deviation."]},
+        {"word":"abbast","definitions":["(að), v. refl. to be angry."]},
+        {"word":"armr","definitions":["a. wretched."]},
+        {"word":"öx","definitions":["from ax, ear of corn."]}
+    ]"#;
+    let (path, sha) = temp_json_file("rules", json);
+
+    let mut entries = vec![
+        wikt_entry("non/ulfr-1", "ulfr", Pos::Noun, Some(Gender::Masc), "wolf"),
+        wikt_entry("non/vatn-1", "vatn", Pos::Noun, Some(Gender::Neut), "water"),
+        wikt_entry("non/armr-2", "armr", Pos::Noun, Some(Gender::Masc), "arm"),
+    ];
+    let mut alts = BTreeMap::new();
+    alts.insert("non/ulfr-1".to_owned(), vec!["úlfr".to_owned()]);
+    let mut id_map = IdMap::new();
+    let mut repls = BTreeMap::new();
+    repls.insert("ð".to_owned(), "d".to_owned());
+    repls.insert("ø".to_owned(), "oe".to_owned());
+    repls.insert("œ".to_owned(), "oe".to_owned());
+    repls.insert("ǫ".to_owned(), "o".to_owned());
+    id_map.set_slug_replacements("non", repls);
+
+    let stats = merge_zoega(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-24",
+        &mut entries,
+        &alts,
+        &mut id_map,
+    )
+    .expect("merge zoega");
+    let _ = std::fs::remove_file(&path);
+
+    // Wiktionary leads on strict matches (ulfr, vatn).
+    assert_eq!(stats.merged_into_wiktionary, 2);
+    assert_eq!(stats.zoega_only_added, 10);
+    assert_eq!(stats.doubtful_o_diaeresis, vec!["öx".to_owned()]);
+    assert_eq!(stats.ocr_fixes.len(), 1);
+    assert_eq!(stats.ocr_fixes[0].from, "vatris");
+    assert_eq!(stats.ocr_fixes[0].to, "vatns");
+    assert_eq!(stats.ocr_fixes[0].source_work, CLEASBY_WORK_ID);
+
+    let ulfr = entries.iter().find(|e| e.id == "non/ulfr-1").expect("ulfr");
+    assert_eq!(ulfr.senses.len(), 2);
+    assert_eq!(ulfr.senses[0].glosses[0].text, "wolf");
+    assert!(ulfr.senses[1].glosses[0].text.contains("Zoega gloss"));
+    assert!(matches!(
+        &ulfr.senses[1].glosses[0].source,
+        SourceInput::Work { work, .. } if work == ZOEGA_WORK_ID
+    ));
+
+    let vatn = entries.iter().find(|e| e.id == "non/vatn-1").expect("vatn");
+    assert!(vatn.senses[1].glosses[0].text.contains("vatns"));
+    assert!(!vatn.senses[1].glosses[0].text.contains("(gen. vatris"));
+
+    // Unsure match: armr (adj) kept separate from Wiktionary armr (noun).
+    assert_eq!(stats.unsure_matches.len(), 1);
+    assert_eq!(stats.unsure_matches[0].headword, "armr");
+
+    // Zoëga-only rules.
+    let by_lemma = |lem: &str| {
+        entries
+            .iter()
+            .find(|e| is_zoega_only(e) && e.lemma == lem)
+            .unwrap_or_else(|| panic!("missing zoega-only {lem}"))
+    };
+
+    let lurkr = by_lemma("lurkr");
+    assert_eq!(
+        lurkr.class.as_ref().map(|c| c.value.as_str()),
+        Some("noun.a.m")
+    );
+    assert!(lurkr.forms.is_empty());
+
+    let stubbr = by_lemma("stubbr");
+    assert!(stubbr.class.is_none());
+
+    let raena = by_lemma("ræna");
+    assert_eq!(
+        raena.class.as_ref().map(|c| c.value.as_str()),
+        Some("verb.wk.1.long")
+    );
+    assert_eq!(
+        raena.stems.as_ref().map(|s| s.value.as_slice()),
+        Some(
+            [
+                "ræn".to_owned(),
+                "rænt".to_owned(),
+                "rænt".to_owned(),
+                "rænt".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+
+    let einhugsa = by_lemma("einhugsa");
+    assert_eq!(
+        einhugsa.class.as_ref().map(|c| c.value.as_str()),
+        Some("verb.wk.2")
+    );
+
+    let abbast = by_lemma("abbast");
+    assert!(abbast.class.is_none());
+
+    let ulundarmadr = by_lemma("úlundarmaðr");
+    assert_eq!(
+        ulundarmadr.class.as_ref().map(|c| c.value.as_str()),
+        Some("noun.c1.m")
+    );
+    assert!(ulundarmadr.overrides.is_empty());
+    let comp_ovs = madr_compound_overrides("úlundarmaðr").expect("madr overrides");
+    assert_eq!(comp_ovs.len(), 18);
+    assert!(comp_ovs.iter().any(|(_, form)| form == "úlundarmenn"));
+    let mut full_rows: BTreeMap<Slot, Vec<MorphForm>> = BTreeMap::new();
+    for (slot_str, form_text) in comp_ovs {
+        let slot = Slot::parse(slot_str).expect("parse slot");
+        full_rows.entry(slot).or_default().push(MorphForm {
+            text: form_text,
+            runic_text: None,
+            origin: MorphOrigin::Override,
+            rules: Vec::new(),
+        });
+    }
+    let morph = Morphology::builtin();
+    let paradigm = morph
+        .generate(&GenerateRequest {
+            language: "non",
+            lemma: "úlundarmaðr",
+            class: "noun.c1.m",
+            gender: Some(MorphGender::Masc),
+            stems: None,
+            overrides: &[Override::Full {
+                rows: full_rows
+                    .into_iter()
+                    .map(|(slot, forms)| MorphRow { slot, forms })
+                    .collect(),
+            }],
+        })
+        .expect("generate compound madr");
+    let form_count: usize = paradigm.rows.iter().map(|r| r.forms.len()).sum();
+    assert_eq!(form_count, 18);
+
+    let hentiligr = by_lemma("hentiligr");
+    assert_eq!(
+        hentiligr.class.as_ref().map(|c| c.value.as_str()),
+        Some("adj.a")
+    );
+
+    let afbrugdning = by_lemma("afbrugðning");
+    assert_eq!(
+        afbrugdning.class.as_ref().map(|c| c.value.as_str()),
+        Some("noun.o.f")
+    );
+}
+
+#[test]
+fn zoega_release_mode_is_gated_until_provenance_confirmed() {
+    use std::path::Path;
+    use wurda_lexicon_builder::{
+        BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+        PINNED_ZOEGA_SHA256, run_build_with_options,
+    };
+
+    let tmp = std::env::temp_dir().join("wurda_zoega_release_gate");
+    let repo = DataRepoLayout::from_root(&tmp, "non");
+    let err = run_build_with_options(
+        &BuildRequest {
+            language: "non",
+            data_version: "2026.12.24-1",
+            build_date: "2026-12-24",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: Path::new("missing.jsonl.gz"),
+            output_dir: &tmp,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions {
+            zoega: Some(ZoegaSource {
+                path: Path::new("zoega-no-markup.json"),
+                sha256: PINNED_ZOEGA_SHA256,
+            }),
+        },
+    )
+    .expect_err("release build with --zoega must be gated");
+    assert!(
+        err.to_string()
+            .contains("gated until the digital text provenance"),
+        "unexpected error: {err}"
+    );
+}

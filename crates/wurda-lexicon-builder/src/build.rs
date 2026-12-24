@@ -44,6 +44,7 @@ use crate::pack_writer::{
 use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
 };
+use crate::zoega::{ZoegaError, ZoegaSource, is_zoega_only, madr_compound_overrides, merge_zoega};
 
 /// Maximum allowed size in bytes for a generated `.wpk` lexicon pack (5,000,000 bytes).
 pub const MAX_PACK_BYTES: usize = 5_000_000;
@@ -86,6 +87,10 @@ pub enum BuildError {
     /// SQLite or JSONL export error.
     #[error("export error: {0}")]
     Export(#[from] ExportError),
+
+    /// Zoëga dictionary verification, parsing, or ID assignment error.
+    #[error("Zoega error: {0}")]
+    Zoega(#[from] ZoegaError),
 
     /// Build configuration or dependency engine validation error.
     #[error("invalid build request: {0}")]
@@ -294,9 +299,16 @@ fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
     }
 }
 
+/// Optional additive inputs for [`run_build_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildExtraOptions<'a> {
+    /// Optional Zoëga (1910) JSON dictionary source merged after Wiktionary import.
+    pub zoega: Option<ZoegaSource<'a>>,
+}
+
 /// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
 pub fn run_build(req: &BuildRequest<'_>) -> Result<BuildOutput, BuildError> {
-    run_build_with_max_pack_bytes(req, MAX_PACK_BYTES)
+    run_build_with_options(req, MAX_PACK_BYTES, &BuildExtraOptions::default())
 }
 
 /// Executes all nine steps of the Wurda Lexicon builder pipeline with an explicit pack size limit.
@@ -304,7 +316,22 @@ pub fn run_build_with_max_pack_bytes(
     req: &BuildRequest<'_>,
     max_pack_bytes: usize,
 ) -> Result<BuildOutput, BuildError> {
+    run_build_with_options(req, max_pack_bytes, &BuildExtraOptions::default())
+}
+
+/// Executes all nine steps of the Wurda Lexicon builder pipeline with an explicit pack size limit
+/// and optional additive inputs (such as Zoëga 1910).
+pub fn run_build_with_options(
+    req: &BuildRequest<'_>,
+    max_pack_bytes: usize,
+    extra: &BuildExtraOptions<'_>,
+) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
+    if req.mode == BuildMode::Release && extra.zoega.is_some() {
+        return Err(BuildError::InvalidRequest(
+            "release builds with --zoega are gated until the digital text provenance of old-icelandic-zoega 1.2.5 is confirmed by the maintainer".to_owned(),
+        ));
+    }
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
@@ -371,6 +398,7 @@ pub fn run_build_with_max_pack_bytes(
     }
     let curated_files: Vec<CuratedFile> = load_curated_dir(&req.repo.curated_dir, req.language)?;
 
+    let alt_spellings_by_key = import_report.alt_spellings;
     let mut imported_work = import_report.imported;
     if lang_cfg.disambiguate_duplicate_keys {
         disambiguate_duplicate_import_keys(&mut imported_work);
@@ -385,6 +413,37 @@ pub fn run_build_with_max_pack_bytes(
         req.build_date,
         req.mode,
     )?;
+
+    let zoega_stats = if let Some(zoega_src) = extra.zoega {
+        let mut alt_spellings_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in working_id_map.entries().values() {
+            if row.state == IdState::Active
+                && let Some(alts) = alt_spellings_by_key.get(&row.import_key())
+            {
+                alt_spellings_by_id.insert(row.id.clone(), alts.clone());
+            }
+        }
+        for entry in &entries {
+            working_id_map.ensure_reserved_id(
+                &entry.id,
+                &entry.lemma,
+                &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                req.build_date,
+            );
+        }
+        let stats = merge_zoega(
+            zoega_src,
+            req.language,
+            req.build_date,
+            &mut entries,
+            &alt_spellings_by_id,
+            &mut working_id_map,
+        )?;
+        Some(stats)
+    } else {
+        None
+    };
+
     if req.mode == BuildMode::Release {
         id_map = working_id_map.clone();
     }
@@ -584,6 +643,11 @@ pub fn run_build_with_max_pack_bytes(
     )?;
 
     fs::create_dir_all(req.output_dir)?;
+    if let Some(ref zstats) = zoega_stats {
+        let zbytes = serde_json::to_vec_pretty(zstats)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("zoega-report.json"), &zbytes)?;
+    }
     let report_json_path = req.output_dir.join("report.json");
     let report_md_path = req.output_dir.join("report.md");
     write_atomic(
@@ -599,19 +663,32 @@ pub fn run_build_with_max_pack_bytes(
     }
 
     // Step 9: Assemble PackInput, write `.wpk`, SQLite, JSONL, diff report, and manifest draft.
+    let mut pack_sources = vec![PackSource {
+        id: format!("enwiktionary-{}", config.source.dump_date),
+        name: config.source.name.clone(),
+        licence: "CC BY-SA 4.0".to_owned(),
+        url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
+        attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
+    }];
+    let pack_attribution = if zoega_stats.is_some() {
+        pack_sources.push(PackSource {
+            id: "zoega-1910".to_owned(),
+            name: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford, 1910)".to_owned(),
+            licence: "Public Domain (text)".to_owned(),
+            url: "https://github.com/stscoundrel/old-icelandic-zoega".to_owned(),
+            attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text via old-icelandic-zoega 1.2.5".to_owned(),
+        });
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text; Wurda contributors"
+    } else {
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
+    };
     let pack_input = PackInput {
         meta: PackMetaInput {
             data_version: req.data_version.to_owned(),
             languages: vec![req.language.to_owned()],
-            sources: vec![PackSource {
-                id: format!("enwiktionary-{}", config.source.dump_date),
-                name: config.source.name.clone(),
-                licence: "CC BY-SA 4.0".to_owned(),
-                url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
-                attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
-            }],
+            sources: pack_sources,
             licence: "CC BY-SA 4.0".to_owned(),
-            attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0".to_owned(),
+            attribution: pack_attribution.to_owned(),
             builder_version: env!("CARGO_PKG_VERSION").to_owned(),
             alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
             morphology_table_pack: Some(morphology.table_pack_version().to_owned()),
@@ -1038,7 +1115,7 @@ fn generate_and_compare_forms(
                 continue;
             }
         };
-        let morph_overrides = match convert_overrides(&entry.overrides) {
+        let mut morph_overrides = match convert_overrides(&entry.overrides) {
             Ok(ovs) => ovs,
             Err(detail) => {
                 report.errors.push(DiagnosticItem {
@@ -1049,6 +1126,33 @@ fn generate_and_compare_forms(
                 continue;
             }
         };
+        if is_zoega_only(entry)
+            && morph_overrides.is_empty()
+            && class_id == "noun.c1.m"
+            && let Some(comp_ovs) = madr_compound_overrides(&entry.lemma)
+        {
+            let mut full_rows: BTreeMap<Slot, Vec<wurda_morphology::Form>> = BTreeMap::new();
+            for (slot_str, form_text) in comp_ovs {
+                if let Ok(slot) = Slot::parse(slot_str) {
+                    full_rows
+                        .entry(slot)
+                        .or_default()
+                        .push(wurda_morphology::Form {
+                            text: form_text,
+                            runic_text: None,
+                            origin: MorphOrigin::Override,
+                            rules: Vec::new(),
+                        });
+                }
+            }
+            if !full_rows.is_empty() {
+                let rows = full_rows
+                    .into_iter()
+                    .map(|(slot, forms)| MorphRow { slot, forms })
+                    .collect();
+                morph_overrides.push(Override::Full { rows });
+            }
+        }
 
         let req = GenerateRequest {
             language: &entry.lang,
@@ -1060,6 +1164,11 @@ fn generate_and_compare_forms(
         };
         match morphology.generate(&req) {
             Ok(paradigm) => {
+                if is_zoega_only(entry) {
+                    // Zoëga-only entries keep their verified class/stems/overrides and generate
+                    // forms on demand so the full pack stays within the 5,000,000 B budget.
+                    continue;
+                }
                 let mut form_rows = Vec::new();
                 for row in &paradigm.rows {
                     let slot = row.slot.to_string();
