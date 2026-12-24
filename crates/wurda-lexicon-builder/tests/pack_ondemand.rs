@@ -6,13 +6,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use wurda_lexicon::blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 use wurda_lexicon::{
-    EntryRef, Pack, Pos, Resolution, ReviewStatus, SectionKind, fold_term,
-    madr_compound_lemma_candidates, madr_compound_overrides,
+    EntryMetaRecord, EntryMetaSection, EntryRef, Gender, Pack, Pos, Resolution, ReviewStatus,
+    SectionKind, fold_term, madr_compound_lemma_candidates, madr_compound_overrides,
 };
 use wurda_lexicon_builder::pack_writer::{
-    EntryInput, EtymologyInput, GlossInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    SenseInput, SourceInput,
+    EntryInput, EtymologyInput, FactInput, GlossInput, PackInput, PackMetaInput, PackWriter,
+    ReviewInput, SenseInput, SourceInput,
 };
 use wurda_morphology::tags::{Gender as MorphGender, Slot};
 use wurda_morphology::{
@@ -193,13 +194,213 @@ fn gem_pro_pack_without_extensions_keeps_minor_le_2_and_raw_fsts() {
 }
 
 #[test]
-fn real_compact_old_norse_pack_ondemand_and_latency_budget() {
-    let pack_path = Path::new(
-        "/Users/an/.gemini/antigravity/brain/cad68b68-e5a8-48eb-bb50-16a8ff7b55b5/scratch/non-full-compact/wurda-lexicon-non-2026.12.24-1.wpk",
-    );
-    if !pack_path.is_file() {
-        return;
+fn compact_non_fixture_pack_exercises_compressed_fsts_and_ondemand() {
+    let src = SourceInput::Work {
+        work: "zoega-1910".to_owned(),
+        locator: "1910".to_owned(),
+    };
+    let rev = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+    let mk = |id: &str,
+              lemma: &str,
+              pos: Pos,
+              gender: Option<Gender>,
+              class: Option<&str>,
+              stems: Option<Vec<&str>>| EntryInput {
+        id: id.to_owned(),
+        lang: "non".to_owned(),
+        lemma: lemma.to_owned(),
+        pos,
+        affix: None,
+        gender: gender.map(|value| FactInput {
+            value,
+            source: src.clone(),
+            review: rev.clone(),
+        }),
+        class: class.map(|value| FactInput {
+            value: value.to_owned(),
+            source: src.clone(),
+            review: rev.clone(),
+        }),
+        stems: stems.map(|vals| FactInput {
+            value: vals.into_iter().map(str::to_owned).collect(),
+            source: src.clone(),
+            review: rev.clone(),
+        }),
+        overrides: vec![],
+        senses: vec![SenseInput {
+            id: "s1".to_owned(),
+            glosses: vec![GlossInput {
+                lang: "en".to_owned(),
+                text: "fixture gloss".to_owned(),
+                source: src.clone(),
+                review: rev.clone(),
+            }],
+            tags: vec![],
+        }],
+        name: None,
+        wiktionary_forms: vec![],
+        rune_keys: vec![],
+        sources: vec![src.clone()],
+        review: rev.clone(),
+        forms: vec![],
+        etymology: EtymologyInput::default(),
+    };
+    let entries = vec![
+        mk(
+            "non/einhugsa-1",
+            "einhugsa",
+            Pos::Verb,
+            None,
+            Some("verb.wk.2"),
+            None,
+        ),
+        mk(
+            "non/hentiligr-1",
+            "hentiligr",
+            Pos::Adj,
+            None,
+            Some("adj.a"),
+            None,
+        ),
+        mk(
+            "non/lurkr-1",
+            "lurkr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            Some("noun.a.m"),
+            None,
+        ),
+        mk(
+            "non/raena-1",
+            "ræna",
+            Pos::Verb,
+            None,
+            Some("verb.wk.1.long"),
+            Some(vec!["ræn", "rænt", "rænt", "rænt"]),
+        ),
+        mk(
+            "non/stubbr-1",
+            "stubbr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            None,
+            None,
+        ),
+        mk(
+            "non/ulundarmadr-1",
+            "úlundarmaðr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            Some("noun.c1.m"),
+            None,
+        ),
+    ];
+    let entry_meta = EntryMetaSection {
+        records: (0..entries.len())
+            .map(|idx| EntryMetaRecord {
+                entry_idx: idx as u32,
+                dictionary_attested: true,
+                no_table_reason: if entries[idx].id == "non/stubbr-1" {
+                    Some("no safe inflection class identified".to_owned())
+                } else {
+                    None
+                },
+                reconstructed_senses: vec![],
+            })
+            .collect(),
+    };
+    let input = PackInput {
+        meta: PackMetaInput {
+            data_version: "2026.12.24-1".to_owned(),
+            languages: vec!["non".to_owned()],
+            sources: vec![],
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "fixture".to_owned(),
+            builder_version: "0.3.0".to_owned(),
+            alphabet_rule_pack: None,
+            morphology_table_pack: None,
+            orthography_majors: BTreeMap::new(),
+        },
+        entries,
+        redirects: vec![],
+    };
+    let bytes = PackWriter::write_extended(&input, None, Some(&entry_meta), None)
+        .expect("write compact non fixture");
+    let pack = Pack::open(Arc::from(bytes)).expect("open compact non fixture");
+    pack.verify().expect("verify compact non fixture");
+    assert_eq!(pack.header().minor, 3);
+    for sec in pack.sections() {
+        if matches!(
+            sec.kind,
+            Some(
+                SectionKind::FstId
+                    | SectionKind::FstLemma
+                    | SectionKind::FstForm
+                    | SectionKind::FstGloss
+                    | SectionKind::FstRunekey
+                    | SectionKind::EntryMeta
+            )
+        ) {
+            assert_eq!(
+                sec.flags, SECTION_FLAG_BLOCK_COMPRESSED,
+                "format 2.3 section {:?} must be block-compressed",
+                sec.kind
+            );
+        }
     }
+
+    let morph = Morphology::builtin();
+    for (lemma, expected_form) in [
+        ("lurkr", "lurkar"),
+        ("úlundarmaðr", "úlundarmenn"),
+        ("ræna", "rænta"),
+        ("einhugsa", "einhugsaði"),
+        ("hentiligr", "hentiligt"),
+    ] {
+        let refs = pack.by_lemma(lemma);
+        assert!(!refs.is_empty(), "missing {lemma}");
+        let forms = generate_entry_forms(&pack, morph, &refs[0]);
+        assert!(
+            forms.iter().any(|f| f == expected_form),
+            "{lemma} expected {expected_form}"
+        );
+    }
+    let stubbr_idx = match pack.resolve("non/stubbr-1") {
+        Resolution::Found { entry_index } => entry_index,
+        other => panic!("expected found stubbr, got {other:?}"),
+    };
+    assert_eq!(
+        pack.entry_meta(stubbr_idx)
+            .and_then(|m| m.no_table_reason.as_deref()),
+        Some("no safe inflection class identified")
+    );
+    for (query, expected_lemma) in [
+        ("lurkar", "lurkr"),
+        ("lurkum", "lurkr"),
+        ("lurkinn", "lurkr"),
+        ("úlundarmenn", "úlundarmaðr"),
+    ] {
+        let ids = search_ondemand(&pack, morph, query);
+        assert!(
+            ids.iter()
+                .any(|id| { pack.entry(id).is_some_and(|e| e.lemma() == expected_lemma) }),
+            "query {query} failed to find {expected_lemma}: {ids:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "set WURDA_NON_PACK to test the real compact Old Norse pack"]
+fn real_compact_old_norse_pack_ondemand_and_latency_budget() {
+    let Ok(raw_path) = std::env::var("WURDA_NON_PACK") else {
+        eprintln!("skipping: WURDA_NON_PACK is not set");
+        return;
+    };
+    let pack_path = Path::new(&raw_path);
     let bytes = std::fs::read(pack_path).expect("read compact non pack");
     assert!(
         bytes.len() <= 5_000_000,
