@@ -1,5 +1,6 @@
 //! Zoëga (1910) Old Icelandic dictionary importer, strict Wiktionary merger,
-//! curated OCR fix layer, and verified inflection-class rules.
+//! homograph splitter, form cross-reference pointer resolver, curated OCR fix layer,
+//! and verified inflection-class rules.
 //!
 //! Digital text input: `zoega-no-markup.json` (SHA-256 verified before parsing).
 //! Every imported fact is marked `ReviewStatus::Imported` and cites `zoega-1910`
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 pub use wurda_lexicon::madr_compound_overrides;
-use wurda_lexicon::{Gender, OverrideKind, Pos, ReviewStatus, sha256_hex};
+use wurda_lexicon::{AffixKind, Gender, OverrideKind, Pos, ReviewStatus, sha256_hex};
 
 use crate::ids::{AssignMode, IdError, IdMap};
 use crate::import::{ImportKey, ImportedEntry};
@@ -39,6 +40,72 @@ pub const DOUBTFUL_O_DIAERESIS_HEADWORDS: [&str; 6] =
 /// Curated OCR fixes verified against Cleasby-Vigfússon (1874).
 /// Always emitted with `ReviewStatus::Imported` (never marked human-reviewed).
 const OCR_CORRECTIONS: [(&str, &str, &str, &str); 1] = [("vatn", "vatris", "vatns", "s.v. vatn")];
+
+/// English stop words excluded when checking gloss meaning overlap between spelling variants.
+const GLOSS_STOP_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "being",
+    "by",
+    "cf",
+    "esp",
+    "fig",
+    "for",
+    "form",
+    "from",
+    "gen",
+    "had",
+    "has",
+    "have",
+    "having",
+    "in",
+    "into",
+    "is",
+    "its",
+    "kind",
+    "more",
+    "most",
+    "not",
+    "obs",
+    "of",
+    "off",
+    "on",
+    "one",
+    "onto",
+    "or",
+    "out",
+    "over",
+    "person",
+    "pl",
+    "poet",
+    "see",
+    "sing",
+    "some",
+    "someone",
+    "something",
+    "sort",
+    "state",
+    "that",
+    "the",
+    "their",
+    "thing",
+    "this",
+    "to",
+    "two",
+    "under",
+    "upon",
+    "used",
+    "very",
+    "was",
+    "were",
+    "with",
+];
 
 /// Location and pinned SHA-256 digest of a Zoëga JSON file.
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +166,15 @@ pub struct ZoegaUnsureMatch {
     pub wiktionary_candidates: Vec<String>,
 }
 
+/// Resolved or unresolved Zoëga form cross-reference pointer (not emitted as its own entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoegaFormPointer {
+    /// Normalized inflected or variant headword in Zoëga.
+    pub form_lemma: String,
+    /// Normalized target lemma referenced by Zoëga.
+    pub target_lemma: String,
+}
+
 /// Summary statistics produced by [`merge_zoega`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoegaStats {
@@ -106,11 +182,17 @@ pub struct ZoegaStats {
     pub total_records: usize,
     /// Records with empty headword or empty definitions skipped.
     pub skipped_empty: usize,
+    /// Additional homograph records created by splitting `I)` / `II)` / POS branches.
+    pub split_entries: usize,
     /// Entries strictly matched and appended as senses below Wiktionary senses.
     pub merged_into_wiktionary: usize,
+    /// Subset of `merged_into_wiktionary` merged via alternate spelling or verified accent pair.
+    pub spelling_variant_merges: usize,
+    /// Pure cross-reference entries (`gen. from`, `pp. from`, `from`, etc.) converted to pointers.
+    pub form_pointers: usize,
     /// Entries added as Zoëga-only entries (no forms stored in pack).
     pub zoega_only_added: usize,
-    /// Headword collisions kept separate because POS/gender did not uniquely match.
+    /// Headword collisions kept separate because POS/gender/meaning did not uniquely match.
     pub unsure_matches: Vec<ZoegaUnsureMatch>,
     /// Doubtful `ö` headwords seen during import.
     pub doubtful_o_diaeresis: Vec<String>,
@@ -120,7 +202,7 @@ pub struct ZoegaStats {
     pub class_rule_counts: BTreeMap<String, usize>,
     /// Count of Zoëga-only nouns/verbs/adjectives left without a safe table.
     pub no_table_count: usize,
-    /// Count of Zoëga records with no parsed POS (for example cross-references like `from róa.`).
+    /// Count of Zoëga records with no parsed POS after splitting and cross-reference handling.
     pub unparsed_pos_count: usize,
 }
 
@@ -135,7 +217,16 @@ struct RawZoegaEntry {
 struct ParsedZoegaHeader {
     pos: Pos,
     gender: Option<Gender>,
+    affix: Option<AffixKind>,
     hint: String,
+    /// Character offset in the joined definition string where the body gloss begins.
+    body_start: usize,
+}
+
+enum ZoegaHeadKind {
+    Parsed(ParsedZoegaHeader),
+    FormPointer { target_lemma: String },
+    Unparsed,
 }
 
 /// Returns `true` when `entry` originates solely from Zoëga (no Wiktionary source).
@@ -158,6 +249,29 @@ pub fn merge_zoega(
     alt_spellings_by_id: &BTreeMap<String, Vec<String>>,
     id_map: &mut IdMap,
 ) -> Result<ZoegaStats, ZoegaError> {
+    let (stats, _pointers) = merge_zoega_with_pointers(
+        source,
+        language,
+        build_date,
+        wiktionary_entries,
+        alt_spellings_by_id,
+        id_map,
+        true,
+    )?;
+    Ok(stats)
+}
+
+/// Same as [`merge_zoega`], also returning resolved/raw form cross-reference pointers and
+/// allowing callers to disable numbered-sense splitting when checking pack-size budgets.
+pub fn merge_zoega_with_pointers(
+    source: ZoegaSource<'_>,
+    language: &str,
+    build_date: &str,
+    wiktionary_entries: &mut Vec<EntryInput>,
+    alt_spellings_by_id: &BTreeMap<String, Vec<String>>,
+    id_map: &mut IdMap,
+    split_senses: bool,
+) -> Result<(ZoegaStats, Vec<ZoegaFormPointer>), ZoegaError> {
     let raw_bytes = fs::read(source.path)?;
     let actual_sha = sha256_hex(&raw_bytes);
     let expected_sha = source.sha256.trim().to_ascii_lowercase();
@@ -174,34 +288,57 @@ pub fn merge_zoega(
         ..ZoegaStats::default()
     };
 
-    // Index existing Wiktionary entries strictly by `(normalized_spelling, pos, gender)`
-    // and loosely by `normalized_spelling` to record unsure matches.
-    let mut strict_index: BTreeMap<(String, Pos, Option<Gender>), Vec<usize>> = BTreeMap::new();
+    // Build three lookup tiers so exact lemma matches always beat alternate spellings,
+    // and accent-only pairs require POS, gender, inflection, and gloss-meaning agreement.
+    let mut exact_index: BTreeMap<(String, Pos, Option<Gender>), Vec<usize>> = BTreeMap::new();
+    let mut alt_index: BTreeMap<(String, Pos, Option<Gender>), Vec<usize>> = BTreeMap::new();
+    let mut accent_index: BTreeMap<(String, Pos, Option<Gender>), Vec<usize>> = BTreeMap::new();
     let mut by_headword: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut wikt_gloss_tokens: Vec<BTreeSet<String>> = Vec::with_capacity(wiktionary_entries.len());
+
     for (idx, entry) in wiktionary_entries.iter().enumerate() {
-        let mut keys = BTreeSet::new();
-        keys.insert(normalize_zoega_word(&entry.lemma));
+        let mut gtoks = BTreeSet::new();
+        for s in &entry.senses {
+            for g in &s.glosses {
+                gtoks.extend(gloss_tokens(&g.text));
+            }
+        }
+        wikt_gloss_tokens.push(gtoks);
+
+        let exact_key = normalize_zoega_word(&entry.lemma);
+        let gender = entry.gender.as_ref().map(|g| g.value);
+        exact_index
+            .entry((exact_key.clone(), entry.pos, gender))
+            .or_default()
+            .push(idx);
+        accent_index
+            .entry((strip_acute(&exact_key), entry.pos, gender))
+            .or_default()
+            .push(idx);
+        by_headword.entry(exact_key.clone()).or_default().push(idx);
+
         if let Some(alts) = alt_spellings_by_id.get(&entry.id) {
             for alt in alts {
                 let norm = normalize_zoega_word(alt);
-                if !norm.is_empty() {
-                    keys.insert(norm);
+                if !norm.is_empty() && norm != exact_key {
+                    alt_index
+                        .entry((norm.clone(), entry.pos, gender))
+                        .or_default()
+                        .push(idx);
+                    accent_index
+                        .entry((strip_acute(&norm), entry.pos, gender))
+                        .or_default()
+                        .push(idx);
+                    by_headword.entry(norm).or_default().push(idx);
                 }
             }
-        }
-        let gender = entry.gender.as_ref().map(|g| g.value);
-        for k in keys {
-            strict_index
-                .entry((k.clone(), entry.pos, gender))
-                .or_default()
-                .push(idx);
-            by_headword.entry(k).or_default().push(idx);
         }
     }
 
     let doubtful_set: BTreeSet<&str> = DOUBTFUL_O_DIAERESIS_HEADWORDS.into_iter().collect();
     let mut seen_doubtful = BTreeSet::new();
     let mut zoega_only_items: Vec<ImportedEntry> = Vec::new();
+    let mut form_pointers: Vec<ZoegaFormPointer> = Vec::new();
     let mut occurrence_by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for raw in raw_entries {
@@ -222,58 +359,142 @@ pub fn merge_zoega(
         }
 
         let lemma = normalize_zoega_word(&raw_word);
-        let (gloss_raw, ocr_fix) = apply_ocr_fixes(&raw_word, &defs.join(" "));
-        let sense_source = if let Some(fix) = &ocr_fix {
-            stats.ocr_fixes.push(fix.clone());
-            SourceInput::Work {
-                work: fix.source_work.clone(),
-                locator: fix.locator.clone(),
-            }
-        } else {
-            SourceInput::Work {
-                work: ZOEGA_WORK_ID.to_owned(),
-                locator: format!("s.v. {raw_word}"),
-            }
-        };
-        let entry_source = SourceInput::Work {
-            work: ZOEGA_WORK_ID.to_owned(),
-            locator: "1910".to_owned(),
-        };
-        let review = ReviewInput {
-            status: ReviewStatus::Imported,
-            by: None,
-            date: None,
-        };
-
-        let header = parse_zoega_header(&defs[0]);
-        if header.is_none() {
-            stats.unparsed_pos_count += 1;
+        let homographs = split_zoega_homographs(&defs);
+        if homographs.len() > 1 {
+            stats.split_entries += homographs.len() - 1;
         }
 
-        if let Some(ref hdr) = header {
-            let key = (lemma.clone(), hdr.pos, hdr.gender);
-            if let Some(matches) = strict_index.get(&key)
-                && matches.len() == 1
-            {
-                let target = &mut wiktionary_entries[matches[0]];
-                let next_id = format!("s{}", target.senses.len() + 1);
-                let mut sense_gloss = gloss_raw;
-                if let Some(fix) = &ocr_fix {
-                    sense_gloss.push_str(&format!(
+        for part_defs in homographs {
+            let joined_raw = part_defs.join(" ");
+            let (joined_fixed, ocr_fix) = apply_ocr_fixes(&raw_word, &joined_raw);
+            let sense_source = if let Some(fix) = &ocr_fix {
+                stats.ocr_fixes.push(fix.clone());
+                SourceInput::Work {
+                    work: fix.source_work.clone(),
+                    locator: fix.locator.clone(),
+                }
+            } else {
+                SourceInput::Work {
+                    work: ZOEGA_WORK_ID.to_owned(),
+                    locator: format!("s.v. {raw_word}"),
+                }
+            };
+            let entry_source = SourceInput::Work {
+                work: ZOEGA_WORK_ID.to_owned(),
+                locator: "1910".to_owned(),
+            };
+            let review = ReviewInput {
+                status: ReviewStatus::Imported,
+                by: None,
+                date: None,
+            };
+
+            let head_kind = parse_zoega_head(&raw_word, &joined_fixed);
+            let header = match head_kind {
+                ZoegaHeadKind::FormPointer { target_lemma } => {
+                    stats.form_pointers += 1;
+                    form_pointers.push(ZoegaFormPointer {
+                        form_lemma: lemma.clone(),
+                        target_lemma,
+                    });
+                    continue;
+                }
+                ZoegaHeadKind::Parsed(h) => Some(h),
+                ZoegaHeadKind::Unparsed => {
+                    stats.unparsed_pos_count += 1;
+                    None
+                }
+            };
+
+            let cleaned_body = match &header {
+                Some(h) => {
+                    let body = joined_fixed[h.body_start..].trim();
+                    if body.is_empty() {
+                        joined_fixed.trim().to_owned()
+                    } else {
+                        body.to_owned()
+                    }
+                }
+                None => joined_fixed.trim().to_owned(),
+            };
+
+            let z_head_toks = gloss_tokens(truncate_chars(&cleaned_body, 180));
+
+            let matched_idx = header.as_ref().and_then(|hdr| {
+                // Tier 1: exact normalized headword.
+                if let Some(cands) = lookup_strict_candidates(&exact_index, &lemma, hdr)
+                    && let Some(idx) =
+                        disambiguate_by_gloss(&cands, &z_head_toks, &wikt_gloss_tokens)
+                {
+                    return Some((idx, false));
+                }
+                // Tier 2: Wiktionary-listed alternate spelling.
+                if let Some(cands) = lookup_strict_candidates(&alt_index, &lemma, hdr)
+                    && let Some(idx) =
+                        disambiguate_by_gloss(&cands, &z_head_toks, &wikt_gloss_tokens)
+                {
+                    return Some((idx, true));
+                }
+                // Tier 3: acute-accent-stripped spelling ONLY with POS, gender,
+                // inflection compatibility, and gloss meaning overlap.
+                let stripped = strip_acute(&lemma);
+                if let Some(cands) = lookup_strict_candidates(&accent_index, &stripped, hdr) {
+                    let compatible: Vec<usize> = cands
+                        .into_iter()
+                        .filter(|&i| {
+                            let target = &wiktionary_entries[i];
+                            let target_lemma = normalize_zoega_word(&target.lemma);
+                            if target_lemma == lemma {
+                                return false;
+                            }
+                            if !inflection_compatible(hdr, target) {
+                                return false;
+                            }
+                            !z_head_toks.is_disjoint(&wikt_gloss_tokens[i])
+                        })
+                        .collect();
+                    if let Some(idx) =
+                        disambiguate_by_gloss(&compatible, &z_head_toks, &wikt_gloss_tokens)
+                    {
+                        return Some((idx, true));
+                    }
+                }
+                None
+            });
+
+            let sense_texts: Vec<String> = if split_senses {
+                split_numbered_senses(&cleaned_body)
+            } else {
+                vec![cleaned_body.clone()]
+            };
+
+            if let Some((target_idx, via_variant)) = matched_idx {
+                let target = &mut wiktionary_entries[target_idx];
+                let ocr_note = ocr_fix.as_ref().map(|fix| {
+                    format!(
                         " [OCR fix: {} -> {}, cf. {} {}]",
                         fix.from, fix.to, fix.source_work, fix.locator
-                    ));
-                }
-                target.senses.push(SenseInput {
-                    id: next_id,
-                    glosses: vec![GlossInput {
-                        lang: "en".to_owned(),
-                        text: sense_gloss,
-                        source: entry_source.clone(),
-                        review: review.clone(),
-                    }],
-                    tags: vec![ZOEGA_WORK_ID.to_owned()],
+                    )
                 });
+                for (si, stext) in sense_texts.into_iter().enumerate() {
+                    let mut text = stext;
+                    if si == 0
+                        && let Some(note) = &ocr_note
+                    {
+                        text.push_str(note);
+                    }
+                    let next_id = format!("s{}", target.senses.len() + 1);
+                    target.senses.push(SenseInput {
+                        id: next_id,
+                        glosses: vec![GlossInput {
+                            lang: "en".to_owned(),
+                            text,
+                            source: entry_source.clone(),
+                            review: review.clone(),
+                        }],
+                        tags: vec![ZOEGA_WORK_ID.to_owned()],
+                    });
+                }
                 if !target.sources.iter().any(|s| s == &entry_source) {
                     target.sources.push(entry_source);
                 }
@@ -281,141 +502,163 @@ pub fn merge_zoega(
                     target.sources.push(sense_source);
                 }
                 stats.merged_into_wiktionary += 1;
+                if via_variant {
+                    stats.spelling_variant_merges += 1;
+                }
                 continue;
             }
-        }
 
-        if let Some(cands) = by_headword.get(&lemma) {
-            let cand_descs: Vec<String> = cands
-                .iter()
-                .map(|&i| {
-                    let e = &wiktionary_entries[i];
-                    let g = e
-                        .gender
+            if let Some(cands) = by_headword.get(&lemma) {
+                let cand_descs: Vec<String> = cands
+                    .iter()
+                    .map(|&i| {
+                        let e = &wiktionary_entries[i];
+                        let g = e
+                            .gender
+                            .as_ref()
+                            .map(|g| format!("{:?}", g.value))
+                            .unwrap_or_else(|| "-".to_owned());
+                        format!("{} ({:?}, {g})", e.id, e.pos)
+                    })
+                    .collect();
+                stats.unsure_matches.push(ZoegaUnsureMatch {
+                    headword: lemma.clone(),
+                    zoega_pos: header.as_ref().map(|h| format!("{:?}", h.pos)),
+                    zoega_gender: header
                         .as_ref()
-                        .map(|g| format!("{:?}", g.value))
-                        .unwrap_or_else(|| "-".to_owned());
-                    format!("{} ({:?}, {g})", e.id, e.pos)
-                })
-                .collect();
-            stats.unsure_matches.push(ZoegaUnsureMatch {
-                headword: lemma.clone(),
-                zoega_pos: header.as_ref().map(|h| format!("{:?}", h.pos)),
-                zoega_gender: header
-                    .as_ref()
-                    .and_then(|h| h.gender.map(|g| format!("{g:?}"))),
-                wiktionary_candidates: cand_descs,
+                        .and_then(|h| h.gender.map(|g| format!("{g:?}"))),
+                    wiktionary_candidates: cand_descs,
+                });
+            }
+
+            let (pos, gender_val, affix) = match &header {
+                Some(h) => (h.pos, h.gender, h.affix),
+                None => (Pos::X, None, None),
+            };
+            let gender = gender_val.map(|g| FactInput {
+                value: g,
+                source: entry_source.clone(),
+                review: review.clone(),
             });
-        }
 
-        let (pos, gender_val) = match &header {
-            Some(h) => (h.pos, h.gender),
-            None => (Pos::X, None),
-        };
-        let gender = gender_val.map(|g| FactInput {
-            value: g,
-            source: entry_source.clone(),
-            review: review.clone(),
-        });
-
-        let (class_fact, stems_fact, overrides) = if let Some(ref hdr) = header {
-            match classify_zoega_entry(&lemma, hdr) {
-                Some(classified) => {
-                    *stats
-                        .class_rule_counts
-                        .entry(classified.rule.to_owned())
-                        .or_insert(0) += 1;
-                    let cls = Some(FactInput {
-                        value: classified.class_id.to_owned(),
-                        source: entry_source.clone(),
-                        review: review.clone(),
-                    });
-                    let stems = classified.stems.map(|s| FactInput {
-                        value: s,
-                        source: entry_source.clone(),
-                        review: review.clone(),
-                    });
-                    let ovs = classified
-                        .full_table_overrides
-                        .into_iter()
-                        .map(|(slot, form)| FormOverrideInput {
-                            slot: slot.to_owned(),
-                            kind: OverrideKind::FullTable,
-                            form: Some(form),
+            let (class_fact, stems_fact, overrides) = if let Some(ref hdr) = header {
+                match classify_zoega_entry(&lemma, hdr) {
+                    Some(classified) => {
+                        *stats
+                            .class_rule_counts
+                            .entry(classified.rule.to_owned())
+                            .or_insert(0) += 1;
+                        let cls = Some(FactInput {
+                            value: classified.class_id.to_owned(),
                             source: entry_source.clone(),
                             review: review.clone(),
-                        })
-                        .collect();
-                    (cls, stems, ovs)
-                }
-                None => {
-                    if matches!(pos, Pos::Noun | Pos::Verb | Pos::Adj) {
-                        stats.no_table_count += 1;
+                        });
+                        let stems = classified.stems.map(|s| FactInput {
+                            value: s,
+                            source: entry_source.clone(),
+                            review: review.clone(),
+                        });
+                        let ovs = classified
+                            .full_table_overrides
+                            .into_iter()
+                            .map(|(slot, form)| FormOverrideInput {
+                                slot: slot.to_owned(),
+                                kind: OverrideKind::FullTable,
+                                form: Some(form),
+                                source: entry_source.clone(),
+                                review: review.clone(),
+                            })
+                            .collect();
+                        (cls, stems, ovs)
                     }
-                    (None, None, Vec::new())
+                    None => {
+                        if matches!(pos, Pos::Noun | Pos::Verb | Pos::Adj) {
+                            stats.no_table_count += 1;
+                        }
+                        (None, None, Vec::new())
+                    }
                 }
+            } else {
+                (None, None, Vec::new())
+            };
+
+            let pos_str = format!("{pos:?}").to_ascii_lowercase();
+            let occ_key = (raw_word.clone(), pos_str.clone());
+            let occ = {
+                let slot = occurrence_by_key.entry(occ_key).or_insert(0);
+                *slot += 1;
+                *slot
+            };
+            let etym_num = if occ == 1 {
+                String::new()
+            } else {
+                occ.to_string()
+            };
+
+            let mut sources = vec![entry_source.clone()];
+            if ocr_fix.is_some() {
+                sources.push(sense_source);
             }
-        } else {
-            (None, None, Vec::new())
-        };
 
-        let pos_str = format!("{pos:?}").to_ascii_lowercase();
-        let occ_key = (raw_word.clone(), pos_str.clone());
-        let occ = {
-            let slot = occurrence_by_key.entry(occ_key).or_insert(0);
-            *slot += 1;
-            *slot
-        };
-        let etym_num = if occ == 1 {
-            String::new()
-        } else {
-            occ.to_string()
-        };
+            let ocr_note = ocr_fix.as_ref().map(|fix| {
+                format!(
+                    " [OCR fix: {} -> {}, cf. {} {}]",
+                    fix.from, fix.to, fix.source_work, fix.locator
+                )
+            });
+            let senses: Vec<SenseInput> = sense_texts
+                .into_iter()
+                .enumerate()
+                .map(|(si, mut stext)| {
+                    if si == 0
+                        && let Some(note) = &ocr_note
+                    {
+                        stext.push_str(note);
+                    }
+                    SenseInput {
+                        id: format!("s{}", si + 1),
+                        glosses: vec![GlossInput {
+                            lang: "en".to_owned(),
+                            text: stext,
+                            source: entry_source.clone(),
+                            review: review.clone(),
+                        }],
+                        tags: vec![ZOEGA_WORK_ID.to_owned()],
+                    }
+                })
+                .collect();
 
-        let mut sources = vec![entry_source.clone()];
-        if ocr_fix.is_some() {
-            sources.push(sense_source);
+            let entry = EntryInput {
+                id: String::new(),
+                lang: language.to_owned(),
+                lemma: lemma.clone(),
+                pos,
+                affix,
+                gender,
+                class: class_fact,
+                stems: stems_fact,
+                overrides,
+                senses,
+                name: None,
+                wiktionary_forms: Vec::new(),
+                rune_keys: Vec::new(),
+                sources,
+                review,
+                forms: Vec::new(),
+                etymology: EtymologyInput::default(),
+            };
+
+            let import_key = ImportKey {
+                page: format!("zoega:{raw_word}"),
+                pos: pos_str,
+                etymology_number: etym_num,
+            };
+            zoega_only_items.push(ImportedEntry {
+                key: import_key,
+                attribution_id: format!("{ZOEGA_WORK_ID}:{raw_word}"),
+                entry,
+            });
         }
-
-        let entry = EntryInput {
-            id: String::new(),
-            lang: language.to_owned(),
-            lemma,
-            pos,
-            affix: None,
-            gender,
-            class: class_fact,
-            stems: stems_fact,
-            overrides,
-            senses: vec![SenseInput {
-                id: "s1".to_owned(),
-                glosses: vec![GlossInput {
-                    lang: "en".to_owned(),
-                    text: gloss_raw,
-                    source: entry_source,
-                    review: review.clone(),
-                }],
-                tags: vec![ZOEGA_WORK_ID.to_owned()],
-            }],
-            name: None,
-            wiktionary_forms: Vec::new(),
-            rune_keys: Vec::new(),
-            sources,
-            review,
-            forms: Vec::new(),
-            etymology: EtymologyInput::default(),
-        };
-
-        let import_key = ImportKey {
-            page: format!("zoega:{raw_word}"),
-            pos: pos_str,
-            etymology_number: etym_num,
-        };
-        zoega_only_items.push(ImportedEntry {
-            key: import_key,
-            attribution_id: format!("{ZOEGA_WORK_ID}:{raw_word}"),
-            entry,
-        });
     }
 
     if !zoega_only_items.is_empty() {
@@ -429,7 +672,7 @@ pub fn merge_zoega(
         wiktionary_entries.extend(zoega_only_items.into_iter().map(|i| i.entry));
     }
 
-    Ok(stats)
+    Ok((stats, form_pointers))
 }
 
 /// Normalizes a Zoëga headword or spelling: NFC and `ö -> ǫ` / `Ö -> Ǫ`.
@@ -444,6 +687,123 @@ pub fn normalize_zoega_word(input: &str) -> String {
         }
     }
     out
+}
+
+fn strip_acute(input: &str) -> String {
+    input
+        .nfd()
+        .filter(|&c| c != '\u{0301}')
+        .nfc()
+        .collect::<String>()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn gloss_tokens(s: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut word = String::new();
+    let push_word = |w: &mut String, out: &mut BTreeSet<String>| {
+        if w.len() >= 3 && !GLOSS_STOP_WORDS.contains(&w.as_str()) {
+            out.insert(w.clone());
+            if let Some(stem) = w.strip_suffix("ies")
+                && stem.len() >= 2
+            {
+                out.insert(format!("{stem}y"));
+            } else if let Some(stem) = w.strip_suffix("es")
+                && stem.len() >= 3
+            {
+                out.insert(stem.to_owned());
+            } else if let Some(stem) = w.strip_suffix('s')
+                && stem.len() >= 3
+                && !stem.ends_with('s')
+            {
+                out.insert(stem.to_owned());
+            }
+        }
+        w.clear();
+    };
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            word.push(ch.to_ascii_lowercase());
+        } else {
+            push_word(&mut word, &mut out);
+        }
+    }
+    push_word(&mut word, &mut out);
+    out
+}
+
+fn lookup_strict_candidates(
+    index: &BTreeMap<(String, Pos, Option<Gender>), Vec<usize>>,
+    key_lemma: &str,
+    hdr: &ParsedZoegaHeader,
+) -> Option<Vec<usize>> {
+    if let Some(v) = index.get(&(key_lemma.to_owned(), hdr.pos, hdr.gender)) {
+        return Some(v.clone());
+    }
+    if hdr.gender.is_some()
+        && let Some(v) = index.get(&(key_lemma.to_owned(), hdr.pos, None))
+    {
+        return Some(v.clone());
+    }
+    None
+}
+
+fn disambiguate_by_gloss(
+    cands: &[usize],
+    z_toks: &BTreeSet<String>,
+    wikt_toks: &[BTreeSet<String>],
+) -> Option<usize> {
+    if cands.is_empty() {
+        return None;
+    }
+    if cands.len() == 1 {
+        return Some(cands[0]);
+    }
+    if z_toks.is_empty() {
+        return None;
+    }
+    let mut best_score = 0usize;
+    let mut best_idx = None;
+    let mut tie = false;
+    for &idx in cands {
+        let score = z_toks.intersection(&wikt_toks[idx]).count();
+        if score > best_score {
+            best_score = score;
+            best_idx = Some(idx);
+            tie = false;
+        } else if score == best_score && score > 0 {
+            tie = true;
+        }
+    }
+    if best_score > 0 && !tie {
+        best_idx
+    } else {
+        None
+    }
+}
+
+fn inflection_compatible(hdr: &ParsedZoegaHeader, target: &EntryInput) -> bool {
+    if hdr.pos != Pos::Verb {
+        return true;
+    }
+    let z_weak = hdr.hint == "að"
+        || hdr.hint.contains("-ta")
+        || hdr.hint.contains("-da")
+        || hdr.hint.contains("-ða")
+        || hdr.hint.contains("-tta")
+        || hdr.hint.contains("-dda");
+    let target_class = target.class.as_ref().map(|c| c.value.as_str());
+    if z_weak && target_class == Some("verb.st") {
+        return false;
+    }
+    let z_strong = hdr.hint.contains(';') && !z_weak;
+    !(z_strong && target_class.is_some_and(|c| c.starts_with("verb.wk.")))
 }
 
 fn apply_ocr_fixes(raw_word: &str, text: &str) -> (String, Option<ZoegaOcrFix>) {
@@ -466,46 +826,413 @@ fn apply_ocr_fixes(raw_word: &str, text: &str) -> (String, Option<ZoegaOcrFix>) 
     (out, None)
 }
 
-fn parse_zoega_header(def0: &str) -> Option<ParsedZoegaHeader> {
-    let mut rest = def0.trim();
+fn match_roman_marker(s: &str) -> Option<(usize, usize)> {
+    const MARKERS: [&str; 6] = ["I)", "II)", "III)", "IV)", "V)", "VI)"];
+    MARKERS
+        .iter()
+        .find_map(|m| s.strip_prefix(m).map(|_| (0, m.len())))
+}
+
+/// Splits a Zoëga `definitions` slice on top-level Roman-numeral homograph markers (`I)`, `II)`,
+/// etc., never on period-terminated sense headers like `I.` or `II.`).
+fn split_zoega_homographs(defs: &[String]) -> Vec<Vec<String>> {
+    // First pass: split elements that contain inline ` II) `, ` III) `, etc.
+    let mut expanded: Vec<String> = Vec::new();
+    for d in defs {
+        let mut rest = d.as_str();
+        while let Some(pos) = find_inline_roman_marker(rest) {
+            let before = rest[..pos].trim();
+            if !before.is_empty() {
+                expanded.push(before.to_owned());
+            }
+            rest = rest[pos..].trim_start();
+        }
+        let tail = rest.trim();
+        if !tail.is_empty() {
+            expanded.push(tail.to_owned());
+        }
+    }
+
+    let starts_with_roman_i = expanded
+        .first()
+        .is_some_and(|s| match_roman_marker(s.trim_start()).is_some());
+    if !starts_with_roman_i {
+        return vec![expanded];
+    }
+
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for item in expanded {
+        let trimmed = item.trim_start();
+        if let Some((_, mlen)) = match_roman_marker(trimmed) {
+            if !current.is_empty() {
+                groups.push(current);
+                current = Vec::new();
+            }
+            let after = trimmed[mlen..].trim_start();
+            if !after.is_empty() {
+                current.push(after.to_owned());
+            }
+        } else {
+            current.push(item);
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    if groups.is_empty() {
+        vec![defs.to_vec()]
+    } else {
+        groups
+    }
+}
+
+fn find_inline_roman_marker(s: &str) -> Option<usize> {
+    const INLINE: [&str; 5] = [" II)", " III)", " IV)", " V)", " VI)"];
+    let mut best: Option<usize> = None;
+    for pat in INLINE {
+        if let Some(idx) = s.find(pat) {
+            let after_idx = idx + pat.len();
+            let valid_boundary = after_idx == s.len()
+                || s[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+            if valid_boundary {
+                let start = idx + 1;
+                best = Some(best.map_or(start, |b| b.min(start)));
+            }
+        }
+    }
+    best
+}
+
+fn parse_pos_prefix(rest: &str) -> Option<(Pos, Option<Gender>, &'static str)> {
+    const TABLE: &[(&str, Pos, Option<Gender>)] = &[
+        ("card. numb.", Pos::Num, None),
+        ("card. num.", Pos::Num, None),
+        ("ord. numb.", Pos::Num, None),
+        ("ord. num.", Pos::Num, None),
+        ("indef. pron.", Pos::Pron, None),
+        ("indef. pr.", Pos::Pron, None),
+        ("pers. pron.", Pos::Pron, None),
+        ("pers. pr.", Pos::Pron, None),
+        ("dem. pron.", Pos::Pron, None),
+        ("dem. pr.", Pos::Pron, None),
+        ("poss. pron.", Pos::Pron, None),
+        ("poss. pr.", Pos::Pron, None),
+        ("rel. pron.", Pos::Pron, None),
+        ("rel. pr.", Pos::Pron, None),
+        ("interrog. pron.", Pos::Pron, None),
+        ("interrog. pr.", Pos::Pron, None),
+        ("refl. pron.", Pos::Pron, None),
+        ("refl. pr.", Pos::Pron, None),
+        ("rel. part.", Pos::Part, None),
+        ("neg. part.", Pos::Part, None),
+        ("comp. adv.", Pos::Adv, None),
+        ("superl. adv.", Pos::Adv, None),
+        ("compar. adv.", Pos::Adv, None),
+        ("interj.", Pos::Intj, None),
+        ("int.", Pos::Intj, None),
+        ("conj.", Pos::Cconj, None),
+        ("prep.", Pos::Adp, None),
+        ("pron.", Pos::Pron, None),
+        ("part.", Pos::Part, None),
+        ("numb.", Pos::Num, None),
+        ("num.", Pos::Num, None),
+        ("adv.", Pos::Adv, None),
+        ("adj.", Pos::Adj, None),
+        ("pr. p.", Pos::Adj, None),
+        ("pres. p.", Pos::Adj, None),
+        ("p.p.", Pos::Adj, None),
+        ("pp.", Pos::Adj, None),
+        ("ger.", Pos::Adj, None),
+        ("m.", Pos::Noun, Some(Gender::Masc)),
+        ("f.", Pos::Noun, Some(Gender::Fem)),
+        ("n.", Pos::Noun, Some(Gender::Neut)),
+        ("v.", Pos::Verb, None),
+        ("a.", Pos::Adj, None),
+    ];
+    for &(pfx, pos, gender) in TABLE {
+        if let Some(after) = rest.strip_prefix(pfx)
+            && (after.is_empty()
+                || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')))
+        {
+            return Some((pos, gender, pfx));
+        }
+    }
+    if rest.starts_with("prep ") {
+        return Some((Pos::Adp, None, "prep"));
+    }
+    None
+}
+
+fn consume_parens_and_commas(input: &str) -> (usize, String) {
+    let bytes_start = input.as_ptr() as usize;
+    let mut rest = input.trim_start();
     let mut hints = Vec::new();
     while rest.starts_with('(') {
-        let end = rest.find(')')?;
+        let Some(end) = rest.find(')') else {
+            break;
+        };
         hints.push(rest[1..end].trim());
         rest = rest[end + 1..].trim_start();
         if let Some(after_comma) = rest.strip_prefix(',') {
             rest = after_comma.trim_start();
         }
     }
-    let hint = hints.join("; ");
+    let offset = rest.as_ptr() as usize - bytes_start;
+    (offset, hints.join("; "))
+}
 
-    let (pos, gender) = if rest.starts_with("m.") {
-        (Pos::Noun, Some(Gender::Masc))
-    } else if rest.starts_with("f.") {
-        (Pos::Noun, Some(Gender::Fem))
-    } else if rest.starts_with("n.") {
-        (Pos::Noun, Some(Gender::Neut))
-    } else if rest.starts_with("v.") {
-        (Pos::Verb, None)
-    } else if rest.starts_with("a.") {
-        (Pos::Adj, None)
-    } else if rest.starts_with("adv.") {
-        (Pos::Adv, None)
-    } else if rest.starts_with("prep.") {
-        (Pos::Adp, None)
-    } else if rest.starts_with("conj.") {
-        (Pos::Cconj, None)
-    } else if rest.starts_with("pron.") {
-        (Pos::Pron, None)
-    } else if rest.starts_with("num.") {
-        (Pos::Num, None)
-    } else if rest.starts_with("interj.") || rest.starts_with("int.") {
-        (Pos::Intj, None)
+fn extract_pointer_target(after: &str) -> Option<String> {
+    let trimmed = after.trim_start().trim_start_matches(['‘', '’', '\'', '"']);
+    let raw_tok = trimmed
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '.' | ':' | '’' | '\'' | '"' | ')')
+        })
+        .find(|t| !t.is_empty())?;
+    let clean = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '́');
+    if clean.is_empty() {
+        None
     } else {
-        return None;
+        Some(normalize_zoega_word(clean))
+    }
+}
+
+fn parse_form_pointer(text: &str) -> Option<String> {
+    let t = text.trim();
+    if let Some(after) = t.strip_prefix("from ") {
+        return extract_pointer_target(after);
+    }
+    if let Some(after) = t.strip_prefix("= ") {
+        // Only treat as a pure spelling pointer when it is a single short word reference.
+        let tok_count = after.split_whitespace().count();
+        if tok_count <= 2 && !after.contains(')') {
+            return extract_pointer_target(after);
+        }
+    }
+    const FORM_TAGS: &[&str] = &[
+        "gen. pl. from ",
+        "gen. sg. from ",
+        "gen. sing. from ",
+        "dat. pl. from ",
+        "dat. sg. from ",
+        "dat. sing. from ",
+        "acc. pl. from ",
+        "acc. sg. from ",
+        "acc. sing. from ",
+        "nom. pl. from ",
+        "nom. sg. from ",
+        "nom. sing. from ",
+        "gen. from ",
+        "dat. from ",
+        "acc. from ",
+        "nom. from ",
+        "pl. from ",
+        "sg. from ",
+        "sing. from ",
+        "pp. from ",
+        "p.p. from ",
+        "pr. p. from ",
+        "pret. from ",
+        "pret. pl. from ",
+        "pret. sg. from ",
+        "pres. from ",
+        "pres. sg. from ",
+        "imp. from ",
+        "imperat. from ",
+        "indic. from ",
+        "subj. from ",
+        "inf. from ",
+        "pf. from ",
+        "comp. from ",
+        "superl. from ",
+        "compar. from ",
+        "neut. from ",
+        "masc. from ",
+        "fem. from ",
+        "n. from ",
+        "m. from ",
+        "f. from ",
+        "neut, dat. from ",
+        "neut. dat. from ",
+        "gen. sing. of ",
+        "gen. pl. of ",
+        "nom. pl. to ",
+    ];
+    for pat in FORM_TAGS {
+        if let Some(after) = t.strip_prefix(pat) {
+            // Keep lexicalized adverb/intensive entries like `used as an intensive` / `used as adv.`.
+            if t.contains("used as ") {
+                return None;
+            }
+            return extract_pointer_target(after);
+        }
+    }
+    None
+}
+
+fn parse_zoega_head(raw_word: &str, joined: &str) -> ZoegaHeadKind {
+    let trimmed = joined.trim_start();
+    let leading_ws = joined.len() - trimmed.len();
+
+    // 1. Lexicalized cross-reference entries (`gen. from X, used as adv. ...`).
+    if trimmed.contains("used as adv.") || trimmed.contains("used as an intensive") {
+        return ZoegaHeadKind::Parsed(ParsedZoegaHeader {
+            pos: Pos::Adv,
+            gender: None,
+            affix: None,
+            hint: String::new(),
+            body_start: leading_ws,
+        });
+    }
+
+    // 2. Pure form cross-references become pointers, not standalone entries.
+    if let Some(target_lemma) = parse_form_pointer(trimmed) {
+        return ZoegaHeadKind::FormPointer { target_lemma };
+    }
+
+    // 3. Explicit prefix/suffix entries (`all-`, `and-`, `auð-`, etc.).
+    let affix = if raw_word.ends_with('-') && !raw_word.starts_with('-') {
+        Some(AffixKind::Prefix)
+    } else if raw_word.starts_with('-') && !raw_word.ends_with('-') {
+        Some(AffixKind::Suffix)
+    } else {
+        None
     };
 
-    Some(ParsedZoegaHeader { pos, gender, hint })
+    // 4. Consume optional parenthetical endings/inflection hints.
+    let (paren_off, hint) = consume_parens_and_commas(trimmed);
+    let after_parens = &trimmed[paren_off..];
+
+    if let Some((pos, gender, pfx)) = parse_pos_prefix(after_parens) {
+        let mut rest = &after_parens[pfx.len()..];
+        rest = rest.trim_start();
+        // Strip secondary sub-tags like `pl.`, `indecl.`, `impers.`, `refl.`, `aux.`, `a.`, `n.`.
+        if matches!(pos, Pos::Noun | Pos::Verb | Pos::Adj) {
+            for sub in [
+                "pl.", "sg.", "indecl.", "impers.", "refl.", "aux.", "pass.", "n.", "a.",
+            ] {
+                if let Some(after_sub) = rest.strip_prefix(sub)
+                    && (after_sub.is_empty()
+                        || after_sub
+                            .starts_with(|c: char| c.is_whitespace() || c == ',' || c == ';'))
+                {
+                    rest = after_sub.trim_start();
+                }
+            }
+        }
+        // Strip a leading comma/semicolon after POS/sub-tags.
+        if let Some(after_sep) = rest.strip_prefix(',').or_else(|| rest.strip_prefix(';')) {
+            rest = after_sep.trim_start();
+        }
+        let body_start = rest.as_ptr() as usize - joined.as_ptr() as usize;
+        return ZoegaHeadKind::Parsed(ParsedZoegaHeader {
+            pos,
+            gender,
+            // Pack format allows `affix` only when `pos == Pos::X`.
+            affix: (pos == Pos::X).then_some(affix).flatten(),
+            hint,
+            body_start,
+        });
+    }
+
+    // 5. OCR-omitted `v.` after verb inflection hint like `(að), to break` or `(-tta, -tt), to hasten`.
+    if !hint.is_empty()
+        && (hint == "að" || parse_wk1_long_dental(&hint).is_some())
+        && after_parens.starts_with("to ")
+    {
+        let body_start = after_parens.as_ptr() as usize - joined.as_ptr() as usize;
+        return ZoegaHeadKind::Parsed(ParsedZoegaHeader {
+            pos: Pos::Verb,
+            gender: None,
+            affix: None,
+            hint,
+            body_start,
+        });
+    }
+
+    // 6. Prefix/suffix entries without explicit POS tag.
+    if let Some(aff) = affix {
+        return ZoegaHeadKind::Parsed(ParsedZoegaHeader {
+            pos: Pos::X,
+            gender: None,
+            affix: Some(aff),
+            hint,
+            body_start: leading_ws + paren_off,
+        });
+    }
+
+    ZoegaHeadKind::Unparsed
+}
+
+/// Splits top-level numbered senses (`1) ... 2) ... 3) ...`) when at least `1)` and `2)` appear
+/// outside parentheses in order. Returns the single trimmed string otherwise.
+fn split_numbered_senses(text: &str) -> Vec<String> {
+    let mut positions: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut expected_num = 1usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'0'..=b'9' if depth == 0 => {
+                let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';';
+                if prev_ok {
+                    let start = i;
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < bytes.len()
+                        && bytes[j] == b')'
+                        && j + 1 < bytes.len()
+                        && bytes[j + 1].is_ascii_whitespace()
+                        && let Ok(num) = text[start..j].parse::<usize>()
+                        && num == expected_num
+                    {
+                        positions.push((start, j + 1));
+                        expected_num += 1;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if positions.len() < 2 {
+        return vec![text.trim().to_owned()];
+    }
+    let mut out = Vec::with_capacity(positions.len() + 1);
+    let preamble = text[..positions[0].0].trim().trim_end_matches(';').trim();
+    if !preamble.is_empty() {
+        out.push(preamble.to_owned());
+    }
+    for (idx, &(_, after_marker)) in positions.iter().enumerate() {
+        let end = positions
+            .get(idx + 1)
+            .map_or(text.len(), |&(next_start, _)| next_start);
+        let seg = text[after_marker..end].trim().trim_end_matches(';').trim();
+        if !seg.is_empty() {
+            out.push(seg.to_owned());
+        }
+    }
+    if out.is_empty() {
+        vec![text.trim().to_owned()]
+    } else {
+        out
+    }
 }
 
 struct ZoegaClassMatch {

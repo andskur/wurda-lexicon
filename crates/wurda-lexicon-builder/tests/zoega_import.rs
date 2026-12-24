@@ -125,9 +125,10 @@ fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
     .expect("merge zoega");
     let _ = std::fs::remove_file(&path);
 
-    // Wiktionary leads on strict matches (ulfr, vatn).
+    // Wiktionary leads on strict matches (ulfr, vatn); `öx: from ax` becomes a form pointer.
     assert_eq!(stats.merged_into_wiktionary, 2);
-    assert_eq!(stats.zoega_only_added, 10);
+    assert_eq!(stats.form_pointers, 1);
+    assert_eq!(stats.zoega_only_added, 9);
     assert_eq!(stats.doubtful_o_diaeresis, vec!["öx".to_owned()]);
     assert_eq!(stats.ocr_fixes.len(), 1);
     assert_eq!(stats.ocr_fixes[0].from, "vatris");
@@ -245,6 +246,227 @@ fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
         afbrugdning.class.as_ref().map(|c| c.value.as_str()),
         Some("noun.o-ing.f")
     );
+    // Head metadata (`(-s, -ar), m.`) is stripped from the gloss.
+    assert_eq!(lurkr.senses[0].glosses[0].text, "cudgel.");
+}
+
+#[test]
+fn zoega_part_b_splits_homographs_parses_heads_and_merges_verified_spellings() {
+    let json = r#"[
+        {"word":"eldr","definitions":["I)","(-s, -ar), m. fire;","II)","pp. grown old, worn by age."]},
+        {"word":"mál","definitions":["I)","n.","1) speech, faculty of speech;","2) language, tongue;","II)","n. time, meal."]},
+        {"word":"á","definitions":["I) prep. A. with dat. on, upon.","II) f. river, creek."]},
+        {"word":"átján","definitions":["card. numb. eighteen."]},
+        {"word":"átti","definitions":["ord. numb. the eighth."]},
+        {"word":"einnhverr","definitions":["indef. pron. someone."]},
+        {"word":"afburðar","definitions":["gen. from afburðr, used as an intensive before adjectives."]},
+        {"word":"agnar","definitions":["gen. from ögn, chaff."]},
+        {"word":"úlfr","definitions":["(-s, -ar), m. wolf."]},
+        {"word":"hálfr","definitions":["a. 1) half; 2) partial."]},
+        {"word":"háls","definitions":["(gen. háls, pl. hálsar), m. neck."]},
+        {"word":"kálfr","definitions":["(-s, -ar), m. calf."]},
+        {"word":"hjálmr","definitions":["(-s, -ar), m. helmet."]},
+        {"word":"málmr","definitions":["m. 1) ore; 2) metal."]},
+        {"word":"skáld","definitions":["n. scald, poet."]},
+        {"word":"horr","definitions":["m. starvation, mucus."]},
+        {"word":"lim","definitions":["n. foliage, branches."]},
+        {"word":"goði","definitions":["m. heathen priest, chief."]},
+        {"word":"sala","definitions":["f. sale."]}
+    ]"#;
+    let (path, sha) = temp_json_file("part_b", json);
+
+    let mut entries = vec![
+        wikt_entry("non/eldr-1", "eldr", Pos::Noun, Some(Gender::Masc), "fire"),
+        wikt_entry(
+            "non/mal-1",
+            "mál",
+            Pos::Noun,
+            Some(Gender::Neut),
+            "speech, language",
+        ),
+        wikt_entry("non/a-1", "á", Pos::Adp, None, "on, upon"),
+        wikt_entry("non/a-2", "á", Pos::Noun, Some(Gender::Fem), "river"),
+        wikt_entry("non/ulfr-1", "ulfr", Pos::Noun, Some(Gender::Masc), "wolf"),
+        wikt_entry("non/halfr-1", "halfr", Pos::Adj, None, "half"),
+        wikt_entry("non/hals-1", "hals", Pos::Noun, Some(Gender::Masc), "neck"),
+        wikt_entry(
+            "non/kalfr-1",
+            "kalfr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "calf",
+        ),
+        wikt_entry(
+            "non/hjalmr-1",
+            "hjalmr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "helmet",
+        ),
+        wikt_entry(
+            "non/malmr-1",
+            "malmr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "ore, metal",
+        ),
+        wikt_entry(
+            "non/skald-1",
+            "skald",
+            Pos::Noun,
+            Some(Gender::Neut),
+            "poet, skald",
+        ),
+        wikt_entry(
+            "non/horr-2",
+            "hórr",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "adulterer",
+        ),
+        wikt_entry("non/lim-2", "lím", Pos::Noun, Some(Gender::Neut), "glue"),
+        wikt_entry(
+            "non/godi-2",
+            "góði",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "good-will",
+        ),
+        wikt_entry("non/sala-2", "sála", Pos::Noun, Some(Gender::Fem), "soul"),
+    ];
+    let mut alts = BTreeMap::new();
+    alts.insert("non/ulfr-1".to_owned(), vec!["úlfr".to_owned()]);
+    alts.insert("non/halfr-1".to_owned(), vec!["hálfr".to_owned()]);
+    alts.insert("non/skald-1".to_owned(), vec!["skáld".to_owned()]);
+
+    let mut id_map = IdMap::new();
+    let (stats, pointers) = wurda_lexicon_builder::merge_zoega_with_pointers(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-24",
+        &mut entries,
+        &alts,
+        &mut id_map,
+        true,
+    )
+    .expect("merge zoega part b");
+    let _ = std::fs::remove_file(&path);
+
+    // Homographs split properly: eldr (2), mál (2), á (2) => 3 extra records.
+    assert_eq!(stats.split_entries, 3);
+    assert_eq!(stats.unparsed_pos_count, 0);
+    // `agnar` is a pure form pointer to `ǫgn`; `afburðar` stays an Adv entry.
+    assert_eq!(stats.form_pointers, 1);
+    assert_eq!(pointers[0].form_lemma, "agnar");
+    assert_eq!(pointers[0].target_lemma, "ǫgn");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.lemma == "afburðar" && e.pos == Pos::Adv)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.lemma == "átján" && e.pos == Pos::Num)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.lemma == "átti" && e.pos == Pos::Num)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.lemma == "einnhverr" && e.pos == Pos::Pron)
+    );
+
+    // All 7 spelling pairs merged into ONE entry with both glosses.
+    for id in [
+        "non/ulfr-1",
+        "non/halfr-1",
+        "non/hals-1",
+        "non/kalfr-1",
+        "non/hjalmr-1",
+        "non/malmr-1",
+        "non/skald-1",
+    ] {
+        let e = entries
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(
+            e.senses.len() >= 2,
+            "{id} should hold both Wiktionary and Zoega senses"
+        );
+        assert!(
+            e.senses
+                .iter()
+                .any(|s| s.tags.iter().any(|t| t == ZOEGA_WORK_ID)),
+            "{id} missing zoega sense"
+        );
+    }
+
+    // Numbered senses split on `mál` (`1) speech ... 2) language ...`).
+    let mal = entries.iter().find(|e| e.id == "non/mal-1").expect("mál");
+    assert!(
+        mal.senses
+            .iter()
+            .any(|s| s.glosses[0].text.contains("speech"))
+    );
+    assert!(
+        mal.senses
+            .iter()
+            .any(|s| s.glosses[0].text.contains("language"))
+    );
+
+    // Distinct accent-only pairs MUST stay separate!
+    for (zw, wid) in [
+        ("horr", "non/horr-2"),
+        ("lim", "non/lim-2"),
+        ("goði", "non/godi-2"),
+        ("sala", "non/sala-2"),
+    ] {
+        assert!(
+            entries.iter().any(|e| is_zoega_only(e) && e.lemma == zw),
+            "{zw} must remain a separate Zoega-only entry"
+        );
+        let we = entries.iter().find(|e| e.id == wid).expect(wid);
+        assert_eq!(we.senses.len(), 1, "{wid} must not absorb {zw}");
+    }
+}
+
+#[test]
+fn zoega_split_numbered_senses_preserves_preamble() {
+    let json = r#"[
+        {"word":"án","definitions":["prep. without; 1) with gen., without; 2) with dat., lacking."]}
+    ]"#;
+    let (path, sha) = temp_json_file("preamble", json);
+    let mut entries = Vec::new();
+    let mut id_map = IdMap::new();
+    let (stats, _) = wurda_lexicon_builder::merge_zoega_with_pointers(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-24",
+        &mut entries,
+        &BTreeMap::new(),
+        &mut id_map,
+        true,
+    )
+    .expect("merge zoega preamble");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(stats.zoega_only_added, 1);
+    let an = &entries[0];
+    assert_eq!(an.pos, Pos::Adp);
+    assert_eq!(an.senses.len(), 3);
+    assert_eq!(an.senses[0].glosses[0].text, "without");
+    assert_eq!(an.senses[1].glosses[0].text, "with gen., without");
+    assert_eq!(an.senses[2].glosses[0].text, "with dat., lacking.");
 }
 
 #[test]
