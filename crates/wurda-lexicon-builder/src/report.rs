@@ -1191,6 +1191,7 @@ fn update_len_str(h: &mut Sha256, s: &str) {
 fn hash_descendant_node<'a>(
     lang: &str,
     term: &str,
+    roman: Option<&str>,
     target_id: Option<&str>,
     uncertain: bool,
     children: impl ExactSizeIterator<Item = &'a [u8; 32]>,
@@ -1198,6 +1199,13 @@ fn hash_descendant_node<'a>(
     let mut h = Sha256::new();
     update_len_str(&mut h, lang);
     update_len_str(&mut h, term);
+    match roman {
+        Some(r) => {
+            h.update([1u8]);
+            update_len_str(&mut h, r);
+        }
+        None => h.update([0u8]),
+    }
     match target_id {
         Some(tid) => {
             h.update([1u8]);
@@ -1229,6 +1237,10 @@ fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
         let node = pack.etym_node(EtymNodeId(i))?;
         let lang = pack.string_result(node.lang)?;
         let term = pack.string_result(node.term)?;
+        let roman = pack
+            .descendant_roman(EtymNodeId(i))
+            .map(|sid| pack.string_result(sid))
+            .transpose()?;
         let target_id = node
             .target_id
             .map(|sid| pack.string_result(sid))
@@ -1248,6 +1260,7 @@ fn compute_prev_node_hashes(pack: &Pack) -> Result<Vec<[u8; 32]>, PackError> {
         hashes.push(hash_descendant_node(
             &lang,
             &term,
+            roman.as_deref(),
             target_id.as_deref(),
             node.uncertain,
             child_hashes.into_iter(),
@@ -1261,6 +1274,7 @@ fn hash_input_node(node: &DescendantInput) -> [u8; 32] {
     hash_descendant_node(
         &node.lang,
         &node.term,
+        node.roman.as_deref(),
         node.target_id.as_deref(),
         node.uncertain,
         child_hashes.iter(),
@@ -1286,10 +1300,11 @@ fn flatten_input_descendants_bounded(
         *remaining -= 1;
         let my_idx = out_vals.len();
         out_vals.push(format!(
-            "{:?}:{}:{}:{}:{}",
+            "{:?}:{}:{}:{}:{}:{}",
             parent_idx,
             node.lang,
             node.term,
+            node.roman.as_deref().unwrap_or(""),
             node.target_id.as_deref().unwrap_or(""),
             node.uncertain
         ));
@@ -1316,10 +1331,11 @@ fn flatten_resolved_descendants(
     for node in nodes {
         let my_idx = out_vals.len();
         out_vals.push(format!(
-            "{:?}:{}:{}:{}:{}",
+            "{:?}:{}:{}:{}:{}:{}",
             parent_idx,
             node.lang,
             node.term,
+            node.roman.as_deref().unwrap_or(""),
             node.target_id.as_deref().unwrap_or(""),
             node.uncertain
         ));

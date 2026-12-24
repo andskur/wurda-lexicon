@@ -732,6 +732,9 @@ pub enum CuratedChange {
         lang: String,
         /// Descendant term text.
         term: String,
+        /// Optional Latin-script spelling preserved verbatim from Wiktionary's `roman` field.
+        #[serde(default)]
+        roman: Option<String>,
         /// Optional Wurda target entry ID.
         #[serde(default)]
         target_id: Option<String>,
@@ -1758,6 +1761,7 @@ fn apply_field_change(
         CuratedChange::DescendantAdd {
             lang,
             term,
+            roman,
             target_id,
             uncertain,
             source,
@@ -1776,6 +1780,11 @@ fn apply_field_change(
             let desc = DescendantInput {
                 lang: lang.clone(),
                 term: term.clone(),
+                roman: roman
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 target_id: target_id.clone(),
                 uncertain: *uncertain,
                 source: src,

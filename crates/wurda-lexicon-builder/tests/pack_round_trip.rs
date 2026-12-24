@@ -163,6 +163,7 @@ fn sample_pack_input() -> PackInput {
                     descendants: vec![DescendantInput {
                         lang: "non".to_owned(),
                         term: "sverð".to_owned(),
+                        roman: None,
                         target_id: None,
                         uncertain: false,
                         source: wiktionary_source("swerdą"),
@@ -170,6 +171,7 @@ fn sample_pack_input() -> PackInput {
                         children: vec![DescendantInput {
                             lang: "is".to_owned(),
                             term: "sverð".to_owned(),
+                            roman: None,
                             target_id: None,
                             uncertain: false,
                             source: wiktionary_source("swerdą"),
@@ -1427,6 +1429,7 @@ fn verify_rejects_deep_dag_descendant_count_mismatch_and_forged_postings_len() {
     let mut node = DescendantInput {
         lang: "enm".to_owned(),
         term: "leaf".to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: src.clone(),
@@ -1437,6 +1440,7 @@ fn verify_rejects_deep_dag_descendant_count_mismatch_and_forged_postings_len() {
         node = DescendantInput {
             lang: "ang".to_owned(),
             term: format!("n{i}"),
+            roman: None,
             target_id: None,
             uncertain: false,
             source: src.clone(),
@@ -1599,4 +1603,117 @@ fn rejects_offset_table_bombs_and_unverified_diff_out_of_range_root() {
         .compute_diff(&[], &BTreeMap::new(), &[], Some(&bad_pack), None)
         .expect_err("compute_diff on unverified out-of-range root must return Err");
     assert_eq!(err.code(), "pack_archive");
+}
+
+#[test]
+fn descendant_romans_round_trip_dedup_diff_and_robustness() {
+    use std::collections::BTreeMap;
+    use wurda_lexicon::StringId;
+    use wurda_lexicon::codec::{
+        decode_descendant_romans_section, encode_descendant_romans_section,
+    };
+    use wurda_lexicon_builder::{BuildReport, verify_pack_matches_jsonl, write_jsonl_export};
+
+    // 1. Two nodes identical except for `roman` must get distinct EtymNodeIds and round-trip losslessly.
+    let mut input = sample_pack_input();
+    input.entries[0].etymology.descendants = vec![
+        DescendantInput {
+            lang: "gmq-pro".to_owned(),
+            term: "ᚺᛟᚱᚾᚨ".to_owned(),
+            roman: Some("horna".to_owned()),
+            target_id: None,
+            uncertain: false,
+            source: wiktionary_source("hurną"),
+            review: imported_review(),
+            children: vec![],
+        },
+        DescendantInput {
+            lang: "got".to_owned(),
+            term: "𐌷𐌰𐌿𐍂𐌽".to_owned(),
+            roman: Some("haurn".to_owned()),
+            target_id: None,
+            uncertain: false,
+            source: wiktionary_source("hurną"),
+            review: imported_review(),
+            children: vec![],
+        },
+        DescendantInput {
+            lang: "yi".to_owned(),
+            term: "האָרן".to_owned(),
+            roman: Some("horn".to_owned()),
+            target_id: None,
+            uncertain: false,
+            source: wiktionary_source("hurną"),
+            review: imported_review(),
+            children: vec![],
+        },
+        DescendantInput {
+            lang: "gmq-pro".to_owned(),
+            term: "ᚺᛟᚱᚾᚨ".to_owned(),
+            roman: None,
+            target_id: None,
+            uncertain: false,
+            source: wiktionary_source("hurną"),
+            review: imported_review(),
+            children: vec![],
+        },
+    ];
+
+    let bytes = PackWriter::write(&input).expect("write format 2.2 pack");
+    let pack = Pack::open(Arc::from(bytes.clone())).expect("open pack");
+    pack.verify().expect("verify pack");
+    assert_eq!(pack.header().major, 2);
+    assert_eq!(pack.header().minor, 2);
+
+    let etym = pack.etymology(&input.entries[0].id).expect("etym");
+    let tree = etym.descendants_tree().expect("descendants");
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree[0].term, "ᚺᛟᚱᚾᚨ");
+    assert_eq!(tree[0].roman.as_deref(), Some("horna"));
+    assert_eq!(tree[1].term, "𐌷𐌰𐌿𐍂𐌽");
+    assert_eq!(tree[1].roman.as_deref(), Some("haurn"));
+    assert_eq!(tree[2].term, "האָרן");
+    assert_eq!(tree[2].roman.as_deref(), Some("horn"));
+    assert_eq!(tree[3].term, "ᚺᛟᚱᚾᚨ");
+    assert_eq!(tree[3].roman, None);
+
+    // JSONL round-trip preserves `roman` and omits it when absent.
+    let mut expected_jsonl = Vec::new();
+    write_jsonl_export(&mut expected_jsonl, &input).expect("export jsonl");
+    let jsonl_str = String::from_utf8(expected_jsonl.clone()).expect("utf8");
+    assert!(jsonl_str.contains("\"roman\":\"horna\""));
+    assert!(jsonl_str.contains("\"roman\":\"haurn\""));
+    assert!(jsonl_str.contains("\"roman\":\"horn\""));
+    verify_pack_matches_jsonl(&pack, &expected_jsonl).expect("lossless jsonl round-trip");
+
+    // 2. Diff detects added/changed `roman`.
+    let mut without_roman = input.clone();
+    without_roman.entries[0].etymology.descendants[0].roman = None;
+    let old_bytes = PackWriter::write(&without_roman).expect("write old pack");
+    let old_pack = Pack::open(Arc::from(old_bytes)).expect("open old pack");
+    let mut report = BuildReport::default();
+    report
+        .compute_diff(&input.entries, &BTreeMap::new(), &[], Some(&old_pack), None)
+        .expect("compute diff");
+    assert!(
+        report
+            .changed_fields
+            .iter()
+            .any(|c| c.field == "etymology.descendants"),
+        "diff must flag descendant roman change"
+    );
+
+    // 3. DESCENDANT_ROMANS codec rejects non-ascending, out-of-range, and trailing bytes.
+    assert!(encode_descendant_romans_section(&[(2, StringId(0)), (2, StringId(1))]).is_err());
+    assert!(encode_descendant_romans_section(&[(3, StringId(0)), (1, StringId(1))]).is_err());
+    let valid = encode_descendant_romans_section(&[(0, StringId(1)), (4, StringId(2))]).unwrap();
+    assert_eq!(
+        decode_descendant_romans_section(&valid, 5, 3).unwrap(),
+        vec![(0, StringId(1)), (4, StringId(2))]
+    );
+    assert!(decode_descendant_romans_section(&valid, 4, 3).is_err());
+    assert!(decode_descendant_romans_section(&valid, 5, 2).is_err());
+    let mut with_trailing = valid;
+    with_trailing.push(0);
+    assert!(decode_descendant_romans_section(&with_trailing, 5, 3).is_err());
 }

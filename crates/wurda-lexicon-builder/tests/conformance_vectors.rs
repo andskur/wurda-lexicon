@@ -653,6 +653,7 @@ fn build_synthetic_fixture_pack_bytes() -> Vec<u8> {
             descendants: vec![DescendantInput {
                 lang: "art-x-child".to_owned(),
                 term: "synthchild".to_owned(),
+                roman: None,
                 target_id: Some("test/synth-name-elem-1".to_owned()),
                 uncertain: true,
                 source: synth_source("fixture-4"),
@@ -660,6 +661,7 @@ fn build_synthetic_fixture_pack_bytes() -> Vec<u8> {
                 children: vec![DescendantInput {
                     lang: "art-x-grand".to_owned(),
                     term: "synthgrand".to_owned(),
+                    roman: None,
                     target_id: None,
                     uncertain: false,
                     source: synth_source("fixture-5"),
@@ -1020,6 +1022,7 @@ fn canonical_descendant(d: &ResolvedDescendant) -> CanonicalDescendant {
     let ResolvedDescendant {
         lang,
         term,
+        roman: _,
         target_id,
         uncertain,
         source,

@@ -152,6 +152,7 @@ fn build_fixture_pack() -> Pack {
         vec![DescendantInput {
             lang: "gmw-pro".to_owned(),
             term: "*swerd".to_owned(),
+            roman: None,
             target_id: None,
             uncertain: false,
             source: src_wikt("swerdą"),
@@ -159,6 +160,7 @@ fn build_fixture_pack() -> Pack {
             children: vec![DescendantInput {
                 lang: "ang".to_owned(),
                 term: "sweord".to_owned(),
+                roman: None,
                 target_id: None,
                 uncertain: false,
                 source: src_wikt("swerdą"),
@@ -896,6 +898,7 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
         wide_desc.push(DescendantInput {
             lang: "ang".to_owned(),
             term: format!("reflex-{i}"),
+            roman: None,
             target_id: None,
             uncertain: false,
             source: src_wikt("wide"),
@@ -906,6 +909,7 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
     let mut deep_leaf = DescendantInput {
         lang: "ang".to_owned(),
         term: "deep-end".to_owned(),
+        roman: None,
         target_id: None,
         uncertain: false,
         source: src_wikt("deep"),
@@ -916,6 +920,7 @@ fn etymology_walk_descendants_cognates_cycles_and_attribution() {
         deep_leaf = DescendantInput {
             lang: "ang".to_owned(),
             term: format!("level-{d}"),
+            roman: None,
             target_id: None,
             uncertain: false,
             source: src_wikt("deep"),
