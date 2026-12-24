@@ -52,7 +52,10 @@ pub use names::{
     FirstPartRuleMeta, NameElementsData, NameEvidence, NameLemmaAlias, NameReview, NameSource,
     SecondNameElement, decode_name_elements_section, encode_name_elements_section,
 };
-pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
+pub use pack::{
+    COMPOUND_LAST_PART_MARKER, CompoundFormRow, EntryView, EtymologyView, FormsView,
+    LEMMA_POSTING_SLOT, Pack,
+};
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MatchKind, SearchHit, SearchMode, SearchQuery,
     SearchResults,

@@ -39,6 +39,22 @@ use crate::record_codec::{
 /// Sentinel `secondary` posting value indicating a lemma-level rune key.
 pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
 
+/// Marker embedded in a `Work` source locator when an entry inherits its table from a compound head.
+pub const COMPOUND_LAST_PART_MARKER: &str = "compound last part: ";
+
+/// Inflected form resolved on demand by prefixing the stored table of a compound's last part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompoundFormRow {
+    /// Universal Dependencies morphological slot string.
+    pub slot: String,
+    /// Full prefixed compound form string.
+    pub form: String,
+    /// Origin of this inferred compound form (`FormOrigin::Generated`).
+    pub origin: crate::model::FormOrigin,
+    /// Resolved rune keys from the base entry's form row (used to preserve final `ʀ` vs `r`).
+    pub base_rune_keys: Vec<String>,
+}
+
 const MAX_REDIRECT_HOPS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -699,6 +715,88 @@ impl Pack {
     /// Looks up an entry directly by its zero-based entry number, returning `None` on error.
     pub fn entry_by_index(&self, index: u32) -> Option<EntryView> {
         self.entry_by_index_result(index).ok()
+    }
+
+    /// Returns the base entry ID when `entry` inherits its inflection table from a compound head.
+    ///
+    /// Checks the `class` fact's source locator first and then entry-level `Work` sources for
+    /// [`COMPOUND_LAST_PART_MARKER`].
+    pub fn compound_base_id(&self, entry: &EntryView) -> Option<String> {
+        let extract = |source_id: SourceId| -> Option<String> {
+            let src = self.source(source_id).ok()?;
+            let SourceRef::Work(w) = src else {
+                return None;
+            };
+            let locator = self.string(w.locator)?;
+            let start = locator.find(COMPOUND_LAST_PART_MARKER)?;
+            let after = &locator[start + COMPOUND_LAST_PART_MARKER.len()..];
+            let trimmed = after.trim_end_matches(')').trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+
+        if let Some(cls) = entry.record().class.as_ref()
+            && let Some(id) = extract(cls.source)
+        {
+            return Some(id);
+        }
+        for &src_id in &entry.record().sources {
+            if let Some(id) = extract(src_id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Resolves inflected forms for a compound entry by prefixing the stored table of its last
+    /// part in exact row order, returning `Ok(None)` when `entry` is not linked to a base table
+    /// or the base entry has no stored forms.
+    pub fn resolve_compound_forms(
+        &self,
+        entry: &EntryView,
+    ) -> Result<Option<Vec<CompoundFormRow>>, PackError> {
+        let Some(base_id) = self.compound_base_id(entry) else {
+            return Ok(None);
+        };
+        let Some(base) = self.entry(&base_id) else {
+            return Ok(None);
+        };
+        let Some(prefix) = entry.lemma().strip_suffix(base.lemma()) else {
+            return Ok(None);
+        };
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        let Some(base_forms) = self.forms(base.id()) else {
+            return Ok(None);
+        };
+        if base_forms.forms().rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut rows = Vec::with_capacity(base_forms.forms().rows.len());
+        for row in &base_forms.forms().rows {
+            let slot = self.string_result(row.slot)?;
+            let base_form = self.string_result(row.form)?;
+            let mut form = String::with_capacity(prefix.len() + base_form.len());
+            form.push_str(prefix);
+            form.push_str(&base_form);
+            let base_rune_keys = row
+                .rune_keys
+                .iter()
+                .map(|&rk| self.resolve_rune_key(rk))
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(CompoundFormRow {
+                slot,
+                form,
+                origin: crate::model::FormOrigin::Generated,
+                base_rune_keys,
+            });
+        }
+        Ok(Some(rows))
     }
 
     /// Looks up the packed forms for an entry ID (following redirects).
