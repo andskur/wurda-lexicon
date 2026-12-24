@@ -108,6 +108,8 @@ pub struct ImportReport {
     pub skipped_form_of: usize,
     /// Keys of headwords written in runes (kept out of Latin spelling rules).
     pub runic_headwords: Vec<ImportKey>,
+    /// Alternative spellings listed on Wiktionary entries, keyed by `ImportKey`.
+    pub alt_spellings: BTreeMap<ImportKey, Vec<String>>,
 }
 
 /// Returns `true` when `lemma` contains any Unicode Runic character (`U+16A0..=U+16FF`).
@@ -233,6 +235,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
         skipped_non_cognates: 0,
         skipped_form_of: 0,
         runic_headwords: Vec::new(),
+        alt_spellings: BTreeMap::new(),
     };
 
     let mut line_no = 0usize;
@@ -324,6 +327,16 @@ pub fn import_jsonl_with_options<R: BufRead>(
             Ok(outcome) => {
                 if is_runic_headword(&outcome.entry.lemma) {
                     report.runic_headwords.push(key.clone());
+                }
+                let alts: Vec<String> = rec
+                    .forms
+                    .iter()
+                    .filter(|fm| fm.tags.iter().any(|t| t == "alternative"))
+                    .map(|fm| fm.form.trim().nfc().collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !alts.is_empty() {
+                    report.alt_spellings.insert(key.clone(), alts);
                 }
                 if outcome.entry.class.is_none() {
                     report.without_class.push(key.clone());

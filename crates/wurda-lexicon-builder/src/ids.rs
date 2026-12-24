@@ -251,6 +251,26 @@ impl IdMap {
         Self::default()
     }
 
+    /// Reserves an already-assigned entry ID in memory so subsequent minting cannot collide
+    /// (used in `Preview` mode when `apply_curated_on_import` does not mutate the caller's map).
+    pub(crate) fn ensure_reserved_id(&mut self, id: &str, lemma: &str, pos: &str, date: &str) {
+        if self.entries.contains_key(id) {
+            return;
+        }
+        self.entries.insert(
+            id.to_owned(),
+            IdMapEntry {
+                id: id.to_owned(),
+                lemma: lemma.to_owned(),
+                pos: pos.to_owned(),
+                page: String::new(),
+                etymology_number: String::new(),
+                state: IdState::Active,
+                date: date.to_owned(),
+            },
+        );
+    }
+
     /// Configures per-language character-to-ASCII slug replacements used when minting new IDs.
     pub fn set_slug_replacements(&mut self, lang: &str, replacements: BTreeMap<String, String>) {
         if replacements.is_empty() {
