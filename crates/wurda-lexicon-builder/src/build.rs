@@ -12,9 +12,10 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
-    CrossLinksSection, DataVersion, EntryMetaRecord, EntryMetaSection, FormOrigin, Gender,
-    ManifestError, NameElementsData, NameKind, NameSource, OverrideKind, Pack, PackError,
-    PackSource, Position, RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
+    CrossLinkBucket, CrossLinksSection, DataVersion, EntryMetaRecord, EntryMetaSection,
+    EtymologyRelation, FormOrigin, Gender, ManifestError, NameElementsData, NameKind, NameSource,
+    OverrideKind, Pack, PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget,
+    ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -304,6 +305,9 @@ fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
 pub struct BuildExtraOptions<'a> {
     /// Optional Zoëga (1910) JSON dictionary source merged after Wiktionary import.
     pub zoega: Option<ZoegaSource<'a>>,
+    /// Optional verified sibling-language `.wpk` pack for resolving cross-language etymology
+    /// links and populating reverse `CrossLinks` (section 20).
+    pub cross_pack: Option<&'a Path>,
 }
 
 /// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
@@ -622,8 +626,29 @@ pub fn run_build_with_options(
         &mut report,
     )?;
 
-    // Step 8: Resolve etymology and descendant targets and check dangling explicit IDs.
-    resolve_and_validate_targets(&mut entries, &active_ids, &redirect_map, &mut report);
+    // Step 8: Resolve cross-language links (if `--cross-pack` is supplied), then intra-pack
+    // etymology and descendant targets.
+    let (cross_links, cross_target_ids) = if let Some(cross_path) = extra.cross_pack {
+        let bytes = fs::read(cross_path)?;
+        let target_pack = Pack::open(Arc::from(bytes))?;
+        target_pack.verify()?;
+        let section = resolve_cross_pack_links(&mut entries, &target_pack)?;
+        let id_set: BTreeSet<String> = section
+            .buckets
+            .iter()
+            .map(|b| b.target_id.clone())
+            .collect();
+        (Some(section), id_set)
+    } else {
+        (None, BTreeSet::new())
+    };
+    resolve_and_validate_targets(
+        &mut entries,
+        &active_ids,
+        &cross_target_ids,
+        &redirect_map,
+        &mut report,
+    );
 
     // Compute diff against verified previous pack if provided.
     let prev_pack = req
@@ -708,7 +733,6 @@ pub fn run_build_with_options(
     } else {
         None
     };
-    let cross_links: Option<CrossLinksSection> = None;
     let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended(
         &pack_input,
         name_elements.as_ref(),
@@ -1872,12 +1896,102 @@ fn strip_separators(translit: &str) -> String {
 }
 
 fn normalize_exact_lemma(term: &str) -> String {
-    term.trim_start_matches('*').nfc().collect()
+    term.trim().trim_start_matches('*').nfc().collect()
+}
+
+/// Resolves cross-language etymology links from `entries` against a verified `target_pack`
+/// and returns the reverse [`CrossLinksSection`] (section 20) indexed by the entry order that
+/// `PackWriter` writes (`entries` sorted by `id`).
+///
+/// Explicit `target_id` values targeting a language present in `target_pack` must exist in
+/// `target_pack` (directly or via redirect), or this function returns [`BuildError::InvalidRequest`].
+/// Ambiguous homographs (multiple entries with the same normalized lemma) are left unresolved,
+/// except for `Inherited` links where a unique POS match exists.
+pub fn resolve_cross_pack_links(
+    entries: &mut [EntryInput],
+    target_pack: &Pack,
+) -> Result<CrossLinksSection, BuildError> {
+    let target_langs: BTreeSet<String> = target_pack.meta().languages.iter().cloned().collect();
+    let id_entries = target_pack.id_index_entries()?;
+    let mut target_id_set = BTreeSet::new();
+    let mut target_exact_index: BTreeMap<String, Vec<(String, Pos)>> = BTreeMap::new();
+    for (id, idx) in id_entries {
+        target_id_set.insert(id.clone());
+        if let Some(view) = target_pack.entry_by_index(idx) {
+            target_exact_index
+                .entry(normalize_exact_lemma(view.lemma()))
+                .or_default()
+                .push((id, view.record().pos));
+        }
+    }
+
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| entries[a].id.cmp(&entries[b].id));
+    let mut reverse_links: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+
+    for (sorted_idx, &orig_idx) in order.iter().enumerate() {
+        let entry = &mut entries[orig_idx];
+        let self_id = entry.id.clone();
+        let entry_pos = entry.pos;
+        for link in &mut entry.etymology.links {
+            if let Some(explicit_id) = link.target_id.clone() {
+                let targets_pack = target_langs.contains(&link.lang)
+                    || explicit_id
+                        .split_once('/')
+                        .is_some_and(|(lang_prefix, _)| target_langs.contains(lang_prefix));
+                if targets_pack && !target_id_set.contains(&explicit_id) {
+                    if let Some(view) = target_pack.entry(&explicit_id) {
+                        link.target_id = Some(view.id().to_owned());
+                    } else {
+                        return Err(BuildError::InvalidRequest(format!(
+                            "dangling cross-pack link in '{self_id}': target '{explicit_id}' does not exist"
+                        )));
+                    }
+                }
+            } else if target_langs.contains(&link.lang)
+                && let Some(term) = &link.term
+            {
+                let key = normalize_exact_lemma(term);
+                if let Some(matches) = target_exact_index.get(&key) {
+                    if matches.len() == 1 {
+                        link.target_id = Some(matches[0].0.clone());
+                    } else if matches.len() > 1 && link.relation == EtymologyRelation::Inherited {
+                        let pos_matches: Vec<&str> = matches
+                            .iter()
+                            .filter(|(_, pos)| *pos == entry_pos)
+                            .map(|(id, _)| id.as_str())
+                            .collect();
+                        if pos_matches.len() == 1 {
+                            link.target_id = Some(pos_matches[0].to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(target_id) = &link.target_id
+                && target_id_set.contains(target_id)
+            {
+                reverse_links
+                    .entry(target_id.clone())
+                    .or_default()
+                    .insert(sorted_idx as u32);
+            }
+        }
+    }
+
+    let buckets = reverse_links
+        .into_iter()
+        .map(|(target_id, idxs)| CrossLinkBucket {
+            target_id,
+            entry_indices: idxs.into_iter().collect(),
+        })
+        .collect();
+    Ok(CrossLinksSection { buckets })
 }
 
 fn resolve_and_validate_targets(
     entries: &mut [EntryInput],
     active_ids: &BTreeSet<String>,
+    cross_target_ids: &BTreeSet<String>,
     redirect_map: &BTreeMap<String, RedirectTarget>,
     report: &mut BuildReport,
 ) {
@@ -1919,6 +2033,7 @@ fn resolve_and_validate_targets(
                 }
             }
             if let Some(target_id) = &mut link.target_id
+                && !cross_target_ids.contains(target_id.as_str())
                 && !resolve_target_id(target_id, active_ids, redirect_map)
             {
                 report.errors.push(DiagnosticItem {
