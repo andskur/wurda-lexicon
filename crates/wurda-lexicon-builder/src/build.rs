@@ -47,7 +47,8 @@ use crate::report::{
     SkippedWiktionaryCell,
 };
 use crate::zoega::{
-    ZoegaError, ZoegaFormPointer, ZoegaSource, is_zoega_only, madr_compound_overrides,
+    ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
+    has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
     merge_zoega_with_pointers,
 };
 
@@ -486,7 +487,7 @@ pub fn run_build_with_options(
         attach_adj_form_of_records(&entries, &adj_form_of_records, &mut extra_wikt_by_id);
     }
 
-    let (zoega_stats, zoega_pointers): (Option<_>, Vec<ZoegaFormPointer>) =
+    let (mut zoega_stats, zoega_pointers): (Option<_>, Vec<ZoegaFormPointer>) =
         if let Some(zoega_src) = extra.zoega {
             let mut alt_spellings_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in working_id_map.entries().values() {
@@ -741,6 +742,12 @@ pub fn run_build_with_options(
             &suffix_rules,
         );
         verify_no_wiktionary_contradictions(&entries, &independent_expected)?;
+    }
+
+    // Part C: link Zoëga-only compounds without dictionary endings to unique Wiktionary base
+    // tables now that all Wiktionary `forms` are populated (resolved on demand at runtime).
+    if let Some(ref mut zstats) = zoega_stats {
+        assign_zoega_compound_tables(&mut entries, zstats);
     }
 
     if req.mode == BuildMode::Release {
@@ -2332,6 +2339,7 @@ fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
             .collect();
         let no_table_reason = if entry.class.is_none()
             && entry.forms.is_empty()
+            && !has_compound_last_part_source(entry)
             && matches!(
                 entry.pos,
                 wurda_lexicon::Pos::Noun | wurda_lexicon::Pos::Verb | wurda_lexicon::Pos::Adj

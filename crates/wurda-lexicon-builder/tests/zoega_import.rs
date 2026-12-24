@@ -470,6 +470,303 @@ fn zoega_split_numbered_senses_preserves_preamble() {
 }
 
 #[test]
+fn zoega_part_c_compound_tables_and_pack_resolution() {
+    use std::sync::Arc;
+    use std::time::Instant;
+    use wurda_lexicon::{COMPOUND_LAST_PART_MARKER, FormOrigin, Pack};
+    use wurda_lexicon_builder::pack_writer::{FormInput, PackInput, PackMetaInput, PackWriter};
+    use wurda_lexicon_builder::{
+        ZOEGA_DICT_ENDINGS_LOCATOR, assign_zoega_compound_tables, has_compound_last_part_source,
+    };
+
+    let json = r#"[
+        {"word":"hornkona","definitions":["f. woman at a corner."]},
+        {"word":"hátíðisdagr","definitions":["m. feast day, holiday."]},
+        {"word":"vinaskipti","definitions":["n. change of friends."]},
+        {"word":"niðrfallssótt","definitions":["f. falling sickness."]},
+        {"word":"skipleggja","definitions":["v. to lay out a ship."]},
+        {"word":"happauðigr","definitions":["a. fortunate, lucky."]},
+        {"word":"stubbr","definitions":["m. stub, stump."]},
+        {"word":"lurkr","definitions":["(-s, -ar), m. cudgel."]},
+        {"word":"miskunnr","definitions":["(-s, -ar), m. mercy."]},
+        {"word":"þjófssamr","definitions":["a. thievish."]},
+        {"word":"bókari","definitions":["m. book-keeper."]},
+        {"word":"átt","definitions":["f. direction."]}
+    ]"#;
+    let (path, sha) = temp_json_file("part_c", json);
+
+    let mk_form = |slot: &str, form: &str, rk: &str| FormInput {
+        slot: slot.to_owned(),
+        form: form.to_owned(),
+        origin: FormOrigin::Wiktionary,
+        rune_keys: vec![rk.to_owned()],
+    };
+    let mut kona = wikt_entry("non/kona-1", "kona", Pos::Noun, Some(Gender::Fem), "woman");
+    kona.class = Some(FactInput {
+        value: "noun.on.f".to_owned(),
+        source: kona.sources[0].clone(),
+        review: kona.review.clone(),
+    });
+    kona.forms = vec![mk_form(
+        "Case=Gen|Definite=Ind|Number=Plur",
+        "kvenna",
+        "younger-futhark@1:kuina",
+    )];
+
+    let mut dagr = wikt_entry("non/dagr-1", "dagr", Pos::Noun, Some(Gender::Masc), "day");
+    dagr.class = Some(FactInput {
+        value: "noun.a.m".to_owned(),
+        source: dagr.sources[0].clone(),
+        review: dagr.review.clone(),
+    });
+    dagr.forms = vec![
+        mk_form(
+            "Case=Nom|Definite=Ind|Number=Sing",
+            "dagr",
+            "younger-futhark@1:takʀ",
+        ),
+        mk_form(
+            "Case=Dat|Definite=Ind|Number=Sing",
+            "degi",
+            "younger-futhark@1:tiki",
+        ),
+    ];
+
+    let mut skipti = wikt_entry(
+        "non/skipti-1",
+        "skipti",
+        Pos::Noun,
+        Some(Gender::Neut),
+        "change",
+    );
+    skipti.class = Some(FactInput {
+        value: "noun.ja.n".to_owned(),
+        source: skipti.sources[0].clone(),
+        review: skipti.review.clone(),
+    });
+    skipti.forms = vec![mk_form(
+        "Case=Nom|Definite=Ind|Number=Sing",
+        "skipti",
+        "younger-futhark@1:skifti",
+    )];
+
+    let mut sott = wikt_entry(
+        "non/sott-1",
+        "sótt",
+        Pos::Noun,
+        Some(Gender::Fem),
+        "sickness",
+    );
+    sott.class = Some(FactInput {
+        value: "noun.i.f".to_owned(),
+        source: sott.sources[0].clone(),
+        review: sott.review.clone(),
+    });
+    sott.forms = vec![mk_form(
+        "Case=Nom|Definite=Ind|Number=Sing",
+        "sótt",
+        "younger-futhark@1:sut",
+    )];
+
+    let mut leggja = wikt_entry("non/leggja-1", "leggja", Pos::Verb, None, "to lay");
+    leggja.class = Some(FactInput {
+        value: "verb.wk.1.short".to_owned(),
+        source: leggja.sources[0].clone(),
+        review: leggja.review.clone(),
+    });
+    leggja.forms = vec![mk_form("VerbForm=Inf", "leggja", "younger-futhark@1:likia")];
+
+    // Adjective with Wiktionary forms and `class: None` (mirrors real `auðigr`).
+    let mut audigr = wikt_entry("non/audigr-1", "auðigr", Pos::Adj, None, "wealthy");
+    audigr.forms = vec![mk_form(
+        "Case=Nom|Gender=Masc|Number=Sing|Strength=Strong",
+        "auðigr",
+        "younger-futhark@1:auþikʀ",
+    )];
+
+    // Excluded derivational heads present in Wiktionary.
+    let mut samr = wikt_entry("non/samr-1", "samr", Pos::Adj, None, "same");
+    samr.forms = vec![mk_form(
+        "Case=Nom|Gender=Masc|Number=Sing|Strength=Strong",
+        "samr",
+        "younger-futhark@1:samʀ",
+    )];
+    let mut ari = wikt_entry("non/ari-1", "ari", Pos::Noun, Some(Gender::Masc), "eagle");
+    ari.forms = vec![mk_form(
+        "Case=Nom|Definite=Ind|Number=Sing",
+        "ari",
+        "younger-futhark@1:ari",
+    )];
+
+    // Known first-part stems.
+    let mut entries = vec![
+        kona,
+        dagr,
+        skipti,
+        sott,
+        leggja,
+        audigr,
+        samr,
+        ari,
+        wikt_entry("non/horn-1", "horn", Pos::Noun, Some(Gender::Neut), "horn"),
+        wikt_entry(
+            "non/hatid-1",
+            "hátíð",
+            Pos::Noun,
+            Some(Gender::Fem),
+            "feast",
+        ),
+        wikt_entry("non/vinr-1", "vin", Pos::Noun, Some(Gender::Masc), "friend"),
+        wikt_entry(
+            "non/nidrfall-1",
+            "niðrfall",
+            Pos::Noun,
+            Some(Gender::Neut),
+            "fall",
+        ),
+        wikt_entry("non/skip-1", "skip", Pos::Noun, Some(Gender::Neut), "ship"),
+        wikt_entry("non/happ-1", "happ", Pos::Noun, Some(Gender::Neut), "luck"),
+        wikt_entry(
+            "non/thjofr-1",
+            "þjóf",
+            Pos::Noun,
+            Some(Gender::Masc),
+            "thief",
+        ),
+        wikt_entry("non/bok-1", "bók", Pos::Noun, Some(Gender::Fem), "book"),
+    ];
+    let mut id_map = IdMap::new();
+    let (mut stats, _) = wurda_lexicon_builder::merge_zoega_with_pointers(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-24",
+        &mut entries,
+        &BTreeMap::new(),
+        &mut id_map,
+        true,
+    )
+    .expect("merge zoega part c");
+    let _ = std::fs::remove_file(&path);
+
+    assign_zoega_compound_tables(&mut entries, &mut stats);
+
+    let find = |lem: &str| {
+        entries
+            .iter()
+            .find(|e| is_zoega_only(e) && e.lemma == lem)
+            .unwrap_or_else(|| panic!("missing zoega-only {lem}"))
+    };
+
+    for lem in [
+        "hornkona",
+        "hátíðisdagr",
+        "vinaskipti",
+        "niðrfallssótt",
+        "skipleggja",
+        "happauðigr",
+    ] {
+        let e = find(lem);
+        assert!(
+            has_compound_last_part_source(e),
+            "{lem} must be linked to a compound last part"
+        );
+        assert!(
+            e.forms.is_empty(),
+            "{lem} must not materialize forms in pack"
+        );
+    }
+    assert!(find("happauðigr").class.is_none());
+    assert!(find("stubbr").class.is_none());
+    assert!(!has_compound_last_part_source(find("stubbr")));
+    // `lurkr` keeps dictionary-ending `noun.a.m` unchanged.
+    let lurkr = find("lurkr");
+    assert_eq!(
+        lurkr.class.as_ref().map(|c| c.value.as_str()),
+        Some("noun.a.m")
+    );
+    assert!(matches!(
+        lurkr.class.as_ref().map(|c| &c.source),
+        Some(SourceInput::Work { work, locator })
+            if work == ZOEGA_WORK_ID && locator == ZOEGA_DICT_ENDINGS_LOCATOR
+    ));
+    // `-ll`/`-nn`/`-ss` are disabled on `m_s_ar`.
+    assert!(find("miskunnr").class.is_some()); // ends in `-r`
+    // Excluded suffixes are NOT matched as compounds.
+    assert!(!has_compound_last_part_source(find("þjófssamr")));
+    assert!(!has_compound_last_part_source(find("bókari")));
+
+    // Verify `Pack::compound_base_id` and `Pack::resolve_compound_forms` end-to-end.
+    let bytes = PackWriter::write(&PackInput {
+        meta: PackMetaInput {
+            data_version: "2026.12.24-1".to_owned(),
+            languages: vec!["non".to_owned()],
+            sources: Vec::new(),
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "test".to_owned(),
+            builder_version: "0.1.0".to_owned(),
+            alphabet_rule_pack: None,
+            morphology_table_pack: None,
+            orthography_majors: BTreeMap::new(),
+        },
+        entries: entries.clone(),
+        redirects: Vec::new(),
+    })
+    .expect("write test pack");
+    let pack = Pack::open(Arc::from(bytes)).expect("open test pack");
+
+    let hk_id = find("hornkona").id.clone();
+    let hk = pack.entry(&hk_id).expect("hornkona view");
+    assert_eq!(pack.compound_base_id(&hk).as_deref(), Some("non/kona-1"));
+    let t0 = Instant::now();
+    let hk_rows = pack
+        .resolve_compound_forms(&hk)
+        .expect("resolve hornkona")
+        .expect("compound forms");
+    assert!(
+        t0.elapsed().as_millis() < 10,
+        "compound resolution exceeded 10 ms"
+    );
+    assert!(hk_rows.iter().any(|r| r.form == "hornkvenna"));
+    assert_eq!(hk_rows[0].origin, FormOrigin::Wiktionary);
+
+    let hd_id = find("hátíðisdagr").id.clone();
+    let hd = pack.entry(&hd_id).expect("hatidisdagr view");
+    assert_eq!(pack.compound_base_id(&hd).as_deref(), Some("non/dagr-1"));
+    let hd_rows = pack
+        .resolve_compound_forms(&hd)
+        .expect("resolve hatidisdagr")
+        .expect("compound forms");
+    assert!(hd_rows.iter().any(|r| r.form == "hátíðisdegi"));
+    assert!(
+        hd_rows
+            .iter()
+            .any(|r| r.form == "hátíðisdagr" && r.base_rune_keys.iter().any(|k| k.ends_with('ʀ')))
+    );
+
+    let ha_id = find("happauðigr").id.clone();
+    let ha = pack.entry(&ha_id).expect("happaudigr view");
+    assert_eq!(pack.compound_base_id(&ha).as_deref(), Some("non/audigr-1"));
+    let ha_rows = pack
+        .resolve_compound_forms(&ha)
+        .expect("resolve happaudigr")
+        .expect("compound forms");
+    assert_eq!(ha_rows[0].form, "happauðigr");
+
+    // Non-compound marker sanity.
+    assert!(COMPOUND_LAST_PART_MARKER.contains("compound last part"));
+    let stubbr = pack.entry(&find("stubbr").id).expect("stubbr view");
+    assert!(pack.compound_base_id(&stubbr).is_none());
+    assert!(
+        pack.resolve_compound_forms(&stubbr)
+            .expect("resolve stubbr")
+            .is_none()
+    );
+}
+
+#[test]
 fn zoega_release_mode_is_gated_until_provenance_confirmed() {
     use std::path::Path;
     use wurda_lexicon_builder::{

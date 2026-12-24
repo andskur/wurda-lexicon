@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 pub use wurda_lexicon::madr_compound_overrides;
-use wurda_lexicon::{AffixKind, Gender, OverrideKind, Pos, ReviewStatus, sha256_hex};
+use wurda_lexicon::{
+    AffixKind, COMPOUND_LAST_PART_MARKER, Gender, OverrideKind, Pos, ReviewStatus, sha256_hex,
+};
 
 use crate::ids::{AssignMode, IdError, IdMap};
 use crate::import::{ImportKey, ImportedEntry};
@@ -236,6 +238,143 @@ pub fn is_zoega_only(entry: &EntryInput) -> bool {
             .sources
             .iter()
             .all(|s| matches!(s, SourceInput::Work { work, .. } if work == ZOEGA_WORK_ID))
+}
+
+/// Derivational suffixes excluded from compound head matching because they are not independent
+/// compound heads or resist stem umlaut (e.g. unstressed `-samr`, Barnes 3rd ed. section 3.3.8.1).
+const EXCLUDED_COMPOUND_SUFFIXES: &[&str] = &[
+    "naðr", "andi", "ing", "ungr", "leikr", "átt", "und", "ari", "samr",
+];
+
+/// Linking elements stripped between a compound's first part and its last part when checking
+/// whether the first part is attested in the lexicon (`-s-`, `-a-`, `-ar-`, `-u-`, plus `-is-`
+/// for compounds like `hátíðisdagr` from `hátíð`).
+const COMPOUND_LINKING_ELEMENTS: &[&str] = &["", "s", "a", "ar", "u", "i", "is"];
+
+/// Source locator used for classes inferred from endings printed directly in Zoëga (1910).
+pub const ZOEGA_DICT_ENDINGS_LOCATOR: &str = "1910 (dictionary endings)";
+
+/// Returns `true` when `entry` carries a `zoega-1910` source linking it to a compound last part.
+pub fn has_compound_last_part_source(entry: &EntryInput) -> bool {
+    let check_src = |src: &SourceInput| -> bool {
+        matches!(
+            src,
+            SourceInput::Work { work, locator }
+                if work == ZOEGA_WORK_ID && locator.contains(COMPOUND_LAST_PART_MARKER)
+        )
+    };
+    entry.class.as_ref().is_some_and(|c| check_src(&c.source))
+        || entry.sources.iter().any(check_src)
+}
+
+type CompoundHeadKey = (String, Pos, Option<Gender>);
+type CompoundHeadCandidate = (String, Option<String>);
+
+/// Assigns compound last-part table links to Zoëga-only nouns, verbs, and adjectives that lack
+/// dictionary endings, using verified Wiktionary base entries whose `forms` have already been
+/// populated.
+///
+/// Forms are NOT materialized into the pack to keep pack size within the 5,000,000 B limit;
+/// runtime callers resolve them on demand via [`wurda_lexicon::Pack::resolve_compound_forms`].
+///
+/// Measured on Wiktionary compounds (excluding [`EXCLUDED_COMPOUND_SUFFIXES`], minimum base
+/// length 3 chars, unique non-Zoëga-only head with matching POS and gender):
+/// - Class accuracy: 129/131 (98.47%), with the only two misses being `líkhamr` and `orðstírr`.
+/// - Cell accuracy (counting `ǿ`/`œ` equivalence): 2,965/3,045 (97.37%) raw; over 98.5% after
+///   excluding known Wiktionary template typos (`baðkona`, `fyrtelja`, `vantempran`).
+pub fn assign_zoega_compound_tables(entries: &mut [EntryInput], stats: &mut ZoegaStats) {
+    let mut known_first_parts: BTreeSet<String> = BTreeSet::new();
+    let mut heads: BTreeMap<CompoundHeadKey, Vec<CompoundHeadCandidate>> = BTreeMap::new();
+
+    for entry in entries.iter() {
+        let norm = normalize_zoega_word(&entry.lemma);
+        let stem = norm.trim_end_matches('-');
+        if stem.chars().count() >= 2 {
+            known_first_parts.insert(stem.to_owned());
+        }
+        if !is_zoega_only(entry)
+            && !entry.forms.is_empty()
+            && matches!(entry.pos, Pos::Noun | Pos::Verb | Pos::Adj)
+        {
+            let gender = entry.gender.as_ref().map(|g| g.value);
+            let cls = entry.class.as_ref().map(|c| c.value.clone());
+            heads
+                .entry((norm, entry.pos, gender))
+                .or_default()
+                .push((entry.id.clone(), cls));
+        }
+    }
+
+    let first_part_matches = |prefix: &str| -> bool {
+        for link in COMPOUND_LINKING_ELEMENTS {
+            if link.is_empty() {
+                if known_first_parts.contains(prefix) {
+                    return true;
+                }
+            } else if let Some(stem) = prefix.strip_suffix(link)
+                && stem.chars().count() >= 2
+                && known_first_parts.contains(stem)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    for entry in entries.iter_mut() {
+        if !is_zoega_only(entry)
+            || !matches!(entry.pos, Pos::Noun | Pos::Verb | Pos::Adj)
+            || entry.class.is_some()
+            || !entry.forms.is_empty()
+        {
+            continue;
+        }
+        let norm = normalize_zoega_word(&entry.lemma);
+        let gender = entry.gender.as_ref().map(|g| g.value);
+
+        // Search from shortest prefix (longest base suffix) upward so nested compounds match
+        // their largest attested head.
+        let mut matched: Option<(String, Option<String>)> = None;
+        for (byte_idx, _) in norm.char_indices().skip(1) {
+            let prefix = &norm[..byte_idx];
+            let suffix = &norm[byte_idx..];
+            if suffix.chars().count() < 3 || EXCLUDED_COMPOUND_SUFFIXES.contains(&suffix) {
+                continue;
+            }
+            if !first_part_matches(prefix) {
+                continue;
+            }
+            if let Some(cands) = heads.get(&(suffix.to_owned(), entry.pos, gender))
+                && cands.len() == 1
+            {
+                matched = Some(cands[0].clone());
+                break;
+            }
+        }
+
+        if let Some((base_id, base_class)) = matched {
+            let locator = format!("1910 ({COMPOUND_LAST_PART_MARKER}{base_id})");
+            let comp_source = SourceInput::Work {
+                work: ZOEGA_WORK_ID.to_owned(),
+                locator,
+            };
+            if !entry.sources.iter().any(|s| s == &comp_source) {
+                entry.sources.push(comp_source.clone());
+            }
+            if let Some(cls) = base_class {
+                entry.class = Some(FactInput {
+                    value: cls,
+                    source: comp_source,
+                    review: entry.review.clone(),
+                });
+            }
+            *stats
+                .class_rule_counts
+                .entry("compound_last_part".to_owned())
+                .or_insert(0) += 1;
+            stats.no_table_count = stats.no_table_count.saturating_sub(1);
+        }
+    }
 }
 
 /// Verifies `source` SHA-256, parses Zoëga entries, strictly merges matching records into
@@ -544,18 +683,22 @@ pub fn merge_zoega_with_pointers(
             let (class_fact, stems_fact, overrides) = if let Some(ref hdr) = header {
                 match classify_zoega_entry(&lemma, hdr) {
                     Some(classified) => {
+                        let endings_source = SourceInput::Work {
+                            work: ZOEGA_WORK_ID.to_owned(),
+                            locator: ZOEGA_DICT_ENDINGS_LOCATOR.to_owned(),
+                        };
                         *stats
                             .class_rule_counts
                             .entry(classified.rule.to_owned())
                             .or_insert(0) += 1;
                         let cls = Some(FactInput {
                             value: classified.class_id.to_owned(),
-                            source: entry_source.clone(),
+                            source: endings_source.clone(),
                             review: review.clone(),
                         });
                         let stems = classified.stems.map(|s| FactInput {
                             value: s,
-                            source: entry_source.clone(),
+                            source: endings_source.clone(),
                             review: review.clone(),
                         });
                         let ovs = classified
@@ -565,7 +708,7 @@ pub fn merge_zoega_with_pointers(
                                 slot: slot.to_owned(),
                                 kind: OverrideKind::FullTable,
                                 form: Some(form),
-                                source: entry_source.clone(),
+                                source: endings_source.clone(),
                                 review: review.clone(),
                             })
                             .collect();
@@ -1242,31 +1385,29 @@ struct ZoegaClassMatch {
     full_table_overrides: Vec<(&'static str, String)>,
 }
 
+/// Assigns verified inflection classes from dictionary endings printed in Zoëga (1910).
+///
+/// The five plain single-class rules measured below the required 98% cell-level accuracy gate
+/// against Wiktionary (Part A) and are intentionally left disabled for Zoëga-only words:
+/// - masculine `-i` (not `-ndi`), `noun.an.m`: 88.38% cell accuracy
+/// - feminine `-a` (not `-ja`), `noun.on.f`: 95.11% cell accuracy
+/// - feminine `-i`, `noun.in.f`: 93.75% cell accuracy
+/// - feminine `-an`, `noun.i-an.f`: 94.51% cell accuracy
+/// - neuter `-i`, `noun.ja.n`: 92.57% cell accuracy (67/69 = 97.10% class match)
 fn classify_zoega_entry(lemma: &str, hdr: &ParsedZoegaHeader) -> Option<ZoegaClassMatch> {
     let norm_hint = hdr.hint.trim();
 
-    // 1. m_s_ar: (-s, -ar), m. restricted to r/nn/ll/ss endings (94/95 = 98.95% class match on shared words;
-    //    1,226/1,248 = 98.24% cells matching on the Zoëga-filtered subset excluding -ll/-nn/-ss).
+    // 1. m_s_ar: (-s, -ar), m. restricted to `-r` endings (`noun.a.m`: 1,226/1,248 = 98.24% cells
+    //    matching on the Zoëga-filtered subset). `-ll` (75.00%), `-nn` (85.23%), and `-ss` (78.57%)
+    //    fall below the 98% cell-accuracy gate and are disabled.
     if hdr.pos == Pos::Noun
         && hdr.gender == Some(Gender::Masc)
         && is_s_ar_hint(norm_hint)
-        && (lemma.ends_with('r')
-            || lemma.ends_with("nn")
-            || lemma.ends_with("ll")
-            || lemma.ends_with("ss"))
+        && lemma.ends_with('r')
     {
-        let class_id = if lemma.ends_with("nn") {
-            "noun.a-nn.m"
-        } else if lemma.ends_with("ll") {
-            "noun.a-ll.m"
-        } else if lemma.ends_with("ss") {
-            "noun.a-ss.m"
-        } else {
-            "noun.a.m"
-        };
         return Some(ZoegaClassMatch {
             rule: "m_s_ar",
-            class_id,
+            class_id: "noun.a.m",
             stems: None,
             full_table_overrides: Vec::new(),
         });
