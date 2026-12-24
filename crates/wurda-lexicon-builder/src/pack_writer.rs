@@ -28,7 +28,7 @@ use wurda_lexicon::{
     SourceId, SourceRef, StringId, WiktionaryForm, WiktionarySource, WorkSource,
 };
 
-use crate::block_writer::compress_block_section;
+use crate::block_writer::{compress_block_section, compress_block_section_with};
 
 /// Errors produced when validating and writing a lexicon pack.
 #[derive(Debug, Error)]
@@ -753,13 +753,23 @@ impl PackWriter {
         })?;
         let redirects_bytes = encode_redirects_section(&sorted_redirects)?;
 
-        let strings_bytes = compress_block_section(&strings_raw)?;
-        let entries_bytes = compress_block_section(&entries_raw)?;
-        let forms_bytes = compress_block_section(&forms_raw)?;
-        let postings_bytes = compress_block_section(&postings_raw)?;
-        let etym_bytes = compress_block_section(&etym_raw)?;
-        let etym_nodes_bytes = compress_block_section(&etym_nodes_raw)?;
-        let sources_bytes = compress_block_section(&sources_raw)?;
+        let has_extensions = entry_meta.is_some_and(|m| !m.records.is_empty())
+            || cross_links.is_some_and(|l| !l.buckets.is_empty());
+        let compress = |raw: &[u8]| -> Result<Vec<u8>, PackError> {
+            if has_extensions {
+                compress_block_section_with(raw, wurda_lexicon::blocks::MAX_BLOCK_SIZE, 19)
+            } else {
+                compress_block_section(raw)
+            }
+        };
+
+        let strings_bytes = compress(&strings_raw)?;
+        let entries_bytes = compress(&entries_raw)?;
+        let forms_bytes = compress(&forms_raw)?;
+        let postings_bytes = compress(&postings_raw)?;
+        let etym_bytes = compress(&etym_raw)?;
+        let etym_nodes_bytes = compress(&etym_nodes_raw)?;
+        let sources_bytes = compress(&sources_raw)?;
 
         let meta = PackMeta {
             data_version: input.meta.data_version.clone(),
@@ -775,6 +785,33 @@ impl PackWriter {
         };
         let meta_bytes =
             postcard::to_stdvec(&meta).map_err(|err| WriterError::Postcard(err.to_string()))?;
+
+        let (
+            fst_flags,
+            fst_id_bytes,
+            fst_lemma_bytes,
+            fst_form_bytes,
+            fst_gloss_bytes,
+            fst_runekey_bytes,
+        ) = if has_extensions {
+            (
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&fst_id_bytes)?,
+                compress(&fst_lemma_bytes)?,
+                compress(&fst_form_bytes)?,
+                compress(&fst_gloss_bytes)?,
+                compress(&fst_runekey_bytes)?,
+            )
+        } else {
+            (
+                0,
+                fst_id_bytes,
+                fst_lemma_bytes,
+                fst_form_bytes,
+                fst_gloss_bytes,
+                fst_runekey_bytes,
+            )
+        };
 
         let mut sections = vec![
             (SectionKind::Meta, 0u32, meta_bytes),
@@ -798,11 +835,11 @@ impl PackWriter {
                 SECTION_FLAG_BLOCK_COMPRESSED,
                 postings_bytes,
             ),
-            (SectionKind::FstId, 0, fst_id_bytes),
-            (SectionKind::FstLemma, 0, fst_lemma_bytes),
-            (SectionKind::FstForm, 0, fst_form_bytes),
-            (SectionKind::FstGloss, 0, fst_gloss_bytes),
-            (SectionKind::FstRunekey, 0, fst_runekey_bytes),
+            (SectionKind::FstId, fst_flags, fst_id_bytes),
+            (SectionKind::FstLemma, fst_flags, fst_lemma_bytes),
+            (SectionKind::FstForm, fst_flags, fst_form_bytes),
+            (SectionKind::FstGloss, fst_flags, fst_gloss_bytes),
+            (SectionKind::FstRunekey, fst_flags, fst_runekey_bytes),
             (SectionKind::Names, 0, names_bytes),
             (SectionKind::Etym, SECTION_FLAG_BLOCK_COMPRESSED, etym_bytes),
             (SectionKind::Redirects, 0, redirects_bytes),
@@ -839,7 +876,11 @@ impl PackWriter {
         if let Some(meta) = entry_meta
             && !meta.records.is_empty()
         {
-            sections.push((SectionKind::EntryMeta, 0, encode_entry_meta_section(meta)?));
+            sections.push((
+                SectionKind::EntryMeta,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_entry_meta_section(meta)?)?,
+            ));
             minor = minor.max(3);
         }
         if let Some(links) = cross_links
@@ -847,8 +888,8 @@ impl PackWriter {
         {
             sections.push((
                 SectionKind::CrossLinks,
-                0,
-                encode_cross_links_section(links)?,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_cross_links_section(links)?)?,
             ));
             minor = minor.max(3);
         }
