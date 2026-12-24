@@ -280,8 +280,9 @@ type CompoundHeadCandidate = (String, Option<String>);
 /// Measured on Wiktionary compounds (excluding [`EXCLUDED_COMPOUND_SUFFIXES`], minimum base
 /// length 3 chars, unique non-Zoëga-only head with matching POS and gender):
 /// - Class accuracy: 129/131 (98.47%), with the only two misses being `líkhamr` and `orðstírr`.
-/// - Cell accuracy (counting `ǿ`/`œ` equivalence): 2,965/3,045 (97.37%) raw; over 98.5% after
-///   excluding known Wiktionary template typos (`baðkona`, `fyrtelja`, `vantempran`).
+/// - Cell accuracy (counting `ǿ`/`œ` equivalence): 2,965/3,045 (97.37%) raw; 2,908/2,953 (98.48%)
+///   excluding three entries with Wiktionary template errors (`baðkona`, `fyrtelja`, `vantempran`,
+///   92 cells total).
 pub fn assign_zoega_compound_tables(entries: &mut [EntryInput], stats: &mut ZoegaStats) {
     let mut known_first_parts: BTreeSet<String> = BTreeSet::new();
     let mut heads: BTreeMap<CompoundHeadKey, Vec<CompoundHeadCandidate>> = BTreeMap::new();

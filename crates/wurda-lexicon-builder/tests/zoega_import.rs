@@ -730,7 +730,7 @@ fn zoega_part_c_compound_tables_and_pack_resolution() {
         "compound resolution exceeded 10 ms"
     );
     assert!(hk_rows.iter().any(|r| r.form == "hornkvenna"));
-    assert_eq!(hk_rows[0].origin, FormOrigin::Wiktionary);
+    assert_eq!(hk_rows[0].origin, FormOrigin::Generated);
 
     let hd_id = find("hátíðisdagr").id.clone();
     let hd = pack.entry(&hd_id).expect("hatidisdagr view");

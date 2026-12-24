@@ -49,7 +49,7 @@ pub struct CompoundFormRow {
     pub slot: String,
     /// Full prefixed compound form string.
     pub form: String,
-    /// Origin preserved from the base entry's stored form row.
+    /// Origin of this inferred compound form (`FormOrigin::Generated`).
     pub origin: crate::model::FormOrigin,
     /// Resolved rune keys from the base entry's form row (used to preserve final `ʀ` vs `r`).
     pub base_rune_keys: Vec<String>,
@@ -792,7 +792,7 @@ impl Pack {
             rows.push(CompoundFormRow {
                 slot,
                 form,
-                origin: row.origin,
+                origin: crate::model::FormOrigin::Generated,
                 base_rune_keys,
             });
         }
