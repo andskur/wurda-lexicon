@@ -258,26 +258,28 @@ fn old_norse_overrides_for_madr_godr_bera_and_config_slugs() {
             .any(|o| o.form.as_deref() == Some("meðr"))
     );
 
-    let godr = report
+    let (godr_idx, godr) = report
         .imported
         .iter()
-        .find(|e| e.entry.lemma == "góðr")
+        .enumerate()
+        .find(|(_, e)| e.entry.lemma == "góðr")
         .expect("góðr");
-    assert_eq!(
-        godr.entry.class.as_ref().map(|c| c.value.as_str()),
-        Some("adj.a")
+    // Generic `-ðr` adjectives do not meet the 98% cell accuracy gate without a Wiktionary table;
+    // their comparative and superlative forms are captured in `extra_wiktionary_forms`.
+    assert_eq!(godr.entry.class.as_ref().map(|c| c.value.as_str()), None);
+    let godr_extra = report
+        .extra_wiktionary_forms
+        .get(&godr_idx)
+        .expect("góðr extra wiktionary forms");
+    assert!(
+        godr_extra
+            .iter()
+            .any(|wf| wf.slot == "comparative" && wf.form == "betri")
     );
     assert!(
-        godr.entry
-            .overrides
+        godr_extra
             .iter()
-            .any(|o| o.slot == "Degree=Cmp" && o.form.as_deref() == Some("betri"))
-    );
-    assert!(
-        godr.entry
-            .overrides
-            .iter()
-            .any(|o| o.slot == "Degree=Sup" && o.form.as_deref() == Some("beztr"))
+            .any(|wf| wf.slot == "superlative" && wf.form == "beztr")
     );
 
     let bera = report
@@ -328,4 +330,139 @@ fn gem_pro_import_ignores_non_only_rules_and_preserves_released_behavior() {
 
     let bataz = &report.imported[2].entry;
     assert!(bataz.overrides.is_empty());
+}
+
+#[test]
+fn old_norse_part_a_multi_table_template_bugs_and_adj_order() {
+    let lines = [
+        // Verb with a mismatched noun table: must skip the noun table and record it.
+        r#"{"word":"fata","lang_code":"non","pos":"verb","senses":[{"glosses":["to catch"]}],"forms":[{"form":"declension of fata","tags":["table-tags"]},{"form":"non-decl-f-on","tags":["inflection-template"]},{"form":"fata","tags":["indefinite","nominative","singular"]},{"form":"conjugation of fata","tags":["table-tags"]},{"form":"non-conj-weak2","tags":["inflection-template"]},{"form":"fata","tags":["infinitive","active"]}]}"#,
+        // Noun with unexpanded template bug, suffix-only cell, uncertain '?', and secondary table.
+        r#"{"word":"auga","lang_code":"non","pos":"noun","head_templates":[{"name":"non-noun","args":{"1":"n"}}],"senses":[{"glosses":["eye"]}],"forms":[{"form":"declension 1","tags":["table-tags"]},{"form":"non-decl-n-an","tags":["inflection-template"]},{"form":"auga","tags":["indefinite","nominative","singular"]},{"form":"{{{2}}}u","tags":["indefinite","nominative","plural"]},{"form":"-um","tags":["indefinite","dative","plural"]},{"form":"?","tags":["indefinite","genitive","plural"]},{"form":"declension 2","tags":["table-tags"]},{"form":"augna","tags":["indefinite","genitive","plural"]}]}"#,
+        // Adjective preserving Wiktionary form order `gott,gótt` in `non-decl-cell`.
+        r#"{"word":"góðr","lang_code":"non","pos":"adj","head_templates":[{"name":"non-adj","args":{"1":"betri","2":"beztr"}}],"inflection_templates":[{"name":"non-decl-cell","args":{"1":"gott,gótt","2":"nsn","3":"str"}}],"senses":[{"glosses":["good"]}]}"#,
+        // Adjective with single neuter form `kalt`.
+        r#"{"word":"kaldr","lang_code":"non","pos":"adj","head_templates":[{"name":"non-adj"}],"inflection_templates":[{"name":"non-decl-cell","args":{"1":"kalt","2":"nsn","3":"str"}}],"senses":[{"glosses":["cold"]}]}"#,
+    ]
+    .join("\n");
+
+    let cfg = ImportConfig {
+        dump_date: "2026-10-01".to_owned(),
+        lang_code: "non".to_owned(),
+    };
+    let opts = ImportOptions {
+        skip_form_of: true,
+        head_templates: vec!["non-noun".to_owned()],
+        ..ImportOptions::default()
+    };
+    let report =
+        import_jsonl_with_options(Cursor::new(lines.as_bytes()), &cfg, &opts).expect("import");
+
+    let fata = report
+        .imported
+        .iter()
+        .find(|e| e.entry.lemma == "fata")
+        .expect("fata");
+    assert_eq!(fata.entry.wiktionary_forms.len(), 1);
+    assert_eq!(fata.entry.wiktionary_forms[0].form, "fata");
+    assert!(
+        report
+            .skipped_wiktionary_cells
+            .iter()
+            .any(|(_, _, reason)| reason.contains("mismatched noun declension"))
+    );
+
+    let auga = report
+        .imported
+        .iter()
+        .find(|e| e.entry.lemma == "auga")
+        .expect("auga");
+    assert_eq!(auga.entry.wiktionary_forms.len(), 1);
+    assert_eq!(auga.entry.wiktionary_forms[0].form, "auga");
+    assert!(
+        report
+            .skipped_wiktionary_cells
+            .iter()
+            .any(|(_, f, _)| f == "{{{2}}}u")
+    );
+    assert!(
+        report
+            .skipped_wiktionary_cells
+            .iter()
+            .any(|(_, f, _)| f == "-um")
+    );
+    assert!(
+        report
+            .skipped_wiktionary_cells
+            .iter()
+            .any(|(_, _, r)| r.contains("secondary noun"))
+    );
+
+    let (godr_idx, _) = report
+        .imported
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.entry.lemma == "góðr")
+        .expect("góðr");
+    let godr_nsn: Vec<&str> = report.extra_wiktionary_forms[&godr_idx]
+        .iter()
+        .filter(|wf| wf.slot == "neuter.nominative.singular.strong")
+        .map(|wf| wf.form.as_str())
+        .collect();
+    assert_eq!(godr_nsn, vec!["gott", "gótt"]);
+
+    let (kaldr_idx, _) = report
+        .imported
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.entry.lemma == "kaldr")
+        .expect("kaldr");
+    let kaldr_nsn: Vec<&str> = report.extra_wiktionary_forms[&kaldr_idx]
+        .iter()
+        .filter(|wf| wf.slot == "neuter.nominative.singular.strong")
+        .map(|wf| wf.form.as_str())
+        .collect();
+    assert_eq!(kaldr_nsn, vec!["kalt"]);
+}
+
+#[test]
+fn old_norse_adj_non_decl_cell_block_is_not_skipped_as_noun_table() {
+    let lines = r#"{"word":"blár","lang_code":"non","pos":"adj","inflection_templates":[{"name":"non-decl-cell","args":{"1":"blár","2":"nsm","3":"str"}}],"senses":[{"glosses":["blue"]}],"forms":[{"form":"strong","tags":["table-tags"]},{"form":"non-decl-cell","tags":["inflection-template"]},{"form":"blár","tags":["masculine","nominative","singular"]},{"form":"blá","tags":["feminine","nominative","singular"]},{"form":"weak","tags":["table-tags"]},{"form":"non-decl-cell","tags":["inflection-template"]},{"form":"blái","tags":["masculine","nominative","singular"]}]}"#;
+    let cfg = ImportConfig {
+        dump_date: "2026-10-01".to_owned(),
+        lang_code: "non".to_owned(),
+    };
+    let opts = ImportOptions {
+        skip_form_of: true,
+        head_templates: vec!["non-noun".to_owned()],
+        ..ImportOptions::default()
+    };
+    let report =
+        import_jsonl_with_options(Cursor::new(lines.as_bytes()), &cfg, &opts).expect("import");
+    assert!(
+        report
+            .skipped_wiktionary_cells
+            .iter()
+            .all(|(_, _, r)| !r.contains("mismatched noun declension")),
+        "unexpected skip: {:?}",
+        report.skipped_wiktionary_cells
+    );
+    let extra = report
+        .extra_wiktionary_forms
+        .get(&0)
+        .expect("blár extra forms");
+    assert!(
+        extra
+            .iter()
+            .any(|wf| wf.slot == "masculine.nominative.singular.strong" && wf.form == "blár")
+    );
+    assert!(
+        extra
+            .iter()
+            .any(|wf| wf.slot == "masculine.nominative.singular.weak" && wf.form == "blái")
+    );
+    assert!(
+        report.imported[0].entry.wiktionary_forms.is_empty(),
+        "adj forms must live in extra_wiktionary_forms, not duplicated into wiktionary_forms"
+    );
 }

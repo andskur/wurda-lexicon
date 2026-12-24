@@ -106,6 +106,11 @@ pub struct LanguageConfig {
     /// When `true`, treat entries as attested by their dictionary source.
     #[serde(default)]
     pub dictionary_attested: bool,
+    /// When `true`, Wiktionary inflection tables lead over generated Morphology forms (stored with
+    /// `FormOrigin::Wiktionary`, with generated forms filling empty slots only when all other
+    /// cells agree). Defaults to `dictionary_attested` when omitted so `gem-pro` stays unchanged.
+    #[serde(default)]
+    pub wiktionary_forms_lead: Option<bool>,
     /// Optional shared rune key family prefix (for example `"younger-futhark"`).
     /// When set, one shared rune key is stored per spelling instead of one per variant.
     #[serde(default)]

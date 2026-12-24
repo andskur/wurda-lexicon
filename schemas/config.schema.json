@@ -66,6 +66,9 @@
           "dictionary_attested": {
             "type": "boolean"
           },
+          "wiktionary_forms_lead": {
+            "type": "boolean"
+          },
           "shared_rune_key_family": {
             "type": "string",
             "minLength": 1

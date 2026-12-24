@@ -518,7 +518,8 @@ struct ZoegaClassMatch {
 fn classify_zoega_entry(lemma: &str, hdr: &ParsedZoegaHeader) -> Option<ZoegaClassMatch> {
     let norm_hint = hdr.hint.trim();
 
-    // 1. m_s_ar: (-s, -ar), m. restricted to r/nn/ll/ss endings (94/95 = 98.95% on shared words).
+    // 1. m_s_ar: (-s, -ar), m. restricted to r/nn/ll/ss endings (94/95 = 98.95% class match on shared words;
+    //    1,226/1,248 = 98.24% cells matching on the Zoëga-filtered subset excluding -ll/-nn/-ss).
     if hdr.pos == Pos::Noun
         && hdr.gender == Some(Gender::Masc)
         && is_s_ar_hint(norm_hint)
@@ -558,17 +559,18 @@ fn classify_zoega_entry(lemma: &str, hdr: &ParsedZoegaHeader) -> Option<ZoegaCla
         });
     }
 
-    // 3. f_ing: feminine nouns in -ing (20/20 = 100.00% on shared words).
+    // 3. f_ing: feminine nouns in -ing (24/24 class match in Wiktionary; noun.o-ing.f = 430/432 = 99.54% cells).
     if hdr.pos == Pos::Noun && hdr.gender == Some(Gender::Fem) && lemma.ends_with("ing") {
         return Some(ZoegaClassMatch {
             rule: "f_ing",
-            class_id: "noun.o.f",
+            class_id: "noun.o-ing.f",
             stems: None,
             full_table_overrides: Vec::new(),
         });
     }
 
-    // 4. v_ad_split: (að), v. ending in -a (excluding reflexive -st; 110/112 = 98.21% on shared words).
+    // 4. v_ad_split: (að), v. ending in -a (excluding reflexive -st; 110/112 = 98.21% class match;
+    //    verb.wk.2 = 7,878/7,980 = 98.72% cells, verb.wk.2.j = 420/420 = 100.00% cells).
     if hdr.pos == Pos::Verb && norm_hint == "að" && lemma.ends_with('a') {
         let class_id = if lemma.ends_with("ja") {
             "verb.wk.2.j"
@@ -584,7 +586,7 @@ fn classify_zoega_entry(lemma: &str, hdr: &ParsedZoegaHeader) -> Option<ZoegaCla
     }
 
     // 5. v_wk1_long: -(ta|da|ða|tta|dda), -(tr|dr|ðr|ttr|ddr), v. restricted to the exact-stem
-    // subset verified 26/26 (100.00%) against Wiktionary.
+    //    subset verified 26/26 (100.00%) class match; verb.wk.1.long = 6,880/7,020 = 98.01% cells.
     if hdr.pos == Pos::Verb
         && lemma.ends_with('a')
         && !lemma.ends_with("ja")
@@ -615,7 +617,8 @@ fn classify_zoega_entry(lemma: &str, hdr: &ParsedZoegaHeader) -> Option<ZoegaCla
         });
     }
 
-    // 6. a_ligr: regular -ligr adjectives (33/33 = 100.00% on shared words).
+    // 6. a_ligr: regular -ligr adjectives (33/33 = 100.00% class match; 11/11 = 100.00% form-of;
+    //    28/28 non-typo non-decl-cell words = 100.00%).
     if hdr.pos == Pos::Adj && lemma.ends_with("ligr") {
         return Some(ZoegaClassMatch {
             rule: "a_ligr",

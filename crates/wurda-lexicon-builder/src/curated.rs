@@ -957,6 +957,29 @@ pub fn apply_curated_on_import(
     build_date: &str,
     mode: BuildMode,
 ) -> Result<(Vec<EntryInput>, ApplyReport), CuratedError> {
+    apply_curated_on_import_with_scratch(
+        files,
+        imported,
+        id_map,
+        works,
+        reviewers,
+        build_date,
+        mode,
+        mode == BuildMode::Release,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_curated_on_import_with_scratch(
+    files: &[CuratedFile],
+    imported: &mut [ImportedEntry],
+    id_map: &mut IdMap,
+    works: &WorksFile,
+    reviewers: &ReviewersFile,
+    build_date: &str,
+    mode: BuildMode,
+    write_back_map: bool,
+) -> Result<(Vec<EntryInput>, ApplyReport), CuratedError> {
     validate_iso_date(build_date)?;
     validate_files_list(files)?;
 
@@ -1084,7 +1107,7 @@ pub fn apply_curated_on_import(
     )?;
 
     working_entries.sort_by(|a, b| a.id.cmp(&b.id));
-    if mode == BuildMode::Release {
+    if write_back_map {
         *id_map = working_map;
         imported.clone_from_slice(&working_imported);
     }
