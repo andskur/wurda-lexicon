@@ -545,7 +545,7 @@ fn extract_gender(rec: &RawRecord, pos: Pos, options: &ImportOptions) -> Option<
                     "gem-noun" | "gem-proper noun" | "non-noun" | "non-proper noun" | "non-prop"
                 )) {
             template_arg(tpl, "1")
-        } else if tpl.name == "head" {
+        } else if tpl.name == "head" && rec.lang_code != "gem-pro" {
             template_arg(tpl, "g")
         } else {
             None
@@ -948,6 +948,9 @@ fn extract_non_overrides(
     source: &SourceInput,
     review: &ReviewInput,
 ) -> Vec<FormOverrideInput> {
+    if rec.lang_code != "non" {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     match (pos, class_id) {
         (Pos::Noun | Pos::Propn, Some("noun.c1.m" | "noun.c2.m" | "noun.r.m" | "noun.r.f")) => {
@@ -1342,7 +1345,7 @@ fn map_etymology(
         }
 
         let (relation, lang, term, gloss_arg4) = match tpl.name.as_str() {
-            "inh" | "inh+" => (
+            "inh" => (
                 EtymologyRelation::Inherited,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")
@@ -1350,7 +1353,23 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
-            "der" | "der+" => (
+            "inh+" if entry_lang != "gem-pro" => (
+                EtymologyRelation::Inherited,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
+            ),
+            "der" => (
+                EtymologyRelation::Derived,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
+            ),
+            "der+" if entry_lang != "gem-pro" => (
                 EtymologyRelation::Derived,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")

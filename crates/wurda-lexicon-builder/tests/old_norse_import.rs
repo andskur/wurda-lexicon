@@ -298,3 +298,34 @@ fn old_norse_overrides_for_madr_godr_bera_and_config_slugs() {
             && o.form.as_deref() == Some("bærisk")
     }));
 }
+
+#[test]
+fn gem_pro_import_ignores_non_only_rules_and_preserves_released_behavior() {
+    let lines = [
+        r#"{"word":"*az","lang_code":"gem-pro","pos":"noun","senses":[{"glosses":["test"]}],"etymology_templates":[{"name":"inh","args":{"1":"gem-pro","2":"ine-pro","3":"*-os"}},{"name":"inh+","args":{"1":"gem-pro","2":"ine-pro","3":"*-os"}}]}"#,
+        r#"{"word":"*dalą","lang_code":"gem-pro","pos":"noun","head_templates":[{"name":"head","args":{"1":"gem-pro","2":"noun","g":"n"}}],"inflection_templates":[{"name":"gem-decl-noun","args":{}}],"senses":[{"glosses":["valley"]}]}"#,
+        r#"{"word":"*bataz","lang_code":"gem-pro","pos":"adj","inflection_templates":[{"name":"gem-decl-adj-a","args":{}}],"forms":[{"form":"batizô","tags":["comparative"]},{"form":"batistaz","tags":["superlative"]}],"senses":[{"glosses":["good"]}]}"#,
+    ]
+    .join("\n");
+
+    let cfg = ImportConfig {
+        dump_date: "2026-10-01".to_owned(),
+        lang_code: "gem-pro".to_owned(),
+    };
+    let report = import_jsonl_with_options(
+        Cursor::new(lines.as_bytes()),
+        &cfg,
+        &ImportOptions::default(),
+    )
+    .expect("import gem-pro");
+    assert_eq!(report.imported.len(), 3);
+
+    let az = &report.imported[0].entry;
+    assert_eq!(az.etymology.links.len(), 1);
+
+    let dala = &report.imported[1].entry;
+    assert!(dala.gender.is_none());
+
+    let bataz = &report.imported[2].entry;
+    assert!(bataz.overrides.is_empty());
+}
