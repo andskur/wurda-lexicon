@@ -1655,14 +1655,24 @@ fn generate_and_compare_forms(
                 entry.forms = form_rows;
             };
 
-        let morph_gender = entry.gender.as_ref().map(|g| to_morph_gender(g.value));
-        let morph_stems = match build_principal_parts(class_info, entry) {
-            Ok(stems) => stems,
-            Err(detail) => {
+        let record_morph_err =
+            |entry: &mut EntryInput,
+             detail: String,
+             wik_map_opt: Option<BTreeMap<String, Vec<String>>>,
+             runic_texts: &mut BTreeMap<(String, String), String>,
+             expected_wikt_tables: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+             report: &mut BuildReport| {
+                let is_gender_conflict = detail.starts_with("gender_mismatch");
                 if wik_ctx.enabled
+                    && !is_gender_conflict
                     && let Some(wm) = wik_map_opt
                 {
-                    store_wikt_only(entry, &wm, class_info, &mut runic_texts);
+                    report.wiktionary_morphology_notes.push(DiagnosticItem {
+                        code: "morphology_error_wiktionary_table".to_owned(),
+                        entry_id: entry.id.clone(),
+                        detail,
+                    });
+                    store_wikt_only(entry, &wm, class_info, runic_texts);
                     expected_wikt_tables.insert(entry.id.clone(), wm);
                 } else {
                     report.errors.push(DiagnosticItem {
@@ -1671,32 +1681,38 @@ fn generate_and_compare_forms(
                         detail,
                     });
                     if let Some(wm) = wik_map_opt {
-                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
+                        store_wikt_only(entry, &wm, class_info, runic_texts);
                         expected_wikt_tables.insert(entry.id.clone(), wm);
                     }
                 }
+            };
+
+        let morph_gender = entry.gender.as_ref().map(|g| to_morph_gender(g.value));
+        let morph_stems = match build_principal_parts(class_info, entry) {
+            Ok(stems) => stems,
+            Err(detail) => {
+                record_morph_err(
+                    entry,
+                    detail,
+                    wik_map_opt,
+                    &mut runic_texts,
+                    &mut expected_wikt_tables,
+                    report,
+                );
                 continue;
             }
         };
         let mut morph_overrides = match convert_overrides(&entry.overrides) {
             Ok(ovs) => ovs,
             Err(detail) => {
-                if wik_ctx.enabled
-                    && let Some(wm) = wik_map_opt
-                {
-                    store_wikt_only(entry, &wm, class_info, &mut runic_texts);
-                    expected_wikt_tables.insert(entry.id.clone(), wm);
-                } else {
-                    report.errors.push(DiagnosticItem {
-                        code: "morphology_error".to_owned(),
-                        entry_id: entry.id.clone(),
-                        detail,
-                    });
-                    if let Some(wm) = wik_map_opt {
-                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
-                        expected_wikt_tables.insert(entry.id.clone(), wm);
-                    }
-                }
+                record_morph_err(
+                    entry,
+                    detail,
+                    wik_map_opt,
+                    &mut runic_texts,
+                    &mut expected_wikt_tables,
+                    report,
+                );
                 continue;
             }
         };
@@ -1900,22 +1916,14 @@ fn generate_and_compare_forms(
                 );
             }
             Err(err) => {
-                if wik_ctx.enabled
-                    && let Some(wm) = wik_map_opt
-                {
-                    store_wikt_only(entry, &wm, class_info, &mut runic_texts);
-                    expected_wikt_tables.insert(entry.id.clone(), wm);
-                } else {
-                    report.errors.push(DiagnosticItem {
-                        code: "morphology_error".to_owned(),
-                        entry_id: entry.id.clone(),
-                        detail: err.to_string(),
-                    });
-                    if let Some(wm) = wik_map_opt {
-                        store_wikt_only(entry, &wm, class_info, &mut runic_texts);
-                        expected_wikt_tables.insert(entry.id.clone(), wm);
-                    }
-                }
+                record_morph_err(
+                    entry,
+                    err.to_string(),
+                    wik_map_opt,
+                    &mut runic_texts,
+                    &mut expected_wikt_tables,
+                    report,
+                );
             }
         }
     }
@@ -3111,12 +3119,63 @@ mod part_a_tests {
         );
         assert!(
             report.errors.is_empty(),
-            "expected no blocking morphology_error when Wiktionary supplies table: {:?}",
+            "expected no blocking morphology_error for lemma_class_mismatch when Wiktionary supplies table: {:?}",
             report.errors
+        );
+        assert_eq!(report.wiktionary_morphology_notes.len(), 1);
+        assert_eq!(
+            report.wiktionary_morphology_notes[0].code,
+            "morphology_error_wiktionary_table"
+        );
+        report.finalize_diagnostics();
+        assert_eq!(
+            report
+                .diagnostic_counts
+                .get("morphology_error_wiktionary_table"),
+            Some(&1)
         );
         assert_eq!(entries_lead[0].forms.len(), 1);
         assert_eq!(entries_lead[0].forms[0].form, "afl");
         assert_eq!(entries_lead[0].forms[0].origin, FormOrigin::Wiktionary);
+
+        // Gender conflicts remain blocking even when Wiktionary supplies a table.
+        let mut gender_entry = minimal_entry("non/gratr-1", "grátr", Vec::new());
+        gender_entry.gender = Some(FactInput {
+            value: Gender::Neut,
+            source: gender_entry.sources[0].clone(),
+            review: gender_entry.review.clone(),
+        });
+        gender_entry.class = Some(FactInput {
+            value: "noun.a.m".to_owned(),
+            source: gender_entry.sources[0].clone(),
+            review: gender_entry.review.clone(),
+        });
+        gender_entry.wiktionary_forms = vec![WiktionaryFormInput {
+            slot: slot.clone(),
+            form: "grátr".to_owned(),
+        }];
+        let mut report_gender = BuildReport::default();
+        let mut entries_gender = vec![gender_entry];
+        generate_and_compare_forms(
+            &mut entries_gender,
+            morph,
+            &classes,
+            &[],
+            &suffix_rules,
+            false,
+            BuildMode::Preview,
+            &lead_ctx,
+            &mut report_gender,
+        );
+        assert!(
+            report_gender
+                .errors
+                .iter()
+                .any(|e| e.code == "morphology_error" && e.detail.starts_with("gender_mismatch")),
+            "expected gender_mismatch to stay blocking: {:?}",
+            report_gender.errors
+        );
+        assert_eq!(entries_gender[0].forms.len(), 1);
 
         // Non-Wiktionary-lead mode (e.g. gem-pro) keeps morphology_error blocking.
         let mut report_strict = BuildReport::default();

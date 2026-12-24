@@ -178,6 +178,10 @@ pub struct BuildReport {
     /// Wiktionary table cells or secondary tables excluded during import with explicit reasons.
     #[serde(default)]
     pub skipped_wiktionary_cells: Vec<SkippedWiktionaryCell>,
+    /// Non-gender Morphology failures on entries where Wiktionary leads and supplied a table.
+    /// Recorded in `diagnostics` under `morphology_error_wiktionary_table` instead of being dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wiktionary_morphology_notes: Vec<DiagnosticItem>,
     /// Lemma spelling differences relative to the previous pack.
     pub spelling_changes: Vec<SpellingChangeItem>,
     /// Per-code counts strictly across blocking errors (`errors`).
@@ -340,6 +344,12 @@ impl BuildReport {
                     entry_id: diff.entry_id.clone(),
                     detail,
                 });
+            }
+        }
+        let mut seen_wikt_morph: BTreeSet<(String, String)> = BTreeSet::new();
+        for note in &self.wiktionary_morphology_notes {
+            if seen_wikt_morph.insert((note.entry_id.clone(), note.detail.clone())) {
+                self.diagnostics.push(note.clone());
             }
         }
 
