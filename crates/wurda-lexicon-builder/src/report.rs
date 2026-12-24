@@ -60,6 +60,17 @@ pub struct EntryFieldChange {
     pub new_sources: Vec<String>,
 }
 
+/// Wiktionary table cell intentionally excluded because it is malformed, duplicated, or non-lexical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedWiktionaryCell {
+    /// Entry identifier or import key description.
+    pub entry_id: String,
+    /// Raw form text or table label that was skipped.
+    pub form: String,
+    /// Deterministic reason explaining why the cell was excluded.
+    pub reason: String,
+}
+
 /// Unexplained form difference between Morphology output and Wiktionary forms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormDiffItem {
@@ -164,6 +175,9 @@ pub struct BuildReport {
     pub uncompared_verb_slots: Vec<(String, String)>,
     /// Wiktionary hyphen-suffix forms that had no sibling full form in the same inflection cell.
     pub suffix_only_wiktionary_cells: Vec<(String, String, String)>,
+    /// Wiktionary table cells or secondary tables excluded during import with explicit reasons.
+    #[serde(default)]
+    pub skipped_wiktionary_cells: Vec<SkippedWiktionaryCell>,
     /// Lemma spelling differences relative to the previous pack.
     pub spelling_changes: Vec<SpellingChangeItem>,
     /// Per-code counts strictly across blocking errors (`errors`).

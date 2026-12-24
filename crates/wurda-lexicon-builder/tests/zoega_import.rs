@@ -243,7 +243,7 @@ fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
     let afbrugdning = by_lemma("afbrugðning");
     assert_eq!(
         afbrugdning.class.as_ref().map(|c| c.value.as_str()),
-        Some("noun.o.f")
+        Some("noun.o-ing.f")
     );
 }
 
