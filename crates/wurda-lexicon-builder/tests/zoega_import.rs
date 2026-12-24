@@ -439,6 +439,37 @@ fn zoega_part_b_splits_homographs_parses_heads_and_merges_verified_spellings() {
 }
 
 #[test]
+fn zoega_split_numbered_senses_preserves_preamble() {
+    let json = r#"[
+        {"word":"án","definitions":["prep. without; 1) with gen., without; 2) with dat., lacking."]}
+    ]"#;
+    let (path, sha) = temp_json_file("preamble", json);
+    let mut entries = Vec::new();
+    let mut id_map = IdMap::new();
+    let (stats, _) = wurda_lexicon_builder::merge_zoega_with_pointers(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-24",
+        &mut entries,
+        &BTreeMap::new(),
+        &mut id_map,
+        true,
+    )
+    .expect("merge zoega preamble");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(stats.zoega_only_added, 1);
+    let an = &entries[0];
+    assert_eq!(an.pos, Pos::Adp);
+    assert_eq!(an.senses.len(), 3);
+    assert_eq!(an.senses[0].glosses[0].text, "without");
+    assert_eq!(an.senses[1].glosses[0].text, "with gen., without");
+    assert_eq!(an.senses[2].glosses[0].text, "with dat., lacking.");
+}
+
+#[test]
 fn zoega_release_mode_is_gated_until_provenance_confirmed() {
     use std::path::Path;
     use wurda_lexicon_builder::{

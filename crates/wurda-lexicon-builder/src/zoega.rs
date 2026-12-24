@@ -1214,9 +1214,12 @@ fn split_numbered_senses(text: &str) -> Vec<String> {
     if positions.len() < 2 {
         return vec![text.trim().to_owned()];
     }
-    let mut out = Vec::with_capacity(positions.len());
-    for (idx, &(start, after_marker)) in positions.iter().enumerate() {
-        let _ = start;
+    let mut out = Vec::with_capacity(positions.len() + 1);
+    let preamble = text[..positions[0].0].trim().trim_end_matches(';').trim();
+    if !preamble.is_empty() {
+        out.push(preamble.to_owned());
+    }
+    for (idx, &(_, after_marker)) in positions.iter().enumerate() {
         let end = positions
             .get(idx + 1)
             .map_or(text.len(), |&(next_start, _)| next_start);
