@@ -291,3 +291,27 @@ fn invalid_rows_stop_the_build_with_file_and_line() {
         .to_string();
     assert!(err.contains("ofs/a-1"), "{err}");
 }
+
+#[test]
+fn articles_are_read_for_old_frisian_only() {
+    let line =
+        r#"{"word":"thi","lang_code":"LANG","pos":"article","senses":[{"glosses":["the"]}]}"#;
+    let imported = |lang: &str, table_reader| {
+        let cfg = ImportConfig {
+            dump_date: "2026-10-01".to_owned(),
+            lang_code: lang.to_owned(),
+        };
+        let opts = ImportOptions {
+            table_reader,
+            ..ImportOptions::default()
+        };
+        let line = line.replace("LANG", lang);
+        import_jsonl_with_options(Cursor::new(line.into_bytes()), &cfg, &opts)
+            .expect("import")
+            .imported
+            .len()
+    };
+    assert_eq!(imported("ofs", TableReader::OldFrisian), 1);
+    assert_eq!(imported("non", TableReader::OldNorse), 0);
+    assert_eq!(imported("gem-pro", TableReader::ProtoGermanic), 0);
+}

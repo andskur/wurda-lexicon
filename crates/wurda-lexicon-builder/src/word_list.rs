@@ -223,6 +223,7 @@ fn merge_one(
         }
         let (pos, affix) = match row.pos.as_str() {
             "x" => (Pos::X, None),
+            "article" => (Pos::Det, None),
             other => map_pos(other).ok_or_else(|| fail(format!("unknown pos '{other}'")))?,
         };
         let gender = match row.gender.as_deref() {

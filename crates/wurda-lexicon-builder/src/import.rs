@@ -490,7 +490,12 @@ fn map_record(
         return Err("empty lemma".to_owned());
     }
 
-    let (pos, affix) = map_pos(&rec.pos).ok_or_else(|| format!("unmapped pos: {}", rec.pos))?;
+    let pos_name = match (options.table_reader, rec.pos.as_str()) {
+        // Other languages keep articles out until their IDs are reserved.
+        (TableReader::OldFrisian, "article") => "det",
+        (_, name) => name,
+    };
+    let (pos, affix) = map_pos(pos_name).ok_or_else(|| format!("unmapped pos: {}", rec.pos))?;
 
     let url = format!(
         "https://en.wiktionary.org/wiki/{}",
@@ -656,7 +661,7 @@ pub(crate) fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
         "adj" => Some((Pos::Adj, None)),
         "adv" => Some((Pos::Adv, None)),
         "pron" => Some((Pos::Pron, None)),
-        "det" | "article" => Some((Pos::Det, None)),
+        "det" => Some((Pos::Det, None)),
         "num" => Some((Pos::Num, None)),
         "prep" => Some((Pos::Adp, None)),
         "conj" => Some((Pos::Cconj, None)),
