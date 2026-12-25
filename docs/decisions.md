@@ -358,6 +358,9 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
   - `search_spellings = true` keeps alternative spellings. A page that is only an alternative spelling and has no table of its own becomes a search term of the main word, not an entry.
   - `disambiguate_shared_numbers = true` keeps records that share a page, part of speech and etymology number (`wisan` "to be" and `wisan` "to remain").
   - `table_reader = "gothic"` reads the tables by the position of a cell. Wiktextract tags the passive `error-unrecognized-form`, does not separate the indicative from the subjunctive, and leaves out a cell that repeats an earlier one. Cells that do not fit the layout are reported, never guessed.
-  - Optional section `21` (`ENTRY_EXTRAS`) holds the search spellings, and for a language with an attesting text the verses of each spelling. Packs without it are unchanged.
+  - `table_classes` lists the Morphology classes a template can have. An entry gets the first class that generates its whole table and fills the same cells. Strong and preterite-present verbs may differ in two cells. Entries that no class fits keep Wiktionary's forms and are listed in the report.
+  - An inflected form with a page of its own that no table has (*qiþandans*) becomes a listed form of its word. A form whose headword has no page (*sik*) is an entry.
+  - Optional section `21` (`ENTRY_EXTRAS`) holds the search spellings, the listed forms, and for a language with an attesting text the first verse of each spelling, the number of verses, and the number of entries with this spelling. Packs without it are unchanged.
+  - The text is read from the TEI edition of Project Wulfila: running words and verse numbers of the Bible books only. A word is left out when any letter of it is inside `<add>`, `<del>` or `<unclear>`. The setting `cleared_for_release = false` stops a release build until the project has agreed.
 - **Reason:** A new language needs a config file, not a new check for its code. The word `iudaius` is found under `judaius` without a second entry that has no meaning of its own.
 - **Spec section:** `docs/spec.md` (Pack format, Builder config)

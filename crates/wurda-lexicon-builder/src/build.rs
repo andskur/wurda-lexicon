@@ -46,6 +46,7 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
     SkippedWiktionaryCell,
 };
+use crate::text_source::{attest_forms, read_tei_words, text_report};
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
     has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
@@ -334,6 +335,9 @@ pub struct BuildExtraOptions<'a> {
     /// Optional verified sibling-language `.wpk` pack for resolving cross-language etymology
     /// links and populating reverse `CrossLinks` (section 20).
     pub cross_pack: Option<&'a Path>,
+    /// Optional TEI file of the text in the language's `text` setting. Without it the pack has no
+    /// verses.
+    pub text: Option<&'a Path>,
 }
 
 /// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
@@ -403,6 +407,7 @@ pub fn run_build_with_options(
         skip_form_of: lang_cfg.skip_form_of,
         head_templates: lang_cfg.head_templates.clone(),
         template_classes: lang_cfg.template_classes.clone(),
+        table_classes: lang_cfg.table_classes.clone(),
         table_reader: lang_cfg.table_reader,
         head_gender: lang_cfg.head_gender,
         plus_etymology_templates: lang_cfg.plus_etymology_templates,
@@ -439,6 +444,8 @@ pub fn run_build_with_options(
     let defective_table_indices = import_report.defective_table_indices;
     let skipped_cells_by_idx = import_report.skipped_wiktionary_cells;
     let search_spellings_by_idx = import_report.search_spellings;
+    let listed_forms_by_idx = import_report.listed_forms;
+    let class_candidates_by_idx = import_report.class_candidates;
     let wiktionary_forms_lead = lang_cfg
         .wiktionary_forms_lead
         .unwrap_or(lang_cfg.dictionary_attested);
@@ -504,6 +511,25 @@ pub fn run_build_with_options(
                 .entry(id.clone())
                 .or_default()
                 .extend(spellings);
+        }
+    }
+    let mut listed_forms_by_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (idx, forms) in listed_forms_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            listed_forms_by_id
+                .entry(id.clone())
+                .or_default()
+                .extend(forms);
+        }
+    }
+    let mut class_candidates_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (idx, classes) in class_candidates_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            class_candidates_by_id.insert(id.clone(), classes);
         }
     }
     let mut defective_table_ids: BTreeSet<String> = BTreeSet::new();
@@ -751,6 +777,15 @@ pub fn run_build_with_options(
         defective_slots_by_id: &defective_slots_by_id,
         defective_table_ids: &defective_table_ids,
     };
+    assign_table_classes(
+        &mut entries,
+        morphology,
+        &classes_by_id,
+        &class_candidates_by_id,
+        &suffix_rules,
+        &wik_ctx,
+        &mut report,
+    );
     let (runic_texts, _expected_wikt_tables) = generate_and_compare_forms(
         &mut entries,
         morphology,
@@ -834,6 +869,45 @@ pub fn run_build_with_options(
     );
 
     // Compute diff against verified previous pack if provided.
+    let text = match (extra.text, &lang_cfg.text) {
+        (Some(path), Some(config)) => {
+            let bytes = fs::read(path)?;
+            let actual = sha256_hex(&bytes);
+            if actual != config.sha256 {
+                return Err(BuildError::InvalidRequest(format!(
+                    "text SHA-256 mismatch: expected {}, got {actual}",
+                    config.sha256
+                )));
+            }
+            let xml = String::from_utf8(bytes)
+                .map_err(|_| BuildError::InvalidRequest("the text is not UTF-8".to_owned()))?;
+            if !config.cleared_for_release {
+                report.errors.push(DiagnosticItem {
+                    code: "text_not_cleared".to_owned(),
+                    entry_id: String::new(),
+                    detail: format!("the terms of {} are not cleared for a release", config.url),
+                });
+            }
+            let words = read_tei_words(&xml, config.books.len())
+                .map_err(|err| BuildError::InvalidRequest(err.to_string()))?;
+            let text = attest_forms(
+                &entries,
+                &[&spellings_by_id, &listed_forms_by_id],
+                &words,
+                config,
+            );
+            report.text = Some(text_report(&words, &text));
+            Some((text, config))
+        }
+        (Some(_), None) => {
+            return Err(BuildError::InvalidRequest(format!(
+                "language '{}' has no text setting",
+                req.language
+            )));
+        }
+        (None, _) => None,
+    };
+
     let prev_pack = req
         .previous_pack_bytes
         .map(|bytes| -> Result<Pack, PackError> {
@@ -878,6 +952,15 @@ pub fn run_build_with_options(
         url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
         attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
     }];
+    if let Some((_, config)) = &text {
+        pack_sources.push(PackSource {
+            id: "text".to_owned(),
+            name: format!("{}: {}", config.name, config.edition),
+            licence: "Public domain text; verse references only".to_owned(),
+            url: config.url.clone(),
+            attribution: config.attribution.clone(),
+        });
+    }
     let pack_attribution = if zoega_stats.is_some() {
         pack_sources.push(PackSource {
             id: "zoega-1910".to_owned(),
@@ -917,8 +1000,12 @@ pub fn run_build_with_options(
         None
     };
     let entry_extras = EntryExtrasSection {
-        spellings: build_entry_spellings(&pack_input.entries, &spellings_by_id),
-        text: None,
+        spellings: build_entry_spellings(
+            &pack_input.entries,
+            &spellings_by_id,
+            &listed_forms_by_id,
+        ),
+        text: text.map(|(text, _)| text),
     };
     let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_sections(
         &pack_input,
@@ -1600,6 +1687,134 @@ fn verify_no_wiktionary_contradictions(
         return Err(BuildError::WiktionaryContradiction { count, samples });
     }
     Ok(())
+}
+
+/// Cells that a verb with principal parts may have different from its class: the ablaut and the
+/// endings are safe, only single forms such as the second person singular vary.
+const MAX_IRREGULAR_CELLS: usize = 2;
+
+/// Gives each entry with candidate classes the first class that generates its Wiktionary table.
+///
+/// The class must fill the same slots as the table. Entries without a fitting class keep their
+/// Wiktionary forms and are listed in the report with the closest class.
+fn assign_table_classes(
+    entries: &mut [EntryInput],
+    morphology: &Morphology,
+    classes_by_id: &BTreeMap<String, &ClassInfo>,
+    candidates_by_id: &BTreeMap<String, Vec<String>>,
+    suffix_rules: &SuffixExpansionRules,
+    wik_ctx: &WiktionaryLeadContext<'_>,
+    report: &mut BuildReport,
+) {
+    for entry in entries.iter_mut() {
+        let Some(candidates) = candidates_by_id.get(&entry.id) else {
+            continue;
+        };
+        if entry.class.is_some() || entry.wiktionary_forms.is_empty() {
+            continue;
+        }
+        let table =
+            collect_ordered_wiktionary_forms(entry, &[], suffix_rules, &mut BuildReport::default());
+        let empty: BTreeSet<String> = wik_ctx
+            .defective_slots_by_id
+            .get(&entry.id)
+            .into_iter()
+            .flatten()
+            .filter_map(
+                |raw| match map_wiktextract_slot_to_ud(raw, &mut BTreeMap::new()) {
+                    MappedSlot::Slot(slot) => Some(slot),
+                    _ => None,
+                },
+            )
+            .collect();
+        let mut closest: Option<(Vec<String>, &str)> = None;
+        let mut reasons = Vec::new();
+        for class_id in candidates {
+            let Some(class_info) = classes_by_id.get(class_id) else {
+                report.errors.push(DiagnosticItem {
+                    code: "unknown_class".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail: format!("inflection class '{class_id}' is not defined in Morphology"),
+                });
+                continue;
+            };
+            let generated = build_principal_parts(class_info, entry).and_then(|stems| {
+                morphology
+                    .generate(&GenerateRequest {
+                        language: &entry.lang,
+                        lemma: &entry.lemma,
+                        class: class_id,
+                        gender: entry.gender.as_ref().map(|g| to_morph_gender(g.value)),
+                        stems: stems.as_ref(),
+                        overrides: &[],
+                    })
+                    .map_err(|err| err.to_string())
+            });
+            let paradigm = match generated {
+                Ok(paradigm) => paradigm,
+                Err(reason) => {
+                    reasons.push(reason);
+                    continue;
+                }
+            };
+            let mut different = Vec::new();
+            let mut slots = BTreeSet::new();
+            for row in &paradigm.rows {
+                let slot = row.slot.to_string();
+                let ours: BTreeSet<&str> = row.forms.iter().map(|f| f.text.as_str()).collect();
+                let theirs: BTreeSet<&str> = table
+                    .get(&slot)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                if ours != theirs && !(theirs.is_empty() && empty.contains(&slot)) {
+                    different.push(slot.clone());
+                }
+                slots.insert(slot);
+            }
+            different.extend(
+                table
+                    .keys()
+                    .filter(|slot| !slots.contains(*slot) && !slot.starts_with("Degree="))
+                    .cloned(),
+            );
+            if closest
+                .as_ref()
+                .is_none_or(|(d, _)| different.len() < d.len())
+            {
+                closest = Some((different, class_id));
+            }
+        }
+        let allowed = |class_id: &str| match classes_by_id[class_id].stem {
+            StemRule::PrincipalParts { .. } => MAX_IRREGULAR_CELLS,
+            _ => 0,
+        };
+        match closest {
+            Some((different, class_id)) if different.len() <= allowed(class_id) => {
+                let source = entry.sources[0].clone();
+                entry.class = Some(crate::pack_writer::FactInput {
+                    value: class_id.to_owned(),
+                    source,
+                    review: entry.review.clone(),
+                });
+            }
+            Some((different, class_id)) => report.tables_without_class.push(DiagnosticItem {
+                code: "no_class_fits".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: format!(
+                    "closest class '{class_id}' differs in {}: {}",
+                    different.len(),
+                    different.join(", ")
+                ),
+            }),
+            None => report.tables_without_class.push(DiagnosticItem {
+                code: "no_class_fits".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: reasons.join("; "),
+            }),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2392,18 +2607,22 @@ fn map_wiktextract_slot_to_ud(
 /// Lists the other spellings of every entry in the order the pack writer numbers the entries.
 fn build_entry_spellings(
     entries: &[EntryInput],
-    by_id: &BTreeMap<String, BTreeSet<String>>,
+    spellings: &BTreeMap<String, BTreeSet<String>>,
+    forms: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<EntrySpellings> {
+    let list = |by_id: &BTreeMap<String, BTreeSet<String>>, id: &str| -> Vec<String> {
+        by_id.get(id).into_iter().flatten().cloned().collect()
+    };
     let mut ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     ids.sort_unstable();
     ids.iter()
         .enumerate()
-        .filter_map(|(idx, id)| {
-            by_id.get(*id).map(|spellings| EntrySpellings {
-                entry_idx: idx as u32,
-                spellings: spellings.iter().cloned().collect(),
-            })
+        .map(|(idx, id)| EntrySpellings {
+            entry_idx: idx as u32,
+            spellings: list(spellings, id),
+            forms: list(forms, id),
         })
+        .filter(|rec| !rec.spellings.is_empty() || !rec.forms.is_empty())
         .collect()
 }
 

@@ -764,7 +764,7 @@ impl PackWriter {
         }
 
         for rec in entry_extras.iter().flat_map(|x| &x.spellings) {
-            for spelling in &rec.spellings {
+            for spelling in rec.spellings.iter().chain(&rec.forms) {
                 let folded = fold_term(spelling);
                 let postings = lemma_postings.entry(folded).or_default();
                 if !postings.iter().any(|p| p.entry_idx == rec.entry_idx) {

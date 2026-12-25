@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Gothic import: Latin headwords for pages in Gothic letters, a table reader that works by cell position, and alternative spellings as search terms.
 - Optional section `21` (`ENTRY_EXTRAS`) with search spellings and verses that attest forms.
+- Settings `table_classes` and `text`, and the option `--text`, which adds the verses of a TEI edition.
 - `PackWriter::write_with_sections` with `OptionalSections`.
 
 ## [0.3.0] - 2026-12-24

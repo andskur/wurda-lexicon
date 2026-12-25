@@ -93,7 +93,7 @@ pub(crate) fn transliterate(text: &str) -> String {
     out.nfc().collect()
 }
 
-fn is_gothic(text: &str) -> bool {
+pub(crate) fn is_gothic(text: &str) -> bool {
     text.chars()
         .any(|c| ('\u{10330}'..='\u{1034A}').contains(&c))
 }
@@ -226,21 +226,21 @@ fn without_length(text: &str) -> String {
 }
 
 /// Returns the Latin form of a cell. Stars and question marks are dropped, because every table form
-/// is shown as reconstructed unless a verse has it.
+/// is shown as reconstructed unless a verse has it. Gothic has no capitals.
 fn cell_form(form: &RawForm) -> Option<String> {
     let text = form.form.trim();
     let raw = if let Some(roman) = form.roman.as_deref() {
-        roman.to_owned()
+        roman.to_lowercase()
     } else if let Some((outside, inside)) = text.split_once(" (") {
         // `𐌿𐌲𐌺𐌰𐍂 (*ugkar)` has the transliteration in brackets, `iudaius (judaius)` a variant.
         let inside = inside.trim_end_matches(')');
         if is_gothic(outside) && !is_gothic(inside) {
-            inside.to_owned()
+            inside.to_lowercase()
         } else {
-            transliterate(outside)
+            transliterate(outside).to_lowercase()
         }
     } else {
-        transliterate(text)
+        transliterate(text).to_lowercase()
     };
     let clean: String = raw
         .trim()

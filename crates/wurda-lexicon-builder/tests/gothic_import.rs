@@ -107,6 +107,23 @@ fn alternative_spelling_leads_to_the_main_word() {
 }
 
 #[test]
+fn listed_forms_go_to_their_word_unless_the_table_has_them() {
+    let report = gothic();
+    let at = |lemma: &str| {
+        report
+            .imported
+            .iter()
+            .position(|e| e.entry.lemma == lemma)
+            .expect(lemma)
+    };
+    // A form of the participle briggands, which has no page of its own.
+    assert_eq!(report.listed_forms[&at("briggan")], set(&["briggandans"]));
+    assert!(!report.listed_forms.contains_key(&at("wulfs")));
+    // The reflexive pronoun has no headword page, so its forms are entries.
+    assert_eq!(entry(&report, "sik").key.page, "𐍃𐌹𐌺");
+}
+
+#[test]
 fn a_cell_with_two_forms_keeps_both() {
     let report = gothic();
     let word = entry(&report, "iudaius");
@@ -217,6 +234,7 @@ fn sample() -> EntryExtrasSection {
         spellings: vec![EntrySpellings {
             entry_idx: 0,
             spellings: vec!["judaius".to_owned()],
+            forms: vec!["iudaiau".to_owned()],
         }],
         text: Some(TextAttestation {
             name: "Gothic Bible".to_owned(),
@@ -225,7 +243,8 @@ fn sample() -> EntryExtrasSection {
             books: vec!["Matthew".to_owned()],
             forms: vec![FormVerses {
                 key: "wulfos".to_owned(),
-                count: 1,
+                places: 1,
+                headwords: 1,
                 verses: vec![VerseRef {
                     book: 0,
                     chapter: 7,
@@ -242,10 +261,11 @@ fn section_21_round_trips_and_other_spellings_are_searchable() {
     let pack = write(&extras).expect("write and open");
     assert_eq!(pack.header().minor, 3);
     assert_eq!(pack.other_spellings(0), ["judaius"]);
+    assert_eq!(pack.listed_forms(0), ["iudaiau"]);
     assert!(pack.other_spellings(1).is_empty());
     assert_eq!(pack.text_attestation(), extras.text.as_ref());
     // The text writes no vowel length.
-    assert_eq!(pack.verses_of_form("wulfōs").map(|f| f.count), Some(1));
+    assert_eq!(pack.verses_of_form("wulfōs").map(|f| f.places), Some(1));
     assert!(pack.verses_of_form("wulfam").is_none());
 
     let hits = pack

@@ -43,6 +43,8 @@ pub struct ImportOptions {
     pub head_templates: Vec<String>,
     /// Explicit mapping from Wiktionary inflection template name to Morphology class ID.
     pub template_classes: BTreeMap<String, String>,
+    /// Morphology classes that the tables of an inflection template can have.
+    pub table_classes: BTreeMap<String, Vec<String>>,
     /// Reader for this language's inflection templates and tables.
     pub table_reader: TableReader,
     /// When `true`, the generic `{{head}}` template supplies noun gender in arg `g`.
@@ -136,6 +138,11 @@ pub struct ImportReport {
     pub alt_spellings: BTreeMap<ImportKey, Vec<String>>,
     /// Spellings that find an entry in a search, keyed by index into `imported`.
     pub search_spellings: BTreeMap<usize, BTreeSet<String>>,
+    /// Inflected forms that have a Wiktionary page but no cell in the table of their word, keyed by
+    /// index into `imported`.
+    pub listed_forms: BTreeMap<usize, BTreeSet<String>>,
+    /// Morphology classes to try for an entry, keyed by index into `imported`.
+    pub class_candidates: BTreeMap<usize, Vec<String>>,
     /// Builder-side Wiktionary table forms not duplicated into `EntryRecord.wiktionary_forms`
     /// (such as `non-decl-cell` positive adjective paradigms), keyed by index into `imported`.
     pub extra_wiktionary_forms: BTreeMap<usize, Vec<WiktionaryFormInput>>,
@@ -292,6 +299,8 @@ pub fn import_jsonl_with_options<R: BufRead>(
         runic_headwords: Vec::new(),
         alt_spellings: BTreeMap::new(),
         search_spellings: BTreeMap::new(),
+        listed_forms: BTreeMap::new(),
+        class_candidates: BTreeMap::new(),
         extra_wiktionary_forms: BTreeMap::new(),
         adj_form_of_records: Vec::new(),
         defective_wiktionary_slots: BTreeMap::new(),
@@ -385,7 +394,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
             continue;
         }
 
-        if options.skip_form_of && is_form_of_record(&rec) {
+        if options.skip_form_of && is_form_of_record(&rec) && !points_to_no_page(&rec, options) {
             if options.search_spellings
                 && let Some(base) = rec.senses.iter().find_map(|s| first_word(&s.form_of))
             {
@@ -489,6 +498,10 @@ fn add_record(
                 if !own.is_empty() {
                     report.search_spellings.insert(imp_idx, own);
                 }
+            }
+            let candidates = class_candidates(rec, options);
+            if !candidates.is_empty() {
+                report.class_candidates.insert(imp_idx, candidates);
             }
             if !outcome.extra_wiktionary_forms.is_empty() {
                 report
@@ -605,6 +618,56 @@ fn clean_headword(raw: &str) -> String {
     raw.trim().trim_start_matches('*').nfc().collect()
 }
 
+/// Returns `true` for an inflected form without a headword page: Wiktionary has *sik* only as a form
+/// "of the reflexive pronoun".
+fn points_to_no_page(rec: &RawRecord, options: &ImportOptions) -> bool {
+    options.headword == HeadwordSource::Romanization
+        && rec
+            .senses
+            .iter()
+            .flat_map(|s| &s.form_of)
+            .filter_map(|target| target.word.as_deref())
+            .all(|word| !gothic::is_gothic(word))
+}
+
+/// Gives inflected forms with a page of their own to their word when its tables lack them, such as
+/// *qiþandans*, a form of the participle *qiþands*, to *qiþan*.
+fn attach_listed_forms(
+    report: &mut ImportReport,
+    form_of: &BTreeMap<String, String>,
+    by_page: &BTreeMap<String, Vec<usize>>,
+) {
+    let mut by_form: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (idx, imp) in report.imported.iter().enumerate() {
+        for form in &imp.entry.wiktionary_forms {
+            by_form.entry(form.form.clone()).or_default().insert(idx);
+        }
+    }
+    for (page, base) in form_of {
+        let base = base.trim_start_matches('*');
+        let form = gothic::transliterate(page.trim_start_matches('*'));
+        let owners: Vec<usize> = match by_page.get(base) {
+            Some(found) => found.clone(),
+            None => by_form
+                .get(&gothic::transliterate(base))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        let known = by_form.get(&form);
+        for idx in owners {
+            if known.is_none_or(|k| !k.contains(&idx)) && report.imported[idx].entry.lemma != form {
+                report
+                    .listed_forms
+                    .entry(idx)
+                    .or_default()
+                    .insert(form.clone());
+            }
+        }
+    }
+}
+
 /// Gives every waiting spelling to the word it points to. A spelling of an inflected form goes to
 /// the word of that form. A record whose word is not in the extract becomes an entry after all.
 fn attach_waiting_spellings(
@@ -617,6 +680,9 @@ fn attach_waiting_spellings(
     for (idx, imp) in report.imported.iter().enumerate() {
         let title = imp.key.page.rsplit('/').next().unwrap_or(&imp.key.page);
         by_page.entry(title.to_owned()).or_default().push(idx);
+    }
+    if options.headword == HeadwordSource::Romanization {
+        attach_listed_forms(report, &pending.form_of, &by_page);
     }
     let alternatives: BTreeMap<String, String> = pending
         .waiting
@@ -1615,6 +1681,23 @@ fn extract_non_overrides(
     out
 }
 
+fn class_candidates(rec: &RawRecord, options: &ImportOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    for tpl in &rec.inflection_templates {
+        for class in options.table_classes.get(&tpl.name).into_iter().flatten() {
+            let class = match template_arg(tpl, "class") {
+                Some(value) => class.replace("{class}", value),
+                None if class.contains("{class}") => continue,
+                None => class.clone(),
+            };
+            if !out.contains(&class) {
+                out.push(class);
+            }
+        }
+    }
+    out
+}
+
 fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
     for tpl in &rec.inflection_templates {
         if matches!(
@@ -1635,14 +1718,20 @@ fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
             continue;
         }
         let expected_count = match tpl.name.as_str() {
-            "gem-conj-st" | "gem-conj-st-j" | "non-conj-strong" => 4,
-            "gem-conj-pp" => 3,
+            "gem-conj-st" | "gem-conj-st-j" | "non-conj-strong" | "got-conj-st" => 4,
+            "gem-conj-pp" | "got-conj-pp" => 3,
             _ => continue,
         };
         let mut slots = Vec::with_capacity(expected_count);
         let mut present = 0usize;
         for idx in 1..=expected_count {
-            let val = template_arg(tpl, &idx.to_string()).map(str::to_owned);
+            let val = template_arg(tpl, &idx.to_string()).map(|s| {
+                if tpl.name.starts_with("got-") {
+                    gothic::transliterate(s.trim_start_matches('*'))
+                } else {
+                    s.to_owned()
+                }
+            });
             if val.is_some() {
                 present += 1;
             }

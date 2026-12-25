@@ -23,6 +23,7 @@ granit-parser = "3.1"
 jsonschema = { version = "0.66", default-features = false }
 minisign-verify = "0.3"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+quick-xml = { version = "0.38", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -33,7 +34,7 @@ thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
 wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "03bf5bcd6c8b98a78744ce6176645cda09a902a7" } # GOTHIC-STAGE-DEP
-wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "492c32ec4a2ee0829ecc0a4ae33b08d2437064ed" } # OLD-NORSE-STAGE-DEP
+wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "28dd919a43efe87dd47e70a1288b85f9009abac2" } # GOTHIC-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]

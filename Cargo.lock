@@ -693,6 +693,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.38.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1216,6 +1225,7 @@ dependencies = [
  "granit-parser",
  "jsonschema",
  "postcard",
+ "quick-xml",
  "rusqlite",
  "serde",
  "serde-saphyr",
@@ -1233,7 +1243,7 @@ dependencies = [
 [[package]]
 name = "wurda-morphology"
 version = "0.2.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=492c32ec4a2ee0829ecc0a4ae33b08d2437064ed#492c32ec4a2ee0829ecc0a4ae33b08d2437064ed"
+source = "git+https://github.com/andskur/wurda-morphology?rev=28dd919a43efe87dd47e70a1288b85f9009abac2#28dd919a43efe87dd47e70a1288b85f9009abac2"
 dependencies = [
  "postcard",
  "serde",
