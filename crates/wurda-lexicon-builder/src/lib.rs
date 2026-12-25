@@ -13,6 +13,7 @@ pub mod import;
 pub mod name_elements;
 pub mod pack_writer;
 pub mod report;
+pub mod runic_spellings;
 #[cfg(feature = "test-signing")]
 pub mod signing;
 pub mod zoega;
@@ -58,7 +59,11 @@ pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+    RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+};
+pub use runic_spellings::{
+    RunicSpellingAuditEntry, RunicSpellingReport, contains_runic, extract_runic_spelling_targets,
+    fold_runic_spelling_entries, is_rune_or_sign_lemma,
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};

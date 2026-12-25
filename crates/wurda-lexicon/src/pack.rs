@@ -20,8 +20,9 @@ use crate::codec::{
 };
 use crate::error::PackError;
 use crate::extensions::{
-    CrossLinksSection, EntryMetaRecord, EntryMetaSection, decode_cross_links_section,
-    decode_entry_meta_section,
+    CrossLinksSection, EntryMetaRecord, EntryMetaSection, RunicSpellingEntry,
+    RunicSpellingsSection, decode_cross_links_section, decode_entry_meta_section,
+    decode_runic_spellings_section,
 };
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -117,6 +118,7 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
+    runic_spellings: RunicSpellingsSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -280,6 +282,16 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let runic_spellings = known[(SectionKind::RunicSpellings.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::RunicSpellings.as_u32())?;
+                decode_runic_spellings_section(span.as_ref(), entries.count, sources.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, flags) = take(kind)?;
             let span = read_section_span(range, flags, kind.as_u32())?;
@@ -317,6 +329,7 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
+                runic_spellings,
                 redirects,
                 reviews,
                 fst_id,
@@ -898,6 +911,23 @@ impl Pack {
             .collect()
     }
 
+    /// Returns Wiktionary runic spellings attached to `entry_idx` from section `21`.
+    pub fn runic_spellings(&self, entry_idx: u32) -> &[RunicSpellingEntry] {
+        let recs = &self.inner.runic_spellings.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| recs[i].spellings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns Wiktionary runic spellings attached to entry ID `id` (following redirects).
+    pub fn runic_spellings_for_id(&self, id: &str) -> &[RunicSpellingEntry] {
+        match self.resolve_lookup_index(id) {
+            Ok(idx) => self.runic_spellings(idx),
+            Err(_) => &[],
+        }
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -1349,7 +1379,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 20],
+    known: [Option<(Range<usize>, u32)>; 21],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1357,7 +1387,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 20] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; 21] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
