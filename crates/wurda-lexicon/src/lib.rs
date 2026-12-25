@@ -18,6 +18,7 @@ pub mod pack;
 #[doc(hidden)]
 pub mod record_codec;
 pub mod search;
+pub mod text_forms;
 
 pub use blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 pub use error::PackError;
@@ -59,6 +60,10 @@ pub use pack::{
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MatchKind, SearchHit, SearchMode, SearchQuery,
     SearchResults,
+};
+pub use text_forms::{
+    TextFormRow, TextFormsRecord, TextFormsSection, TextSource, decode_text_forms_section,
+    encode_text_forms_section,
 };
 
 /// Returns the crate version string.

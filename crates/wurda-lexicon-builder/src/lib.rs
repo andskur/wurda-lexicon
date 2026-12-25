@@ -15,6 +15,7 @@ pub mod pack_writer;
 pub mod report;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod word_list;
 pub mod zoega;
 
 pub use build::{
@@ -62,6 +63,10 @@ pub use pack_writer::{
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
+pub use word_list::{
+    WordListConfig, WordListError, WordListOutput, WordListReport, WordListRequest,
+    build_word_list_pack, read_word_list_config,
+};
 pub use zoega::{
     CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256,
     ZOEGA_DICT_ENDINGS_LOCATOR, ZOEGA_WORK_ID, ZoegaError, ZoegaFormPointer, ZoegaOcrFix,

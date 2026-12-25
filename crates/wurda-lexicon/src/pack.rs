@@ -35,6 +35,7 @@ use crate::names::{NameElementsData, decode_name_elements_section};
 use crate::record_codec::{
     decode_entry_record, decode_etym_node, decode_etym_record, decode_forms_record,
 };
+use crate::text_forms::{TextFormsRecord, TextFormsSection, decode_text_forms_section};
 
 /// Sentinel `secondary` posting value indicating a lemma-level rune key.
 pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
@@ -117,6 +118,7 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
+    text_forms: TextFormsSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -280,6 +282,16 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let text_forms = known[(SectionKind::TextForms.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::TextForms.as_u32())?;
+                decode_text_forms_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, flags) = take(kind)?;
             let span = read_section_span(range, flags, kind.as_u32())?;
@@ -317,6 +329,7 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
+                text_forms,
                 redirects,
                 reviews,
                 fst_id,
@@ -898,6 +911,23 @@ impl Pack {
             .collect()
     }
 
+    /// Returns the optional word forms with their places in texts from section `22`.
+    pub fn text_forms(&self) -> Option<&TextFormsSection> {
+        (!self.inner.text_forms.records.is_empty()).then_some(&self.inner.text_forms)
+    }
+
+    /// Returns the text evidence of the entry `id` from section `22`, if present.
+    pub fn text_forms_for(&self, id: &str) -> Option<&TextFormsRecord> {
+        let recs = &self.inner.text_forms.records;
+        if recs.is_empty() {
+            return None;
+        }
+        let entry_idx = self.resolve_lookup_index(id).ok()?;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| &recs[i])
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -1346,10 +1376,13 @@ impl EtymologyView {
     }
 }
 
+/// Highest known section kind number, used to index sections by kind.
+const KNOWN_SECTION_SLOTS: usize = SectionKind::TextForms.as_u32() as usize;
+
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 20],
+    known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1357,7 +1390,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 20] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;

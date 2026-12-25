@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wurda.org/schemas/word-list.schema.json",
+  "title": "Wurda Lexicon Word List Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "language",
+    "related_language",
+    "words",
+    "words_sha256",
+    "work",
+    "licence",
+    "attribution",
+    "min_sdk",
+    "texts",
+    "sources",
+    "runes"
+  ],
+  "properties": {
+    "language": {
+      "type": "string",
+      "pattern": "^[a-z]{2,3}(-[a-zA-Z0-9]{2,8})*$"
+    },
+    "related_language": {
+      "type": "string",
+      "pattern": "^[a-z]{2,3}(-[a-zA-Z0-9]{2,8})*$"
+    },
+    "words": {
+      "type": "string",
+      "pattern": "^[^/\\\\]+\\.jsonl$"
+    },
+    "words_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "work": {
+      "type": "string",
+      "minLength": 1
+    },
+    "licence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attribution": {
+      "type": "string",
+      "minLength": 1
+    },
+    "min_sdk": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "texts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "id",
+          "name",
+          "description"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "licence",
+          "url",
+          "attribution"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "licence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "attribution": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "runes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pairing",
+        "without_rule",
+        "spelling"
+      ],
+      "properties": {
+        "pairing": {
+          "type": "string",
+          "minLength": 1
+        },
+        "without_rule": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "spelling": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "from",
+              "to",
+              "source"
+            ],
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1
+              },
+              "before_consonant": {
+                "type": "boolean"
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
