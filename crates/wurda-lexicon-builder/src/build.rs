@@ -419,6 +419,7 @@ pub fn run_build_with_options(
         table_reader: lang_cfg.table_reader,
         head_gender: lang_cfg.head_gender,
         plus_etymology_templates: lang_cfg.plus_etymology_templates,
+        etymon_templates: lang_cfg.etymon_templates,
         headword: lang_cfg.headword,
         search_spellings: lang_cfg.search_spellings,
     };

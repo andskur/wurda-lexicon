@@ -52,6 +52,8 @@ pub struct ImportOptions {
     pub head_gender: bool,
     /// When `true`, `{{inh+}}` and `{{der+}}` create etymology links.
     pub plus_etymology_templates: bool,
+    /// When `true`, `{{etymon}}` creates etymology links.
+    pub etymon_templates: bool,
     /// Where the headword of a record comes from.
     pub headword: HeadwordSource,
     /// When `true`, alternative spellings are collected for the search.
@@ -2582,6 +2584,21 @@ fn map_etymology(
             continue;
         }
 
+        if tpl.name == "etymon" && options.etymon_templates {
+            for (relation, lang, term) in etymon_parents(tpl) {
+                links.push(EtymologyLinkInput {
+                    relation,
+                    lang: lang.to_owned(),
+                    term: Some(term.to_owned()),
+                    gloss: None,
+                    target_id: None,
+                    source: source.clone(),
+                    review: review.clone(),
+                });
+            }
+            continue;
+        }
+
         let (relation, lang, term, gloss_arg4) = match tpl.name.as_str() {
             "inh" => (
                 EtymologyRelation::Inherited,
@@ -2651,6 +2668,10 @@ fn map_etymology(
         });
     }
 
+    if options.etymon_templates {
+        drop_repeated_links(&mut links);
+    }
+
     let mut descendants = Vec::new();
     for d in &rec.descendants {
         collect_descendants(d, source, review, &mut descendants);
@@ -2658,12 +2679,84 @@ fn map_etymology(
 
     (
         EtymologyInput {
-            text: rec.etymology_text.clone(),
+            text: if options.etymon_templates {
+                rec.etymology_text
+                    .as_deref()
+                    .and_then(|text| without_etymology_tree(text, &rec.word))
+                    .map(str::to_owned)
+            } else {
+                rec.etymology_text.clone()
+            },
             links,
             descendants,
         },
         skipped_non_cognates,
     )
+}
+
+/// Parents in `{{etymon|got|:inh|gem-pro:*gebaną<id:to give>}}`. A keyword applies to every
+/// argument up to the next keyword. Affixes and other keywords name no parent in another language.
+fn etymon_parents(tpl: &RawTemplate) -> Vec<(EtymologyRelation, &str, &str)> {
+    let mut parents = Vec::new();
+    let mut relation = None;
+    for value in (2..).map_while(|n: usize| template_arg(tpl, &n.to_string())) {
+        if let Some(keyword) = value.strip_prefix(':') {
+            relation = match keyword {
+                "inh" => Some(EtymologyRelation::Inherited),
+                "der" => Some(EtymologyRelation::Derived),
+                "bor" => Some(EtymologyRelation::Borrowed),
+                _ => None,
+            };
+            continue;
+        }
+        let bare = value.split('<').next().unwrap_or(value);
+        if let (Some(relation), Some((lang, term))) = (relation, bare.split_once(':'))
+            && !term.trim().is_empty()
+        {
+            parents.push((relation, lang.trim(), term.trim()));
+        }
+    }
+    parents
+}
+
+/// Leaves out the drawn tree that `{{etymon|tree=1}}` puts before the prose. Its lines lose their
+/// indents in the extract, and the last one names the page itself. `None` when nothing else is left.
+fn without_etymology_tree<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let Some(tree) = text.strip_prefix("Etymology tree\n") else {
+        return Some(text);
+    };
+    let mut start = 0;
+    for line in tree.split_inclusive('\n') {
+        start += line.len();
+        let names_page = line
+            .trim_end()
+            .strip_suffix(word)
+            .is_some_and(|before| before.ends_with(' '));
+        if names_page {
+            return Some(tree[start..].trim()).filter(|prose| !prose.is_empty());
+        }
+    }
+    Some(text)
+}
+
+/// Keeps the first link to a word. A page often names the same parent in `{{etymon}}` and in
+/// `{{inh}}`, and it can hold `{{etymon}}` twice. A later link with a gloss fills in a missing one.
+fn drop_repeated_links(links: &mut Vec<EtymologyLinkInput>) {
+    let mut kept: Vec<EtymologyLinkInput> = Vec::with_capacity(links.len());
+    for link in links.drain(..) {
+        let same = kept
+            .iter_mut()
+            .find(|k| k.relation == link.relation && k.lang == link.lang && k.term == link.term);
+        match same {
+            Some(first) if link.term.is_some() => {
+                if first.gloss.is_none() {
+                    first.gloss = link.gloss;
+                }
+            }
+            _ => kept.push(link),
+        }
+    }
+    *links = kept;
 }
 
 fn collect_descendants(
