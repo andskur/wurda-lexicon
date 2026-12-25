@@ -20,8 +20,9 @@ use crate::codec::{
 };
 use crate::error::PackError;
 use crate::extensions::{
-    CrossLinksSection, EntryMetaRecord, EntryMetaSection, decode_cross_links_section,
-    decode_entry_meta_section,
+    CrossLinksSection, EntryExtrasSection, EntryMetaRecord, EntryMetaSection, FormVerses,
+    TextAttestation, decode_cross_links_section, decode_entry_extras_section,
+    decode_entry_meta_section, text_form_key,
 };
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -117,6 +118,7 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
+    entry_extras: EntryExtrasSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -280,6 +282,16 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let entry_extras = known[(SectionKind::EntryExtras.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::EntryExtras.as_u32())?;
+                decode_entry_extras_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, flags) = take(kind)?;
             let span = read_section_span(range, flags, kind.as_u32())?;
@@ -317,6 +329,7 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
+                entry_extras,
                 redirects,
                 reviews,
                 fst_id,
@@ -898,6 +911,29 @@ impl Pack {
             .collect()
     }
 
+    /// Returns the other spellings of entry `entry_idx` that find it in a search (section `21`).
+    pub fn other_spellings(&self, entry_idx: u32) -> &[String] {
+        let recs = &self.inner.entry_extras.spellings;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .map_or(&[], |i| recs[i].spellings.as_slice())
+    }
+
+    /// Returns the text whose verses attest forms in this pack, if it carries one (section `21`).
+    pub fn text_attestation(&self) -> Option<&TextAttestation> {
+        self.inner.entry_extras.text.as_ref()
+    }
+
+    /// Returns the verses where a word spelled like `form` occurs. Vowel length and capitals are
+    /// ignored, because the text does not write them.
+    pub fn verses_of_form(&self, form: &str) -> Option<&FormVerses> {
+        let text = self.inner.entry_extras.text.as_ref()?;
+        let key = text_form_key(form);
+        text.forms
+            .binary_search_by(|f| f.key.as_str().cmp(&key))
+            .ok()
+            .map(|i| &text.forms[i])
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -1349,7 +1385,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 20],
+    known: [Option<(Range<usize>, u32)>; 21],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1357,7 +1393,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 20] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; 21] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
