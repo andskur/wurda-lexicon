@@ -32,7 +32,7 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "415e57227bd2fb540781ae3afded828ee03eca69" } # OLD-NORSE-STAGE-DEP
+wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "e25427bdb82e5b26a550f90e9f8266e9d142a936" } # OLD-NORSE-STAGE-DEP
 wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "492c32ec4a2ee0829ecc0a4ae33b08d2437064ed" } # OLD-NORSE-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
