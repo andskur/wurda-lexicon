@@ -171,6 +171,10 @@ pub struct LanguageConfig {
     /// `{{inh}}` and `{{der}}`.
     #[serde(default)]
     pub plus_etymology_templates: bool,
+    /// When `true`, the `{{etymon}}` template creates links for what a word is inherited, derived
+    /// or borrowed from.
+    #[serde(default)]
+    pub etymon_templates: bool,
     /// Single-character replacements applied before a lemma or form is spelled by Alphabet
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]

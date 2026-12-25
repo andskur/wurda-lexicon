@@ -8,8 +8,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use wurda_lexicon::{
-    EntryExtrasSection, EntrySpellings, FormVerses, Pack, Pos, ReviewStatus, SearchMode,
-    SearchQuery, TextAttestation, VerseRef, text_form_key,
+    EntryExtrasSection, EntrySpellings, EtymologyRelation, FormVerses, Pack, Pos, ReviewStatus,
+    SearchMode, SearchQuery, TextAttestation, VerseRef, text_form_key,
 };
 use wurda_lexicon_builder::extract::HeadwordSource;
 use wurda_lexicon_builder::import::{ImportReport, ImportedEntry};
@@ -33,6 +33,7 @@ fn gothic() -> ImportReport {
         head_gender: true,
         headword: HeadwordSource::Romanization,
         search_spellings: true,
+        etymon_templates: true,
         ..ImportOptions::default()
     };
     let fixture = include_str!("fixtures/got.jsonl");
@@ -121,6 +122,18 @@ fn listed_forms_go_to_their_word_unless_the_table_has_them() {
     assert!(!report.listed_forms.contains_key(&at("wulfs")));
     // The reflexive pronoun has no headword page, so its forms are entries.
     assert_eq!(entry(&report, "sik").key.page, "𐍃𐌹𐌺");
+}
+
+#[test]
+fn the_etymon_template_names_the_parent_once() {
+    let report = gothic();
+    let links = &entry(&report, "giban").entry.etymology.links;
+    let parents: Vec<_> = links
+        .iter()
+        .filter(|l| l.lang == "gem-pro")
+        .map(|l| (l.relation, l.term.as_deref()))
+        .collect();
+    assert_eq!(parents, [(EtymologyRelation::Inherited, Some("*gebaną"))]);
 }
 
 #[test]
