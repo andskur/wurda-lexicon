@@ -6,7 +6,7 @@ use fst::{IntoStreamer, Streamer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::PackError;
-use crate::format::{MAX_QUERY_CHARS, fold_term};
+use crate::format::{MAX_QUERY_CHARS, SectionKind, fold_term};
 use crate::model::EntryRef;
 use crate::pack::Pack;
 
@@ -473,8 +473,12 @@ fn search_headwords(
     Ok(prefix_truncated || typo_truncated)
 }
 
-fn is_non_pack(pack: &Pack) -> bool {
-    pack.meta().languages.iter().any(|l| l == "non")
+/// Returns `true` when the pack carries `ENTRY_META`, which the builder writes for languages whose
+/// words are attested by a dictionary. Their inflected forms rank above gloss matches.
+fn forms_rank_first(pack: &Pack) -> bool {
+    pack.sections()
+        .iter()
+        .any(|s| s.kind == Some(SectionKind::EntryMeta))
 }
 
 fn search_forms(
@@ -486,8 +490,8 @@ fn search_forms(
     if folded.is_empty() {
         return Ok(());
     }
-    let non_pack = is_non_pack(pack);
-    let (form_score, form_rank) = if non_pack { (920, 1) } else { (550, 5) };
+    let forms_first = forms_rank_first(pack);
+    let (form_score, form_rank) = if forms_first { (920, 1) } else { (550, 5) };
     if let Some(offset) = pack.fst_form().get(&folded) {
         for p in pack.read_postings_result(offset)? {
             let forms_view = pack.forms_by_index_result(p.entry_idx)?;
@@ -508,7 +512,7 @@ fn search_forms(
             );
         }
     }
-    if non_pack {
+    if forms_first {
         for hit in pack.by_compound_form(raw_query) {
             if let crate::model::HitKind::Form { slot, .. } = hit.kind
                 && let Ok(entry_idx) = pack.resolve_lookup_index(&hit.entry.id)
@@ -604,19 +608,17 @@ fn search_glosses(
             continue;
         };
 
-        let non_pack = is_non_pack(pack);
         let mut best_for_sense: Option<(u32, u8, String)> = None;
         for gloss in &sense.glosses {
             let full_gloss = pack.string_result(gloss.text)?;
             let trimmed_gloss = full_gloss.trim();
-            let is_zoega_gloss = non_pack
-                && pack.source(gloss.source).ok().is_some_and(|s| {
-                    matches!(
-                        s,
-                        crate::model::SourceRef::Work(w)
-                            if pack.string(w.work).as_deref() == Some("zoega-1910")
-                    )
-                });
+            let is_zoega_gloss = pack.source(gloss.source).ok().is_some_and(|s| {
+                matches!(
+                    s,
+                    crate::model::SourceRef::Work(w)
+                        if pack.string(w.work).as_deref() == Some("zoega-1910")
+                )
+            });
             if trimmed_gloss.to_lowercase() == lowered_query
                 || is_stemmed_exact_gloss(trimmed_gloss, &raw_query_stem_sets)
             {

@@ -125,6 +125,32 @@ pub struct LanguageConfig {
     /// Optional map from Wiktionary inflection template name to Morphology class ID.
     #[serde(default)]
     pub template_classes: BTreeMap<String, String>,
+    /// Reader that turns this language's Wiktionary inflection templates and tables into
+    /// Morphology classes, overrides, and form rows.
+    #[serde(default)]
+    pub table_reader: TableReader,
+    /// When `true`, the generic `{{head}}` template supplies noun gender in arg `g`.
+    #[serde(default)]
+    pub head_gender: bool,
+    /// When `true`, the `{{inh+}}` and `{{der+}}` etymology templates create links like
+    /// `{{inh}}` and `{{der}}`.
+    #[serde(default)]
+    pub plus_etymology_templates: bool,
+    /// Single-character replacements applied before a lemma or form is spelled by Alphabet
+    /// (for example `{ "ā" = "á" }`). Stored text is never changed.
+    #[serde(default)]
+    pub spelling_replacements: BTreeMap<char, String>,
+}
+
+/// Wiktionary table reader selected by `table_reader` in `config/<lang>.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TableReader {
+    /// Reads Proto-Germanic (`gem-*`) templates and tables by their Wiktextract tags.
+    #[default]
+    ProtoGermanic,
+    /// Reads Old Norse (`non-*`) templates and tables.
+    OldNorse,
 }
 
 /// `[release]` section from `config/build.toml`.

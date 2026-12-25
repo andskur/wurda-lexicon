@@ -8,7 +8,7 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, OverrideKind, Pos, ReviewStatus};
 
-use crate::extract::{LineReadError, MAX_JSONL_LINE_BYTES, read_bounded_line};
+use crate::extract::{LineReadError, MAX_JSONL_LINE_BYTES, TableReader, read_bounded_line};
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
     GlossInput, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput,
@@ -40,6 +40,12 @@ pub struct ImportOptions {
     pub head_templates: Vec<String>,
     /// Explicit mapping from Wiktionary inflection template name to Morphology class ID.
     pub template_classes: BTreeMap<String, String>,
+    /// Reader for this language's inflection templates and tables.
+    pub table_reader: TableReader,
+    /// When `true`, the generic `{{head}}` template supplies noun gender in arg `g`.
+    pub head_gender: bool,
+    /// When `true`, `{{inh+}}` and `{{der+}}` create etymology links.
+    pub plus_etymology_templates: bool,
 }
 
 /// Composite key used to match Wiktextract records to stable IDs.
@@ -359,7 +365,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
         }
 
         if options.skip_form_of && is_form_of_record(&rec) {
-            if config.lang_code == "non" && rec.pos == "adj" {
+            if options.table_reader == TableReader::OldNorse && rec.pos == "adj" {
                 let form_nfc: String = rec.word.trim().nfc().collect();
                 if !form_nfc.is_empty() {
                     for s in &rec.senses {
@@ -509,8 +515,12 @@ fn map_record(
         review: review.clone(),
     });
 
-    let overrides =
-        extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review);
+    let overrides = match options.table_reader {
+        TableReader::ProtoGermanic => Vec::new(),
+        TableReader::OldNorse => {
+            extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review)
+        }
+    };
 
     let (stem_vals, stem_warning) = extract_stems(rec);
     let stems = stem_vals.map(|s| FactInput {
@@ -544,18 +554,18 @@ fn map_record(
         defective_slots,
         is_defective_table,
         skipped_cells,
-    } = if rec.lang_code == "non" {
-        map_non_wiktionary_forms(rec, &lemma, pos)
-    } else {
-        NonWiktionaryForms {
+    } = match options.table_reader {
+        TableReader::OldNorse => map_non_wiktionary_forms(rec, &lemma, pos),
+        TableReader::ProtoGermanic => NonWiktionaryForms {
             primary: map_wiktionary_forms(rec, pos),
             extra: Vec::new(),
             defective_slots: Vec::new(),
             is_defective_table: false,
             skipped_cells: Vec::new(),
-        }
+        },
     };
-    let (etymology, skipped_non_cognates) = map_etymology(rec, &config.lang_code, &source, &review);
+    let (etymology, skipped_non_cognates) =
+        map_etymology(rec, &config.lang_code, options, &source, &review);
 
     let entry = EntryInput {
         id: String::new(),
@@ -666,7 +676,7 @@ fn extract_gender(rec: &RawRecord, pos: Pos, options: &ImportOptions) -> Option<
                     "gem-noun" | "gem-proper noun" | "non-noun" | "non-proper noun" | "non-prop"
                 )) {
             template_arg(tpl, "1")
-        } else if tpl.name == "head" && rec.lang_code != "gem-pro" {
+        } else if tpl.name == "head" && options.head_gender {
             template_arg(tpl, "g")
         } else {
             None
@@ -724,7 +734,7 @@ fn map_class(
     }
 
     if templates.is_empty() && class_tags.is_empty() {
-        if pos == Pos::Adj && rec.lang_code == "non" {
+        if pos == Pos::Adj && options.table_reader == TableReader::OldNorse {
             let has_non_adj = rec.head_templates.iter().any(|t| t.name == "non-adj");
             if has_non_adj {
                 return map_non_adj_class(&rec.word);
@@ -739,14 +749,14 @@ fn map_class(
 
     match pos {
         Pos::Noun | Pos::Propn => {
-            if rec.lang_code == "non" {
+            if options.table_reader == TableReader::OldNorse {
                 map_non_noun_class(&rec.word, &templates)
             } else {
                 map_noun_class(&templates, &class_tags, gender)
             }
         }
         Pos::Adj | Pos::Det | Pos::Num => {
-            let (class_id, unmapped) = if rec.lang_code == "non" {
+            let (class_id, unmapped) = if options.table_reader == TableReader::OldNorse {
                 if pos == Pos::Adj
                     && (rec.head_templates.iter().any(|t| t.name == "non-adj")
                         || templates.contains("non-decl-cell"))
@@ -765,7 +775,7 @@ fn map_class(
             }
         }
         Pos::Verb => {
-            let (class_id, unmapped) = if rec.lang_code == "non" {
+            let (class_id, unmapped) = if options.table_reader == TableReader::OldNorse {
                 map_non_verb_class(rec, &templates)
             } else {
                 map_verb_class(rec, &templates)
@@ -1138,9 +1148,6 @@ fn extract_non_overrides(
     source: &SourceInput,
     review: &ReviewInput,
 ) -> Vec<FormOverrideInput> {
-    if rec.lang_code != "non" {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     match (pos, class_id) {
         (Pos::Noun | Pos::Propn, Some("noun.c1.m" | "noun.c2.m" | "noun.r.m" | "noun.r.f")) => {
@@ -2111,6 +2118,7 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
 fn map_etymology(
     rec: &RawRecord,
     entry_lang: &str,
+    options: &ImportOptions,
     source: &SourceInput,
     review: &ReviewInput,
 ) -> (EtymologyInput, usize) {
@@ -2162,7 +2170,7 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
-            "inh+" if entry_lang != "gem-pro" => (
+            "inh+" if options.plus_etymology_templates => (
                 EtymologyRelation::Inherited,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")
@@ -2178,7 +2186,7 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
-            "der+" if entry_lang != "gem-pro" => (
+            "der+" if options.plus_etymology_templates => (
                 EtymologyRelation::Derived,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")

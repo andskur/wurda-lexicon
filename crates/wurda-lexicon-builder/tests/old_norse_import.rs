@@ -9,28 +9,31 @@ use wurda_lexicon::{
     CrossLinkBucket, CrossLinksSection, EntryMetaRecord, EntryMetaSection, OverrideKind, Pack,
     SectionKind, fold_term,
 };
-use wurda_lexicon_builder::ids::{lemma_slug_for_lang, lemma_slug_with_replacements};
+use wurda_lexicon_builder::ids::lemma_slug_with_replacements;
 use wurda_lexicon_builder::import::is_runic_headword;
 use wurda_lexicon_builder::{
-    ImportConfig, ImportOptions, PackWriter, import_jsonl_with_options, lemma_slug,
+    ImportConfig, ImportOptions, PackWriter, TableReader, import_jsonl_with_options, lemma_slug,
 };
 
 #[test]
 fn old_norse_slugs_and_folding_preserve_proto_germanic() {
-    assert_eq!(lemma_slug_for_lang("non", "ulfr"), "ulfr");
-    assert_eq!(lemma_slug_for_lang("non", "úlfr"), "ulfr");
-    assert_eq!(lemma_slug_for_lang("non", "sverð"), "sverd");
-    assert_eq!(lemma_slug_for_lang("non", "maðr"), "madr");
-    assert_eq!(lemma_slug_for_lang("non", "dœma"), "doema");
-    assert_eq!(lemma_slug_for_lang("non", "øx"), "oex");
-    assert_eq!(lemma_slug_for_lang("non", "lǫnd"), "lond");
-    assert_eq!(lemma_slug_for_lang("non", "góðr"), "godr");
-    assert_eq!(lemma_slug_for_lang("non", "þórr"), "thorr");
+    let repls = [("ð", "d"), ("ø", "oe"), ("œ", "oe"), ("ǫ", "o")]
+        .map(|(from, to)| (from.to_owned(), to.to_owned()))
+        .into();
+    let non_slug = |lemma: &str| lemma_slug_with_replacements(lemma, &repls);
+    assert_eq!(non_slug("ulfr"), "ulfr");
+    assert_eq!(non_slug("úlfr"), "ulfr");
+    assert_eq!(non_slug("sverð"), "sverd");
+    assert_eq!(non_slug("maðr"), "madr");
+    assert_eq!(non_slug("dœma"), "doema");
+    assert_eq!(non_slug("øx"), "oex");
+    assert_eq!(non_slug("lǫnd"), "lond");
+    assert_eq!(non_slug("góðr"), "godr");
+    assert_eq!(non_slug("þórr"), "thorr");
 
     // Proto-Germanic slugging stays unchanged.
     assert_eq!(lemma_slug("*swerdą"), "swerda");
-    assert_eq!(lemma_slug_for_lang("gem-pro", "*swerdą"), "swerda");
-    assert_eq!(lemma_slug_for_lang("gem-pro", "*þurisaz"), "thurisaz");
+    assert_eq!(lemma_slug("*þurisaz"), "thurisaz");
 
     // Search folding handles Old Norse accents, eth, thorn, and ö/ǫ.
     assert_eq!(fold_term("úlfr"), fold_term("ulfr"));
@@ -56,6 +59,9 @@ fn old_norse_wiktionary_import_skips_form_of_and_detects_runes() {
     let opts = ImportOptions {
         skip_form_of: true,
         head_templates: vec!["non-noun".to_owned()],
+        table_reader: TableReader::OldNorse,
+        head_gender: true,
+        plus_etymology_templates: true,
         ..ImportOptions::default()
     };
     let report =
@@ -230,6 +236,9 @@ fn old_norse_overrides_for_madr_godr_bera_and_config_slugs() {
     let opts = ImportOptions {
         skip_form_of: true,
         head_templates: vec!["non-noun".to_owned()],
+        table_reader: TableReader::OldNorse,
+        head_gender: true,
+        plus_etymology_templates: true,
         ..ImportOptions::default()
     };
     let report =
@@ -353,6 +362,9 @@ fn old_norse_part_a_multi_table_template_bugs_and_adj_order() {
     let opts = ImportOptions {
         skip_form_of: true,
         head_templates: vec!["non-noun".to_owned()],
+        table_reader: TableReader::OldNorse,
+        head_gender: true,
+        plus_etymology_templates: true,
         ..ImportOptions::default()
     };
     let report =
@@ -438,6 +450,9 @@ fn old_norse_adj_non_decl_cell_block_is_not_skipped_as_noun_table() {
     let opts = ImportOptions {
         skip_form_of: true,
         head_templates: vec!["non-noun".to_owned()],
+        table_reader: TableReader::OldNorse,
+        head_gender: true,
+        plus_etymology_templates: true,
         ..ImportOptions::default()
     };
     let report =
@@ -484,6 +499,9 @@ fn old_norse_merges_multiple_tables_for_nouns_and_verbs() {
     let opts = ImportOptions {
         skip_form_of: true,
         head_templates: vec!["non-noun".to_owned()],
+        table_reader: TableReader::OldNorse,
+        head_gender: true,
+        plus_etymology_templates: true,
         ..ImportOptions::default()
     };
     let report =

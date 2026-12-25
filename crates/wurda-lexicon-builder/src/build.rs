@@ -392,6 +392,9 @@ pub fn run_build_with_options(
         skip_form_of: lang_cfg.skip_form_of,
         head_templates: lang_cfg.head_templates.clone(),
         template_classes: lang_cfg.template_classes.clone(),
+        table_reader: lang_cfg.table_reader,
+        head_gender: lang_cfg.head_gender,
+        plus_etymology_templates: lang_cfg.plus_etymology_templates,
     };
     let import_report =
         stream_verify_and_import(&config, req.extract_path, req.language, &import_opts)?;
@@ -773,6 +776,7 @@ pub fn run_build_with_options(
         alphabet,
         &lang_cfg.pairings,
         lang_cfg.shared_rune_key_family.as_deref(),
+        &lang_cfg.spelling_replacements,
         &runic_texts,
         &mut report,
     )?;
@@ -2393,6 +2397,7 @@ fn spell_entries_and_forms(
     alphabet: &Alphabet,
     pairings: &[String],
     shared_family: Option<&str>,
+    replacements: &BTreeMap<char, String>,
     runic_texts: &BTreeMap<(String, String), String>,
     report: &mut BuildReport,
 ) -> Result<
@@ -2445,11 +2450,7 @@ fn spell_entries_and_forms(
             .get(&(entry.id.clone(), entry.lemma.clone()))
             .map(String::as_str)
             .unwrap_or(entry.lemma.as_str());
-        let lemma_norm = if entry.lang == "non" {
-            normalize_non_for_runic_spelling(lemma_raw)
-        } else {
-            std::borrow::Cow::Borrowed(lemma_raw)
-        };
+        let lemma_norm = apply_spelling_replacements(lemma_raw, replacements);
         let lemma_spelling_input = lemma_norm.as_ref();
         let mut entry_keys = BTreeSet::new();
         let mut per_entry_info = Vec::with_capacity(pairings.len());
@@ -2490,11 +2491,7 @@ fn spell_entries_and_forms(
                 .get(&(entry.id.clone(), form.form.clone()))
                 .map(String::as_str)
                 .unwrap_or(form.form.as_str());
-            let norm_input = if entry.lang == "non" {
-                normalize_non_for_runic_spelling(raw_input)
-            } else {
-                std::borrow::Cow::Borrowed(raw_input)
-            };
+            let norm_input = apply_spelling_replacements(raw_input, replacements);
             let spelling_input = norm_input.as_ref();
             let mut form_keys = BTreeSet::new();
             for pairing_id in pairings {
@@ -2530,61 +2527,21 @@ fn spell_entries_and_forms(
     Ok((orthography_majors, entry_spellings))
 }
 
-/// Normalizes scholarly Old Norse diacritics used in some Wiktionary entries to standard
-/// normalized Old Norse solely for Younger Futhark runic spelling lookup (stored lemma/form text
-/// is never modified).
-///
-/// - Macrons mark vowel length, equivalent to normalized acute accents (`ā -> á`, `ē -> é`,
-///   `ī -> í`, `ō -> ó`, `ū -> ú`, `ȳ -> ý`; `ǣ -> æ` since `æ` is inherently long; Barnes 3rd ed.
-///   section 1.2).
-/// - `ę` / `Ę` (e-ogonek) denotes i-umlauted `a`, written with the same rune as `e` in Younger
-///   Futhark (Barnes 3rd ed. section 1.2).
-fn normalize_non_for_runic_spelling(text: &str) -> std::borrow::Cow<'_, str> {
-    let needs_norm = text.chars().any(|c| {
-        matches!(
-            c,
-            'ā' | 'ē'
-                | 'ī'
-                | 'ō'
-                | 'ū'
-                | 'ȳ'
-                | 'ǣ'
-                | 'ę'
-                | 'Ā'
-                | 'Ē'
-                | 'Ī'
-                | 'Ō'
-                | 'Ū'
-                | 'Ȳ'
-                | 'Ǣ'
-                | 'Ę'
-        )
-    });
-    if !needs_norm {
+/// Applies the language's `spelling_replacements` to the text handed to Alphabet. Stored lemma
+/// and form text is never modified.
+fn apply_spelling_replacements<'a>(
+    text: &'a str,
+    replacements: &BTreeMap<char, String>,
+) -> std::borrow::Cow<'a, str> {
+    if replacements.is_empty() || !text.chars().any(|c| replacements.contains_key(&c)) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        let mapped = match ch {
-            'ā' => 'á',
-            'ē' => 'é',
-            'ī' => 'í',
-            'ō' => 'ó',
-            'ū' => 'ú',
-            'ȳ' => 'ý',
-            'ǣ' => 'æ',
-            'ę' => 'e',
-            'Ā' => 'Á',
-            'Ē' => 'É',
-            'Ī' => 'Í',
-            'Ō' => 'Ó',
-            'Ū' => 'Ú',
-            'Ȳ' => 'Ý',
-            'Ǣ' => 'Æ',
-            'Ę' => 'E',
-            other => other,
-        };
-        out.push(mapped);
+        match replacements.get(&ch) {
+            Some(rep) => out.push_str(rep),
+            None => out.push(ch),
+        }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -3050,26 +3007,18 @@ mod part_a_tests {
     }
 
     #[test]
-    fn normalize_non_for_runic_spelling_maps_macrons_and_ogonek() {
-        assert_eq!(normalize_non_for_runic_spelling("brō").as_ref(), "bró");
-        assert_eq!(normalize_non_for_runic_spelling("diūʀ").as_ref(), "diúʀ");
-        assert_eq!(
-            normalize_non_for_runic_spelling("ávęxti").as_ref(),
-            "ávexti"
-        );
-        assert_eq!(
-            normalize_non_for_runic_spelling("Æilīfʀ").as_ref(),
-            "Æilífʀ"
-        );
-        assert_eq!(normalize_non_for_runic_spelling("ǣr").as_ref(), "ær");
-        assert_eq!(
-            normalize_non_for_runic_spelling("ĀĒĪŌŪȲǢĘ").as_ref(),
-            "ÁÉÍÓÚÝÆE"
-        );
+    fn spelling_replacements_change_only_listed_characters() {
+        let repls: BTreeMap<char, String> = [('ā', "á"), ('ō', "ó"), ('ǣ', "æ"), ('ę', "e")]
+            .map(|(from, to)| (from, to.to_owned()))
+            .into();
+        assert_eq!(apply_spelling_replacements("brō", &repls), "bró");
+        assert_eq!(apply_spelling_replacements("ávęxti", &repls), "ávexti");
+        assert_eq!(apply_spelling_replacements("ǣr", &repls), "ær");
         assert!(matches!(
-            normalize_non_for_runic_spelling("konungr"),
+            apply_spelling_replacements("konungr", &repls),
             std::borrow::Cow::Borrowed("konungr")
         ));
+        assert_eq!(apply_spelling_replacements("brō", &BTreeMap::new()), "brō");
     }
 
     #[test]
