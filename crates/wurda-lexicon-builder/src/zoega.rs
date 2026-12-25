@@ -270,12 +270,72 @@ pub fn has_compound_last_part_source(entry: &EntryInput) -> bool {
 type CompoundHeadKey = (String, Pos, Option<Gender>);
 type CompoundHeadCandidate = (String, Option<String>);
 
+/// Source-verified compound-split decisions where a longer known suffix and a shorter Wiktionary
+/// head both match. Each entry names the exact compound, the decision, and the lexical source.
+enum CompoundOverride {
+    /// Assign a verified Morphology class directly (for example `-stigr` compounds, citing Zoëga
+    /// 1910 `s.v. stigr` and Cleasby-Vigfússon 1874 `s.v. stigr`, never `tigr`).
+    DirectClass {
+        class: &'static str,
+        locator: &'static str,
+    },
+    /// Allow falling through to a shorter known Wiktionary head proven by Zoëga's gloss.
+    AllowShorterHead { shorter_norm: &'static str },
+}
+
+fn compound_split_override(norm_lemma: &str) -> Option<CompoundOverride> {
+    match norm_lemma {
+        // Zoëga (1910) s.v. stigr: "(-s, ar; pl. -ar, -ir, acc. -a, -u), m. path";
+        // Cleasby-Vigfússon (1874) s.v. stigr: "(also sounded stígr), m., gen. stigs, dat. stig; pl. stigar".
+        // All 10 compounds mean "path", not "tigr" (ten, decade).
+        "afstigr" | "flugstigr" | "gagnstigr" | "glapstigr" | "hjástigr" | "hlaupstigr"
+        | "launstigr" | "leynistigr" | "vástigr" | "þverstigr" => {
+            Some(CompoundOverride::DirectClass {
+                class: "noun.a.m",
+                locator: "1910 (s.v. stigr; noun.a.m per Zoega 1910 and Cleasby-Vigfusson 1874)",
+            })
+        }
+        // Zoëga (1910) glosses confirm the shorter headword in these 5 compounds:
+        "hofseiðr" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "eiðr", // "temple-oath", not seiðr (coalfish)
+        }),
+        "markland" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "land", // "forest-land", not kland (molestation)
+        }),
+        "þangatferð" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "ferð", // "a journey thither", not atferð
+        }),
+        "skipaleiga" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "leiga", // "hire of a ship", not aleiga
+        }),
+        "tilœskingarsonr" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "sonr", // "adopted son", not til + œskingarsonr
+        }),
+        // Longer heads are Zoëga compounds of the exact same base with identical class:
+        "erkibiskupsgarðr" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "garðr", // biskupsgarðr -> noun.a.m
+        }),
+        "kveldmáltíð" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "tíð", // máltíð -> noun.i.f
+        }),
+        "eldhúsdyrr" => Some(CompoundOverride::AllowShorterHead {
+            shorter_norm: "dyrr", // húsdyrr -> noun.c.f
+        }),
+        _ => None,
+    }
+}
+
 /// Assigns compound last-part table links to Zoëga-only nouns, verbs, and adjectives that lack
 /// dictionary endings, using verified Wiktionary base entries whose `forms` have already been
 /// populated.
 ///
 /// Forms are NOT materialized into the pack to keep pack size within the 5,000,000 B limit;
 /// runtime callers resolve them on demand via [`wurda_lexicon::Pack::resolve_compound_forms`].
+///
+/// Guards against false shorter splits: when a longer known word of the same POS and compatible
+/// gender (including `None`) also matches a valid prefix (including `-r`-stripped nominative
+/// stems), the loop does NOT silently fall through to a shorter suffix unless a source-verified
+/// decision in [`compound_split_override`] allows it.
 ///
 /// Measured on Wiktionary compounds (excluding [`EXCLUDED_COMPOUND_SUFFIXES`], minimum base
 /// length 3 chars, unique non-Zoëga-only head with matching POS and gender):
@@ -285,36 +345,62 @@ type CompoundHeadCandidate = (String, Option<String>);
 ///   92 cells total).
 pub fn assign_zoega_compound_tables(entries: &mut [EntryInput], stats: &mut ZoegaStats) {
     let mut known_first_parts: BTreeSet<String> = BTreeSet::new();
+    let mut known_first_parts_stem: BTreeSet<String> = BTreeSet::new();
+    for p in ["á", "í", "ó", "ú"] {
+        known_first_parts_stem.insert(p.to_owned());
+    }
     let mut heads: BTreeMap<CompoundHeadKey, Vec<CompoundHeadCandidate>> = BTreeMap::new();
+    type AnyHeadCandidate = (Option<Gender>, Option<String>);
+    let mut all_heads: BTreeMap<(String, Pos), Vec<AnyHeadCandidate>> = BTreeMap::new();
 
     for entry in entries.iter() {
         let norm = normalize_zoega_word(&entry.lemma);
         let stem = norm.trim_end_matches('-');
         if stem.chars().count() >= 2 {
             known_first_parts.insert(stem.to_owned());
+            known_first_parts_stem.insert(stem.to_owned());
+            if let Some(stripped) = stem.strip_suffix('r')
+                && stripped.chars().count() >= 2
+            {
+                known_first_parts_stem.insert(stripped.to_owned());
+            }
+            for (doubled, single) in [("nn", "n"), ("ll", "l"), ("ss", "s")] {
+                if let Some(stripped) = stem.strip_suffix(doubled)
+                    && stripped.chars().count() >= 1
+                {
+                    let mut single_stem = stripped.to_owned();
+                    single_stem.push_str(single);
+                    if single_stem.chars().count() >= 2 {
+                        known_first_parts_stem.insert(single_stem);
+                    }
+                }
+            }
         }
-        if !is_zoega_only(entry)
-            && !entry.forms.is_empty()
-            && matches!(entry.pos, Pos::Noun | Pos::Verb | Pos::Adj)
-        {
+        if matches!(entry.pos, Pos::Noun | Pos::Verb | Pos::Adj) {
             let gender = entry.gender.as_ref().map(|g| g.value);
             let cls = entry.class.as_ref().map(|c| c.value.clone());
-            heads
-                .entry((norm, entry.pos, gender))
+            all_heads
+                .entry((norm.clone(), entry.pos))
                 .or_default()
-                .push((entry.id.clone(), cls));
+                .push((gender, cls.clone()));
+            if !is_zoega_only(entry) && !entry.forms.is_empty() {
+                heads
+                    .entry((norm, entry.pos, gender))
+                    .or_default()
+                    .push((entry.id.clone(), cls));
+            }
         }
     }
 
-    let first_part_matches = |prefix: &str| -> bool {
+    let first_part_matches_in = |prefix: &str, set: &BTreeSet<String>| -> bool {
         for link in COMPOUND_LINKING_ELEMENTS {
             if link.is_empty() {
-                if known_first_parts.contains(prefix) {
+                if set.contains(prefix) {
                     return true;
                 }
             } else if let Some(stem) = prefix.strip_suffix(link)
                 && stem.chars().count() >= 2
-                && known_first_parts.contains(stem)
+                && set.contains(stem)
             {
                 return true;
             }
@@ -333,23 +419,75 @@ pub fn assign_zoega_compound_tables(entries: &mut [EntryInput], stats: &mut Zoeg
         let norm = normalize_zoega_word(&entry.lemma);
         let gender = entry.gender.as_ref().map(|g| g.value);
 
+        let override_decision = compound_split_override(&norm);
+        if let Some(CompoundOverride::DirectClass { class, locator }) = override_decision {
+            let comp_source = SourceInput::Work {
+                work: ZOEGA_WORK_ID.to_owned(),
+                locator: locator.to_owned(),
+            };
+            if !entry.sources.iter().any(|s| s == &comp_source) {
+                entry.sources.push(comp_source.clone());
+            }
+            entry.class = Some(FactInput {
+                value: class.to_owned(),
+                source: comp_source,
+                review: entry.review.clone(),
+            });
+            *stats
+                .class_rule_counts
+                .entry("compound_stigr_source".to_owned())
+                .or_insert(0) += 1;
+            stats.no_table_count = stats.no_table_count.saturating_sub(1);
+            continue;
+        }
+
+        let allowed_shorter = match override_decision {
+            Some(CompoundOverride::AllowShorterHead { shorter_norm }) => Some(shorter_norm),
+            _ => None,
+        };
+
         // Search from shortest prefix (longest base suffix) upward so nested compounds match
-        // their largest attested head.
+        // their largest attested head. Record whether any longer known word fits so we never
+        // silently fall through to a shorter false split.
         let mut matched: Option<(String, Option<String>)> = None;
+        let mut blocked_by_longer = false;
         for (byte_idx, _) in norm.char_indices().skip(1) {
             let prefix = &norm[..byte_idx];
             let suffix = &norm[byte_idx..];
             if suffix.chars().count() < 3 || EXCLUDED_COMPOUND_SUFFIXES.contains(&suffix) {
                 continue;
             }
-            if !first_part_matches(prefix) {
+            let exact_first_ok = first_part_matches_in(prefix, &known_first_parts);
+            let stem_first_ok =
+                exact_first_ok || first_part_matches_in(prefix, &known_first_parts_stem);
+            if !stem_first_ok {
                 continue;
             }
-            if let Some(cands) = heads.get(&(suffix.to_owned(), entry.pos, gender))
+            if exact_first_ok
+                && !blocked_by_longer
+                && let Some(cands) = heads.get(&(suffix.to_owned(), entry.pos, gender))
                 && cands.len() == 1
             {
                 matched = Some(cands[0].clone());
                 break;
+            }
+            if allowed_shorter == Some(suffix)
+                && exact_first_ok
+                && let Some(cands) = heads.get(&(suffix.to_owned(), entry.pos, gender))
+                && cands.len() == 1
+            {
+                matched = Some(cands[0].clone());
+                break;
+            }
+            // If a longer known word of matching POS and compatible gender exists here, do not
+            // silently fall through to a shorter suffix.
+            if allowed_shorter.is_none()
+                && let Some(cands) = all_heads.get(&(suffix.to_owned(), entry.pos))
+                && cands
+                    .iter()
+                    .any(|(cg, _)| cg.is_none() || gender.is_none() || *cg == gender)
+            {
+                blocked_by_longer = true;
             }
         }
 

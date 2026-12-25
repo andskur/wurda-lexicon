@@ -938,6 +938,123 @@ impl Pack {
         self.resolve_form_postings(&postings)
     }
 
+    /// Finds compound entries whose linked base table inflects to `form` (matched after folding).
+    ///
+    /// Splits the folded query at each char boundary (`prefix >= 2` chars, `suffix >= 2` chars),
+    /// looks up `suffix` in `FST_FORM`, probes `prefix + base.lemma()` in `FST_LEMMA`, and
+    /// verifies `compound_base_id(compound) == Some(base.id())` so every hit matches a real
+    /// generated compound form in O(L) FST lookups.
+    pub fn by_compound_form(&self, form: &str) -> Vec<FormHit> {
+        let folded = fold_term(form);
+        if folded.chars().count() < 4 {
+            return Vec::new();
+        }
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut out = Vec::new();
+        let char_indices: Vec<usize> = folded.char_indices().map(|(i, _)| i).collect();
+        let char_len = char_indices.len();
+        if char_len < 4 {
+            return Vec::new();
+        }
+
+        // Prefix >= 2 chars, suffix >= 2 chars.
+        for &byte_idx in &char_indices[2..=char_len - 2] {
+            let prefix = &folded[..byte_idx];
+            let suffix = &folded[byte_idx..];
+            let Some(offset) = self.inner.fst_form.get(suffix) else {
+                continue;
+            };
+            let Ok(postings) = self.read_postings_result(offset) else {
+                continue;
+            };
+            type CachedBaseForms = Option<(String, String, Vec<(String, String)>)>;
+            let mut base_cache: std::collections::BTreeMap<u32, CachedBaseForms> =
+                std::collections::BTreeMap::new();
+            for p in postings {
+                let entry_ref = if let Some(cached) = base_cache.get(&p.entry_idx) {
+                    cached.as_ref()
+                } else {
+                    let info = (|| {
+                        let base_view = self.entry_by_index(p.entry_idx)?;
+                        let base_forms = self.forms_by_index(p.entry_idx)?;
+                        let rows = base_forms
+                            .forms()
+                            .rows
+                            .iter()
+                            .filter_map(|r| Some((self.string(r.slot)?, self.string(r.form)?)))
+                            .collect::<Vec<_>>();
+                        Some((
+                            base_view.id().to_owned(),
+                            base_view.lemma().to_owned(),
+                            rows,
+                        ))
+                    })();
+                    base_cache.insert(p.entry_idx, info);
+                    base_cache.get(&p.entry_idx).and_then(Option::as_ref)
+                };
+                let Some((base_id, base_lemma, base_rows)) = entry_ref else {
+                    continue;
+                };
+                let Some((slot, base_form)) = base_rows.get(p.secondary as usize) else {
+                    continue;
+                };
+                let mut cand_lemma = String::with_capacity(prefix.len() + base_lemma.len());
+                cand_lemma.push_str(prefix);
+                cand_lemma.push_str(base_lemma);
+                let cand_folded = fold_term(&cand_lemma);
+                let Some(lemma_offset) = self.inner.fst_lemma.get(&cand_folded) else {
+                    continue;
+                };
+                let Ok(lemma_postings) = self.read_postings_result(lemma_offset) else {
+                    continue;
+                };
+                for lp in lemma_postings {
+                    let Some(comp_view) = self.entry_by_index(lp.entry_idx) else {
+                        continue;
+                    };
+                    if self.compound_base_id(&comp_view).as_deref() != Some(base_id.as_str()) {
+                        continue;
+                    }
+                    let Some(comp_prefix) = comp_view.lemma().strip_suffix(base_lemma.as_str())
+                    else {
+                        continue;
+                    };
+                    if comp_prefix.is_empty() {
+                        continue;
+                    }
+                    let mut actual_form =
+                        String::with_capacity(comp_prefix.len() + base_form.len());
+                    actual_form.push_str(comp_prefix);
+                    actual_form.push_str(base_form);
+                    if fold_term(&actual_form) != folded {
+                        continue;
+                    }
+                    let comp_id = comp_view.id().to_owned();
+                    if seen.insert((comp_id, slot.clone())) {
+                        out.push(FormHit {
+                            entry: comp_view.to_ref(),
+                            form: actual_form,
+                            kind: HitKind::Form {
+                                slot: slot.clone(),
+                                origin: crate::model::FormOrigin::Generated,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.entry
+                .lemma
+                .chars()
+                .count()
+                .cmp(&b.entry.lemma.chars().count())
+                .then_with(|| a.entry.id.cmp(&b.entry.id))
+                .then_with(|| hit_kind_key(&a.kind).cmp(&hit_kind_key(&b.kind)))
+        });
+        out
+    }
+
     /// Finds entries or inflected forms matching the exact `key` in `FST_RUNEKEY`.
     pub fn by_rune_key(&self, key: &str) -> Vec<FormHit> {
         let Some(offset) = self.inner.fst_runekey.get(key) else {
