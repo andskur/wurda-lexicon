@@ -1186,7 +1186,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wurda-alphabet"
 version = "0.1.0"
-source = "git+https://github.com/andskur/wurda-alphabet?rev=03bf5bcd6c8b98a78744ce6176645cda09a902a7#03bf5bcd6c8b98a78744ce6176645cda09a902a7"
+source = "git+https://github.com/andskur/wurda-alphabet?rev=1eb976e14d35043f9989e3ad144bead23c80a707#1eb976e14d35043f9989e3ad144bead23c80a707"
 dependencies = [
  "jsonschema",
  "postcard",
