@@ -115,6 +115,10 @@ pub struct LanguageConfig {
     /// When set, one shared rune key is stored per spelling instead of one per variant.
     #[serde(default)]
     pub shared_rune_key_family: Option<String>,
+    /// When `true`, only the default rune spelling of a word or form becomes a rune key, and its
+    /// alternative spellings are left to the Alphabet engine at lookup time.
+    #[serde(default)]
+    pub default_rune_keys_only: bool,
     /// Optional character-to-ASCII replacements for deterministic lemma slugs
     /// (for example `{ "ð" = "d", "ø" = "oe", "œ" = "oe", "ǫ" = "o" }`).
     #[serde(default)]
@@ -151,6 +155,8 @@ pub enum TableReader {
     ProtoGermanic,
     /// Reads Old Norse (`non-*`) templates and tables.
     OldNorse,
+    /// Reads Old English (`ang-*`) templates and tables.
+    OldEnglish,
 }
 
 /// `[release]` section from `config/build.toml`.
@@ -161,6 +167,10 @@ pub struct ReleaseConfig {
     pub min_sdk: String,
     /// Whether unexplained form differences fail release builds.
     pub fail_on_unexplained_form_differences: bool,
+    /// Largest allowed pack size in bytes for this language, when it differs from
+    /// [`crate::build::MAX_PACK_BYTES`].
+    #[serde(default)]
+    pub max_pack_bytes: Option<usize>,
 }
 
 /// Top-level `config/build.toml` schema.

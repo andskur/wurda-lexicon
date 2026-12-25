@@ -374,6 +374,8 @@ pub fn run_build_with_options(
         ))
     })?;
 
+    let max_pack_bytes = config.release.max_pack_bytes.unwrap_or(max_pack_bytes);
+
     // Check pinned filename before opening.
     let actual_name = req.extract_path.file_name().and_then(|n| n.to_str());
     if actual_name != Some(config.source.extract.as_str()) {
@@ -775,7 +777,10 @@ pub fn run_build_with_options(
         &mut entries,
         alphabet,
         &lang_cfg.pairings,
-        lang_cfg.shared_rune_key_family.as_deref(),
+        RuneKeyRules {
+            shared_family: lang_cfg.shared_rune_key_family.as_deref(),
+            default_only: lang_cfg.default_rune_keys_only,
+        },
         &lang_cfg.spelling_replacements,
         &runic_texts,
         &mut report,
@@ -2391,12 +2396,19 @@ fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
     EntryMetaSection { records }
 }
 
+/// How rendered spellings become rune keys, from the language's build configuration.
+#[derive(Clone, Copy)]
+struct RuneKeyRules<'a> {
+    shared_family: Option<&'a str>,
+    default_only: bool,
+}
+
 #[allow(clippy::type_complexity)]
 fn spell_entries_and_forms(
     entries: &mut [EntryInput],
     alphabet: &Alphabet,
     pairings: &[String],
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
     replacements: &BTreeMap<char, String>,
     runic_texts: &BTreeMap<(String, String), String>,
     report: &mut BuildReport,
@@ -2463,7 +2475,7 @@ fn spell_entries_and_forms(
                     alphabet,
                     lemma_spelling_input,
                     pairing_id,
-                    shared_family,
+                    rune_keys,
                 )
                 .map_err(|e| e.to_string());
                 lemma_cache.insert(key, computed.clone());
@@ -2503,7 +2515,7 @@ fn spell_entries_and_forms(
                         alphabet,
                         spelling_input,
                         pairing_id,
-                        shared_family,
+                        rune_keys,
                     )
                     .map_err(|e| e.to_string());
                     form_cache.insert(key, computed.clone());
@@ -2550,17 +2562,17 @@ fn compute_rune_keys_traced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
     let rendering = alphabet.write(&WriteRequest {
         text,
         pairing: pairing_id,
         separator: None,
         direction: None,
-        max_alternatives: 4,
+        max_alternatives: if rune_keys.default_only { 0 } else { 4 },
         trace: true,
     })?;
-    let keys = collect_rune_keys_from_rendering(&rendering, shared_family);
+    let keys = collect_rune_keys_from_rendering(&rendering, rune_keys.shared_family);
     let mut fired_rules = Vec::new();
     let mut seen_rules = BTreeSet::new();
     for step in &rendering.trace {
@@ -2580,10 +2592,17 @@ fn compute_rune_keys_untraced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<Vec<String>, AlphabetError> {
-    let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
-    Ok(collect_rune_keys_from_rendering(&rendering, shared_family))
+    let mut request = WriteRequest::new(text, pairing_id);
+    if rune_keys.default_only {
+        request.max_alternatives = 0;
+    }
+    let rendering = alphabet.write(&request)?;
+    Ok(collect_rune_keys_from_rendering(
+        &rendering,
+        rune_keys.shared_family,
+    ))
 }
 
 fn collect_rune_keys_from_rendering(
