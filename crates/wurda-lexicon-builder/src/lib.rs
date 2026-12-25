@@ -54,7 +54,7 @@ pub use ids::{
 };
 pub use import::{
     ImportConfig, ImportError, ImportKey, ImportOptions, ImportReport, ImportedEntry,
-    UnmappedRecord, import_jsonl, import_jsonl_with_options,
+    RunicFormOfRecord, UnmappedRecord, import_jsonl, import_jsonl_with_options,
 };
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
@@ -63,8 +63,8 @@ pub use pack_writer::{
     RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput, WriterError,
 };
 pub use runic_spellings::{
-    RunicSpellingAuditEntry, RunicSpellingReport, contains_runic, extract_runic_spelling_targets,
-    fold_runic_spelling_entries, is_rune_or_sign_lemma,
+    RunicSpellingAuditEntry, RunicSpellingReport, attach_runic_form_of_records, contains_runic,
+    extract_runic_spelling_targets, fold_runic_spelling_entries, is_rune_or_sign_lemma,
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
