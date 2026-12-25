@@ -767,7 +767,7 @@ fn zoega_part_c_compound_tables_and_pack_resolution() {
 }
 
 #[test]
-fn zoega_release_mode_is_allowed_after_provenance_verified() {
+fn zoega_release_mode_is_gated_until_provenance_confirmed() {
     use std::path::Path;
     use wurda_lexicon_builder::{
         BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
@@ -799,11 +799,11 @@ fn zoega_release_mode_is_allowed_after_provenance_verified() {
             cross_pack: None,
         },
     )
-    .expect_err("missing extract should fail after release gate was lifted");
+    .expect_err("release build with --zoega must remain gated until maintainer confirms");
     assert!(
-        !err.to_string()
+        err.to_string()
             .contains("gated until the digital text provenance"),
-        "release gate with --zoega should be lifted, got: {err}"
+        "unexpected error: {err}"
     );
 }
 
@@ -878,10 +878,10 @@ fn zoega_scan_verified_headwords_and_vatn_ocr_fixes() {
 }
 
 #[test]
-fn zoega_two_pass_release_build_keeps_ids_and_is_byte_identical() {
+fn zoega_two_pass_preview_build_reconciles_ids_and_is_byte_identical() {
     use std::fs;
     use wurda_lexicon_builder::{
-        BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+        BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, ID_MAP_HEADER, MAX_PACK_BYTES,
         run_build_with_options,
     };
 
@@ -947,7 +947,7 @@ fn zoega_two_pass_release_build_keeps_ids_and_is_byte_identical() {
             language: "non",
             data_version: "2026.12.25-3",
             build_date: "2026-12-25",
-            mode: BuildMode::Release,
+            mode: BuildMode::Preview,
             repo: &repo,
             extract_path: &extract_path,
             output_dir: &out1,
@@ -965,19 +965,22 @@ fn zoega_two_pass_release_build_keeps_ids_and_is_byte_identical() {
             cross_pack: None,
         },
     )
-    .expect("pass 1 release build");
+    .expect("pass 1 preview build");
     assert!(res1.report.errors.is_empty(), "{:?}", res1.report.errors);
-    res1.updated_id_map
-        .expect("updated id map")
-        .write_path(&repo.id_map_path)
-        .expect("write ids/non.tsv");
+
+    // Pre-populate ids/non.tsv with both the Wiktionary and zoega:* rows to verify
+    // Pass 2 reconciles zoega:* rows out of unmatched_ids with identical bytes.
+    let tsv = format!(
+        "{ID_MAP_HEADER}\nnon/ulfr-1\tulfr\tnoun\tulfr\t\tactive\t2026-12-25\nnon/skogr-1\tskógr\tnoun\tzoega:skógr\t\tactive\t2026-12-25\n"
+    );
+    fs::write(&repo.id_map_path, tsv).unwrap();
 
     let res2 = run_build_with_options(
         &BuildRequest {
             language: "non",
             data_version: "2026.12.25-3",
             build_date: "2026-12-25",
-            mode: BuildMode::Release,
+            mode: BuildMode::Preview,
             repo: &repo,
             extract_path: &extract_path,
             output_dir: &out2,
@@ -995,7 +998,7 @@ fn zoega_two_pass_release_build_keeps_ids_and_is_byte_identical() {
             cross_pack: None,
         },
     )
-    .expect("pass 2 release build");
+    .expect("pass 2 preview build");
     assert!(res2.report.errors.is_empty(), "{:?}", res2.report.errors);
     assert!(res2.report.new_ids.is_empty(), "{:?}", res2.report.new_ids);
     assert!(

@@ -352,6 +352,11 @@ pub fn run_build_with_options(
     extra: &BuildExtraOptions<'_>,
 ) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
+    if req.mode == BuildMode::Release && extra.zoega.is_some() {
+        return Err(BuildError::InvalidRequest(
+            "release builds with --zoega are gated until the digital text provenance of old-icelandic-zoega 1.2.5 is confirmed by the maintainer".to_owned(),
+        ));
+    }
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
