@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
+use wurda_lexicon::format::fold_term;
 use wurda_lexicon::{EtymologyRelation, Gender, Pos, ReviewStatus};
 
 use crate::extract::WordListConfig;
@@ -367,7 +368,8 @@ fn bare_term(term: &str) -> &str {
     term.trim_start_matches('*')
 }
 
-/// Adds spellings of an entry that are not its headword and are not there yet.
+/// Adds spellings of an entry that are not there yet. A spelling that search treats like the
+/// headword (`asega` for `āsega`) is left out.
 pub fn add_spellings(
     spellings: &mut BTreeMap<String, Vec<String>>,
     id: &str,
@@ -375,7 +377,7 @@ pub fn add_spellings(
     more: Vec<String>,
 ) {
     for s in more {
-        if s == lemma {
+        if fold_term(&s) == fold_term(lemma) {
             continue;
         }
         let list = spellings.entry(id.to_owned()).or_default();

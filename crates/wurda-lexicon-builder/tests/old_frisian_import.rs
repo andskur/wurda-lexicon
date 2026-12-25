@@ -98,7 +98,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 const BOOK: &str = r#"{"lemma":"kining","pos":"noun","join":["kening","noun",""],"gender":"m","spellings":["kinig"],"meanings":[{"lang":"de","text":"könig"}],"locator":"p. 870"}
-{"lemma":"swerd","pos":"noun","gender":"n","spellings":["swird"],"meanings":[{"lang":"de","text":"schwert"}],"locator":"p. 1059"}
+{"lemma":"swerd","pos":"noun","gender":"n","spellings":["swird","swērd"],"meanings":[{"lang":"de","text":"schwert"}],"locator":"p. 1059"}
 {"lemma":"ieft","pos":"noun","meanings":[{"lang":"de","text":"gift"}],"locator":"p. 840"}
 "#;
 const TREES: &str = r#"{"lemma":"swerd","pos":"noun","page":"Reconstruction:Proto-West Germanic/swerd","join":["richthofen-1840:swerd","noun",""],"ancestors":[{"relation":"inherited","lang":"gmw-pro","term":"*swerd","gloss":"sword"}],"meanings":[{"lang":"en","text":"Proto-West Germanic *swerd “sword”"}]}
@@ -239,9 +239,11 @@ fn word_lists_join_and_add_entries() {
     let (id, score, matched, preview) = hits(&pack, "swird").remove(0);
     assert_eq!((id.as_str(), score), ("ofs/swerd-1", 950));
     assert_eq!(matched, MatchKind::Headword);
+    // A spelling that differs only in marks is not listed, since search ignores them.
+    assert_eq!(pack.spellings("ofs/swerd-1"), ["swird"]);
     // An English meaning is shown before the German one of the book.
     assert_eq!(preview, "Proto-West Germanic *swerd “sword”");
-    assert_eq!(hits(&pack, "sword")[0].1, 610);
+    assert_eq!(hits(&pack, "sword")[0].1, 620);
 }
 
 #[test]

@@ -645,12 +645,12 @@ fn search_glosses(
                     && !zoega_english_part_matches(trimmed_gloss, &query_word_stem_sets)
                 {
                     (200, 9)
-                } else if ancestor_meaning(trimmed_gloss).is_some_and(|meaning| {
+                } else if let Some(at) = ancestor_meaning(trimmed_gloss).and_then(|meaning| {
                     meaning
                         .split([';', ','])
-                        .any(|part| is_stemmed_exact_gloss(part, &raw_query_stem_sets))
+                        .position(|part| is_stemmed_exact_gloss(part, &raw_query_stem_sets))
                 }) {
-                    (610, 4)
+                    if at == 0 { (620, 4) } else { (610, 4) }
                 } else {
                     (600, 4)
                 };

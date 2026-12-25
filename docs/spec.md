@@ -324,7 +324,8 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | A gloss equal to the query, first sense | 900 |
 | A gloss equal to the query, other sense | 850 |
 | Headword prefix | 700 minus the extra letters, at least 600 |
-| A meaning quoted from an ancestor (`Proto-West Germanic *swerd “sword”`) with a part equal to the query | 610 |
+| A meaning quoted from an ancestor (`Proto-West Germanic *swerd “sword”`) whose first part equals the query | 620 |
+| The same, another part | 610 |
 | Every query word in one gloss | 600 |
 | Exact inflected form | 550 |
 | Headword with one edit | 500 |
