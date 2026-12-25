@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use wurda_lexicon::{Pos, RedirectRecord, RedirectTarget};
 
-use crate::pack_writer::{EntryInput, RunicSpellingInput};
+use crate::import::{RunicFormOfRecord, percent_encode_wiki_path};
+use crate::pack_writer::{EntryInput, RunicSpellingInput, SourceInput};
 
 /// Returns `true` when `text` contains at least one Unicode Runic code point (`U+16A0..=U+16FF`).
 pub fn contains_runic(text: &str) -> bool {
@@ -300,4 +301,187 @@ pub fn fold_runic_spelling_entries(
         entries: audit_entries,
     };
     (attachments, report)
+}
+
+/// Resolves Wiktionary Runic `form-of` records (for example `ᛅᚱᚾᛁ` -> `ǫrn` and transitive
+/// `ᛁᛅᚱᛚᛋ` -> `ᛁᛅᚱᛚ` -> `jarl`) onto target entries and appends them to `attachments` so
+/// inflected runic pages are found by dictionary search.
+pub fn attach_runic_form_of_records(
+    entries: &[EntryInput],
+    runic_report: &RunicSpellingReport,
+    form_of_records: &[RunicFormOfRecord],
+    dump_date: &str,
+    attachments: &mut Vec<RunicSpellingInput>,
+) -> usize {
+    if form_of_records.is_empty() {
+        return 0;
+    }
+    let mut by_lemma: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        if contains_runic(&entry.lemma) {
+            continue;
+        }
+        let key: String = entry.lemma.trim().trim_start_matches('*').nfc().collect();
+        by_lemma.entry(key).or_default().push(entry.id.clone());
+    }
+    for bucket in by_lemma.values_mut() {
+        bucket.sort();
+        bucket.dedup();
+    }
+
+    let mut by_folded_runes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in &runic_report.entries {
+        if item.action == "folded" && !item.targets.is_empty() {
+            let key: String = item.lemma.trim().nfc().collect();
+            by_folded_runes
+                .entry(key)
+                .or_default()
+                .extend(item.targets.iter().cloned());
+        }
+    }
+    for bucket in by_folded_runes.values_mut() {
+        bucket.sort();
+        bucket.dedup();
+    }
+
+    let mut seen: BTreeSet<(String, String)> = attachments
+        .iter()
+        .map(|a| (a.entry_id.clone(), a.runes.clone()))
+        .collect();
+    let mut added = 0usize;
+
+    for rec in form_of_records {
+        let targets = by_lemma
+            .get(&rec.target)
+            .or_else(|| by_folded_runes.get(&rec.target));
+        let Some(target_ids) = targets else {
+            continue;
+        };
+        let url = format!(
+            "https://en.wiktionary.org/wiki/{}",
+            percent_encode_wiki_path(&rec.form)
+        );
+        let source = SourceInput::Wiktionary {
+            page: rec.form.clone(),
+            url,
+            dump_date: dump_date.to_owned(),
+        };
+        for target_id in target_ids {
+            if seen.insert((target_id.clone(), rec.form.clone())) {
+                attachments.push(RunicSpellingInput {
+                    entry_id: target_id.clone(),
+                    runes: rec.form.clone(),
+                    source: source.clone(),
+                });
+                added += 1;
+            }
+        }
+    }
+
+    if added > 0 {
+        attachments.sort_by(|a, b| {
+            a.entry_id
+                .cmp(&b.entry_id)
+                .then_with(|| a.runes.cmp(&b.runes))
+        });
+    }
+    added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack_writer::{GlossInput, ReviewInput, SenseInput};
+    use wurda_lexicon::ReviewStatus;
+
+    fn make_entry(id: &str, lemma: &str, pos: Pos, gloss: &str) -> EntryInput {
+        let source = SourceInput::Wiktionary {
+            page: lemma.to_owned(),
+            url: format!(
+                "https://en.wiktionary.org/wiki/{}",
+                percent_encode_wiki_path(lemma)
+            ),
+            dump_date: "2026-10-01".to_owned(),
+        };
+        EntryInput {
+            id: id.to_owned(),
+            lang: "non".to_owned(),
+            lemma: lemma.to_owned(),
+            pos,
+            affix: None,
+            gender: None,
+            class: None,
+            stems: None,
+            overrides: Vec::new(),
+            senses: vec![SenseInput {
+                id: "s1".to_owned(),
+                glosses: vec![GlossInput {
+                    lang: "en".to_owned(),
+                    text: gloss.to_owned(),
+                    source: source.clone(),
+                    review: ReviewInput {
+                        status: ReviewStatus::Imported,
+                        by: None,
+                        date: None,
+                    },
+                }],
+                tags: Vec::new(),
+            }],
+            forms: Vec::new(),
+            wiktionary_forms: Vec::new(),
+            rune_keys: Vec::new(),
+            etymology: Default::default(),
+            name: None,
+            sources: vec![source],
+            review: ReviewInput {
+                status: ReviewStatus::Imported,
+                by: None,
+                date: None,
+            },
+        }
+    }
+
+    #[test]
+    fn attach_runic_form_of_handles_direct_and_transitive_targets() {
+        let mut entries = vec![
+            make_entry("non/orn-1", "ǫrn", Pos::Noun, "eagle"),
+            make_entry("non/jarl-1", "jarl", Pos::Noun, "earl"),
+            make_entry("non/entry-1", "ᛁᛅᚱᛚ", Pos::Noun, "Runic spelling of jarl"),
+        ];
+        let mut redirects = Vec::new();
+        let (mut attachments, report) = fold_runic_spelling_entries(&mut entries, &mut redirects);
+        let form_of = vec![
+            RunicFormOfRecord {
+                form: "ᛅᚱᚾᛁ".to_owned(),
+                target: "ǫrn".to_owned(),
+            },
+            RunicFormOfRecord {
+                form: "ᛁᛅᚱᛚᛋ".to_owned(),
+                target: "ᛁᛅᚱᛚ".to_owned(),
+            },
+        ];
+
+        let added = attach_runic_form_of_records(
+            &entries,
+            &report,
+            &form_of,
+            "2026-10-01",
+            &mut attachments,
+        );
+        assert_eq!(added, 2);
+
+        let orn_runes: Vec<&str> = attachments
+            .iter()
+            .filter(|a| a.entry_id == "non/orn-1")
+            .map(|a| a.runes.as_str())
+            .collect();
+        assert_eq!(orn_runes, vec!["ᛅᚱᚾᛁ"]);
+
+        let jarl_runes: Vec<&str> = attachments
+            .iter()
+            .filter(|a| a.entry_id == "non/jarl-1")
+            .map(|a| a.runes.as_str())
+            .collect();
+        assert_eq!(jarl_runes, vec!["ᛁᛅᚱᛚ", "ᛁᛅᚱᛚᛋ"]);
+    }
 }
