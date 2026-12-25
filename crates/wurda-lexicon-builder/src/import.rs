@@ -1699,13 +1699,8 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
 
     match pos {
         Pos::Noun | Pos::Propn => {
-            if let Some(block) = blocks.first() {
-                for extra_bi in 1..blocks.len() {
-                    skipped_cells.push((
-                        format!("table#{}", extra_bi + 1),
-                        "secondary noun declension table skipped".to_owned(),
-                    ));
-                }
+            let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            for block in &blocks {
                 for fm in block.rows {
                     if fm.tags.iter().any(|t| {
                         matches!(
@@ -1729,7 +1724,9 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                     let slot = tags.join(".");
                     let form = fm.form.trim();
                     if is_non_defective_marker(form) {
-                        defective_slots.push(slot);
+                        if !defective_slots.contains(&slot) {
+                            defective_slots.push(slot);
+                        }
                         continue;
                     }
                     if form.is_empty() || form == "?" {
@@ -1744,13 +1741,15 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                         continue;
                     }
                     let norm: String = form.nfc().collect();
-                    out.push(WiktionaryFormInput { slot, form: norm });
+                    if seen_pairs.insert((slot.clone(), norm.clone())) {
+                        out.push(WiktionaryFormInput { slot, form: norm });
+                    }
                 }
             }
         }
         Pos::Verb => {
-            let mut first_act: Option<&FormBlock<'_>> = None;
-            let mut first_mid: Option<&FormBlock<'_>> = None;
+            let mut act_blocks: Vec<&FormBlock<'_>> = Vec::new();
+            let mut mid_blocks: Vec<&FormBlock<'_>> = Vec::new();
             for (bi, block) in blocks.iter().enumerate() {
                 if is_noun_declension_block(block) {
                     skipped_cells.push((
@@ -1760,40 +1759,14 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                     continue;
                 }
                 if is_mediopassive_verb_block(block) {
-                    if first_mid.is_none() {
-                        if let Some(act) = first_act {
-                            if act.tpl_name.is_none() || block.tpl_name == act.tpl_name {
-                                first_mid = Some(block);
-                            } else {
-                                skipped_cells.push((
-                                    format!(
-                                        "table#{} ({})",
-                                        bi + 1,
-                                        block.tpl_name.unwrap_or("unknown")
-                                    ),
-                                    "secondary mediopassive verb table skipped".to_owned(),
-                                ));
-                            }
-                        } else {
-                            first_mid = Some(block);
-                        }
-                    } else {
-                        skipped_cells.push((
-                            format!("table#{} ({})", bi + 1, block.tpl_name.unwrap_or("unknown")),
-                            "secondary mediopassive verb table skipped".to_owned(),
-                        ));
-                    }
-                } else if first_act.is_none() {
-                    first_act = Some(block);
+                    mid_blocks.push(block);
                 } else {
-                    skipped_cells.push((
-                        format!("table#{} ({})", bi + 1, block.tpl_name.unwrap_or("unknown")),
-                        "secondary active verb table skipped".to_owned(),
-                    ));
+                    act_blocks.push(block);
                 }
             }
 
-            let process_verb_block =
+            let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut process_verb_block =
                 |block: &FormBlock<'_>,
                  is_mid: bool,
                  out: &mut Vec<WiktionaryFormInput>,
@@ -1884,7 +1857,9 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                         let slot = tags.join(".");
                         let form = fm.form.trim();
                         if is_non_defective_marker(form) {
-                            defective_slots.push(slot);
+                            if !defective_slots.contains(&slot) {
+                                defective_slots.push(slot);
+                            }
                             continue;
                         }
                         if form.is_empty() || form == "?" {
@@ -1899,11 +1874,13 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                             continue;
                         }
                         let norm: String = form.nfc().collect();
-                        out.push(WiktionaryFormInput { slot, form: norm });
+                        if seen_pairs.insert((slot.clone(), norm.clone())) {
+                            out.push(WiktionaryFormInput { slot, form: norm });
+                        }
                     }
                 };
 
-            if let Some(act) = first_act {
+            for act in act_blocks {
                 process_verb_block(
                     act,
                     false,
@@ -1912,7 +1889,7 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                     &mut skipped_cells,
                 );
             }
-            if let Some(mid) = first_mid {
+            for mid in mid_blocks {
                 process_verb_block(
                     mid,
                     true,
@@ -1923,9 +1900,10 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
             }
         }
         Pos::Adj => {
-            // 1. Primary positive strong/weak blocks from `rec.forms` (52 adjectives like blár, allr, annarr).
+            // 1. Merge all positive strong/weak blocks from `rec.forms` (e.g. blár, ungr, ǫflugr).
             let mut saw_strong = false;
             let mut saw_weak = false;
+            let mut seen_adj_pairs: BTreeSet<(String, String)> = BTreeSet::new();
             for (bi, block) in blocks.iter().enumerate() {
                 if is_noun_declension_block(block) {
                     skipped_cells.push((
@@ -1935,20 +1913,13 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                     continue;
                 }
                 let strength_tag = match block.header {
-                    "strong" if !saw_strong => {
+                    "strong" => {
                         saw_strong = true;
                         Some("strong")
                     }
-                    "weak" if !saw_weak => {
+                    "weak" => {
                         saw_weak = true;
                         Some("weak")
-                    }
-                    "strong" | "weak" => {
-                        skipped_cells.push((
-                            format!("table#{} ({})", bi + 1, block.header),
-                            "secondary adjective table skipped".to_owned(),
-                        ));
-                        continue;
                     }
                     _ => continue,
                 };
@@ -1981,7 +1952,9 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                         let slot = tags.join(".");
                         let form = fm.form.trim();
                         if is_non_defective_marker(form) {
-                            defective_slots.push(slot);
+                            if !defective_slots.contains(&slot) {
+                                defective_slots.push(slot);
+                            }
                             continue;
                         }
                         if form.is_empty() || form == "?" {
@@ -1996,16 +1969,16 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                             continue;
                         }
                         let norm: String = form.nfc().collect();
-                        extra.push(WiktionaryFormInput { slot, form: norm });
+                        if seen_adj_pairs.insert((slot.clone(), norm.clone())) {
+                            extra.push(WiktionaryFormInput { slot, form: norm });
+                        }
                     }
                 }
             }
 
             // 2. Builder-side `non-decl-cell` positive tables (471 adjectives like kaldr, góðr, harðr, dauðr).
-            let mut saw_cell_str_nsm = false;
-            let mut saw_cell_wk_nsm = false;
-            let mut skip_cell_str = saw_strong;
-            let mut skip_cell_wk = saw_weak;
+            let skip_cell_str = saw_strong;
+            let skip_cell_wk = saw_weak;
             for tpl in &rec.inflection_templates {
                 if tpl.name != "non-decl-cell" {
                     continue;
@@ -2021,33 +1994,11 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                         if skip_cell_str {
                             continue;
                         }
-                        if cell_key == "nsm" {
-                            if saw_cell_str_nsm {
-                                skip_cell_str = true;
-                                skipped_cells.push((
-                                    "non-decl-cell (str)".to_owned(),
-                                    "secondary adjective table skipped".to_owned(),
-                                ));
-                                continue;
-                            }
-                            saw_cell_str_nsm = true;
-                        }
                         "strong"
                     }
                     "wk" => {
                         if skip_cell_wk {
                             continue;
-                        }
-                        if cell_key == "nsm" {
-                            if saw_cell_wk_nsm {
-                                skip_cell_wk = true;
-                                skipped_cells.push((
-                                    "non-decl-cell (wk)".to_owned(),
-                                    "secondary adjective table skipped".to_owned(),
-                                ));
-                                continue;
-                            }
-                            saw_cell_wk_nsm = true;
                         }
                         "weak"
                     }
@@ -2066,7 +2017,10 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                 if raw_val.is_empty() || is_non_defective_marker(raw_val) {
                     if is_non_defective_marker(raw_val) {
                         for sl in slots {
-                            defective_slots.push(sl.to_owned());
+                            let sl_owned = sl.to_owned();
+                            if !defective_slots.contains(&sl_owned) {
+                                defective_slots.push(sl_owned);
+                            }
                         }
                     }
                     continue;
@@ -2082,10 +2036,12 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
                     }
                     let norm: String = form.nfc().collect();
                     for sl in &slots {
-                        extra.push(WiktionaryFormInput {
-                            slot: (*sl).to_owned(),
-                            form: norm.clone(),
-                        });
+                        if seen_adj_pairs.insert(((*sl).to_owned(), norm.clone())) {
+                            extra.push(WiktionaryFormInput {
+                                slot: (*sl).to_owned(),
+                                form: norm.clone(),
+                            });
+                        }
                     }
                 }
             }
