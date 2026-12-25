@@ -125,6 +125,9 @@ pub struct LanguageConfig {
     /// Optional map from Wiktionary inflection template name to Morphology class ID.
     #[serde(default)]
     pub template_classes: BTreeMap<String, String>,
+    /// Optional repo-root-relative path to a source-cited resolutions TOML file.
+    #[serde(default)]
+    pub resolutions_file: Option<String>,
 }
 
 /// `[release]` section from `config/build.toml`.

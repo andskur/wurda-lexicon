@@ -9,8 +9,8 @@ use wurda_lexicon_builder::pack_writer::{
     EntryInput, EtymologyInput, FactInput, GlossInput, ReviewInput, SenseInput, SourceInput,
 };
 use wurda_lexicon_builder::{
-    CLEASBY_WORK_ID, IdMap, ZOEGA_WORK_ID, ZoegaSource, is_zoega_only, madr_compound_overrides,
-    merge_zoega, normalize_zoega_word,
+    IdMap, ZOEGA_WORK_ID, ZoegaSource, is_zoega_only, madr_compound_overrides, merge_zoega,
+    merge_zoega_with_pointers, normalize_zoega_word,
 };
 use wurda_morphology::tags::{Gender as MorphGender, Slot};
 use wurda_morphology::{
@@ -133,7 +133,7 @@ fn zoega_merges_strictly_normalizes_o_and_applies_ocr_fix() {
     assert_eq!(stats.ocr_fixes.len(), 1);
     assert_eq!(stats.ocr_fixes[0].from, "vatris");
     assert_eq!(stats.ocr_fixes[0].to, "vatns");
-    assert_eq!(stats.ocr_fixes[0].source_work, CLEASBY_WORK_ID);
+    assert_eq!(stats.ocr_fixes[0].source_work, ZOEGA_WORK_ID);
 
     let ulfr = entries.iter().find(|e| e.id == "non/ulfr-1").expect("ulfr");
     assert_eq!(ulfr.senses.len(), 2);
@@ -767,7 +767,7 @@ fn zoega_part_c_compound_tables_and_pack_resolution() {
 }
 
 #[test]
-fn zoega_release_mode_is_gated_until_provenance_confirmed() {
+fn zoega_release_mode_is_allowed_after_provenance_verified() {
     use std::path::Path;
     use wurda_lexicon_builder::{
         BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
@@ -799,10 +799,211 @@ fn zoega_release_mode_is_gated_until_provenance_confirmed() {
             cross_pack: None,
         },
     )
-    .expect_err("release build with --zoega must be gated");
+    .expect_err("missing extract should fail after release gate was lifted");
     assert!(
-        err.to_string()
+        !err.to_string()
             .contains("gated until the digital text provenance"),
-        "unexpected error: {err}"
+        "release gate with --zoega should be lifted, got: {err}"
     );
+}
+
+#[test]
+fn zoega_scan_verified_headwords_and_vatn_ocr_fixes() {
+    let raw = r#"[
+        {"word":"frörinn","definitions":["a. frozen."]},
+        {"word":"görsemi","definitions":["f. jewel."]},
+        {"word":"kör","definitions":["(gen. karar), f. bed."]},
+        {"word":"röri","definitions":["v. rowed."]},
+        {"word":"þröngð","definitions":["f. throng."]},
+        {"word":"öx","definitions":["n. ear of corn."]},
+        {"word":"þrywja","definitions":["(þrumda), v. to lie, extend."]},
+        {"word":"vatn","definitions":["(gen. vatris or vatz), n. (1) water; (2) fears."]}
+    ]"#;
+    let (path, sha) = temp_json_file("scan_fixes", raw);
+    let mut entries = Vec::new();
+    let mut id_map = IdMap::new();
+    let (stats, _) = merge_zoega_with_pointers(
+        ZoegaSource {
+            path: &path,
+            sha256: &sha,
+        },
+        "non",
+        "2026-12-25",
+        &mut entries,
+        &BTreeMap::new(),
+        &mut id_map,
+        false,
+    )
+    .expect("merge scan-verified zoega entries");
+    let _ = std::fs::remove_file(&path);
+
+    let lemmas: Vec<&str> = entries.iter().map(|e| e.lemma.as_str()).collect();
+    for expected in [
+        "frørinn",
+        "gørsemi",
+        "kǫr",
+        "røri",
+        "þrøngð",
+        "ǫx",
+        "þrymja",
+    ] {
+        assert!(
+            lemmas.contains(&expected),
+            "expected lemma '{expected}' in {lemmas:?}"
+        );
+    }
+    let vatn = entries.iter().find(|e| e.lemma == "vatn").expect("vatn");
+    assert!(vatn.senses[0].glosses[0].text.contains("vatns"));
+    assert!(vatn.senses[0].glosses[0].text.contains("tears"));
+    assert!(!vatn.senses[0].glosses[0].text.contains("(gen. vatris"));
+    assert!(!vatn.senses[0].glosses[0].text.contains("(2) fears"));
+    assert!(
+        stats
+            .ocr_fixes
+            .iter()
+            .any(|f| f.from == "vatris" && f.to == "vatns")
+    );
+    assert!(
+        stats
+            .ocr_fixes
+            .iter()
+            .any(|f| f.from == "fears" && f.to == "tears")
+    );
+    assert!(
+        stats
+            .ocr_fixes
+            .iter()
+            .any(|f| f.from == "þrywja" && f.to == "þrymja")
+    );
+}
+
+#[test]
+fn zoega_two_pass_release_build_keeps_ids_and_is_byte_identical() {
+    use std::fs;
+    use wurda_lexicon_builder::{
+        BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+        run_build_with_options,
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("wurda_zoega_twopass_{nanos}"));
+    let cfg_dir = root.join("config");
+    let ids_dir = root.join("ids");
+    let src_dir = root.join("sources");
+    let out1 = root.join("out1");
+    let out2 = root.join("out2");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&ids_dir).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let extract_line = serde_json::json!({
+        "lang_code": "non",
+        "word": "ulfr",
+        "pos": "noun",
+        "head_templates": [{"name": "non-noun", "args": {"1": "m"}}],
+        "senses": [{"glosses": ["wolf"]}]
+    });
+    let extract_raw = format!("{extract_line}\n");
+    let extract_path = root.join("non-test.jsonl.gz");
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let f = fs::File::create(&extract_path).unwrap();
+        let mut gz = GzEncoder::new(f, Compression::default());
+        gz.write_all(extract_raw.as_bytes()).unwrap();
+        gz.finish().unwrap();
+    }
+    let gz_sha = sha256_hex(&fs::read(&extract_path).unwrap());
+    let content_sha = sha256_hex(extract_raw.as_bytes());
+
+    let zoega_raw = r#"[
+        {"word":"ulfr","definitions":["m. wolf (zoega)."]},
+        {"word":"skógr","definitions":["m. forest."]}
+    ]"#;
+    let zoega_path = root.join("zoega.json");
+    fs::write(&zoega_path, zoega_raw).unwrap();
+    let zoega_sha = sha256_hex(zoega_raw.as_bytes());
+
+    fs::write(
+        src_dir.join("works.yaml"),
+        "works:\n  zoega-1910:\n    author: Geir T. Zoega\n    title: Concise\n    year: 1910\n    publisher: Clarendon\n    kind: dictionary\n",
+    )
+    .unwrap();
+    fs::write(root.join("reviewers.yaml"), "reviewers: {}\n").unwrap();
+    fs::write(
+        cfg_dir.join("non.toml"),
+        format!(
+            "[source]\nname = \"test\"\ndump_date = \"2026-10-01\"\nextracted = \"2026-10-30\"\nwiktextract_commit = \"abc\"\nextract = \"non-test.jsonl.gz\"\nextract_sha256 = \"{gz_sha}\"\nextract_content_sha256 = \"{content_sha}\"\n\n[language.non]\npairings = [\"non.younger-futhark.long-branch\"]\ndictionary_attested = true\n\n[release]\nmin_sdk = \"0.8.0\"\nfail_on_unexplained_form_differences = false\n"
+        ),
+    )
+    .unwrap();
+
+    let repo = DataRepoLayout::from_root(&root, "non");
+    let res1 = run_build_with_options(
+        &BuildRequest {
+            language: "non",
+            data_version: "2026.12.25-3",
+            build_date: "2026-12-25",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: &extract_path,
+            output_dir: &out1,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions {
+            zoega: Some(ZoegaSource {
+                path: &zoega_path,
+                sha256: &zoega_sha,
+            }),
+            cross_pack: None,
+        },
+    )
+    .expect("pass 1 release build");
+    assert!(res1.report.errors.is_empty(), "{:?}", res1.report.errors);
+    res1.updated_id_map
+        .expect("updated id map")
+        .write_path(&repo.id_map_path)
+        .expect("write ids/non.tsv");
+
+    let res2 = run_build_with_options(
+        &BuildRequest {
+            language: "non",
+            data_version: "2026.12.25-3",
+            build_date: "2026-12-25",
+            mode: BuildMode::Release,
+            repo: &repo,
+            extract_path: &extract_path,
+            output_dir: &out2,
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions {
+            zoega: Some(ZoegaSource {
+                path: &zoega_path,
+                sha256: &zoega_sha,
+            }),
+            cross_pack: None,
+        },
+    )
+    .expect("pass 2 release build");
+    assert!(res2.report.errors.is_empty(), "{:?}", res2.report.errors);
+    assert!(res2.report.new_ids.is_empty(), "{:?}", res2.report.new_ids);
+    assert!(
+        res2.report.unmatched_ids.is_empty(),
+        "{:?}",
+        res2.report.unmatched_ids
+    );
+    assert_eq!(res1.pack_sha256, res2.pack_sha256);
+
+    let _ = fs::remove_dir_all(&root);
 }

@@ -61,6 +61,7 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut zoega_sha256: Option<String> = None;
     let mut cross_pack: Option<PathBuf> = None;
     let mut word_list: Option<PathBuf> = None;
+    let mut write_id_map: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -113,6 +114,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--word-list" => {
                 word_list = Some(PathBuf::from(next_val(&mut args, "--word-list")?));
+            }
+            "--write-id-map" => {
+                write_id_map = Some(PathBuf::from(next_val(&mut args, "--write-id-map")?));
             }
             other => {
                 return Err(CliErr::Other(format!(
@@ -179,6 +183,17 @@ fn parse_and_run() -> Result<(), CliErr> {
         },
     ) {
         Ok(out) => {
+            if let Some(id_map_out) = &write_id_map {
+                let Some(updated) = &out.updated_id_map else {
+                    return Err(CliErr::Other(
+                        "--write-id-map requires --mode release".to_owned(),
+                    ));
+                };
+                updated
+                    .write_path(id_map_out)
+                    .map_err(|err| CliErr::Other(format!("failed to write id map: {err}")))?;
+                println!("id_map: {}", id_map_out.display());
+            }
             println!("pack: {}", out.pack_path.display());
             println!("sha256: {}", out.pack_sha256);
             println!("sqlite: {}", out.sqlite_zst_path.display());

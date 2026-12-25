@@ -35,7 +35,7 @@ use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_languag
 use crate::ids::{IdError, IdMap, IdState};
 use crate::import::{
     AdjFormOfRecord, ImportConfig, ImportError, ImportOptions, ImportReport, ImportedEntry,
-    import_jsonl_with_options, is_runic_headword,
+    import_jsonl_with_options,
 };
 use crate::name_elements::{load_name_elements_file, validate_name_elements};
 use crate::pack_writer::{
@@ -46,6 +46,7 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
     SkippedWiktionaryCell,
 };
+use crate::resolutions::{ResolutionsFile, RunicSpellingOverrides};
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
     has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
@@ -283,27 +284,32 @@ fn is_valid_https_url(url: &str) -> bool {
 
 fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
     let mut used_nums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut empty_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut dup_groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
 
     for (idx, item) in imported.iter().enumerate() {
-        let key = (item.key.page.clone(), item.key.pos.clone());
-        if item.key.etymology_number.is_empty() {
-            empty_groups.entry(key).or_default().push(idx);
-        } else {
+        let pair = (item.key.page.clone(), item.key.pos.clone());
+        if !item.key.etymology_number.is_empty() {
             used_nums
-                .entry(key)
+                .entry(pair.clone())
                 .or_default()
                 .insert(item.key.etymology_number.clone());
         }
+        dup_groups
+            .entry((pair.0, pair.1, item.key.etymology_number.clone()))
+            .or_default()
+            .push(idx);
     }
 
-    for (key, idxs) in empty_groups {
+    for ((page, pos, orig_num), idxs) in dup_groups {
         if idxs.len() <= 1 {
             continue;
         }
-        let used = used_nums.entry(key).or_default();
+        let used = used_nums.entry((page, pos)).or_default();
         let mut next: u32 = 1;
-        for idx in idxs {
+        // For non-empty duplicate keys (e.g. two Wiktionary records both numbered "1"),
+        // keep the first record's existing number and assign unused integers to the rest.
+        let start = if orig_num.is_empty() { 0 } else { 1 };
+        for &idx in &idxs[start..] {
             while used.contains(&next.to_string()) {
                 next += 1;
             }
@@ -346,11 +352,6 @@ pub fn run_build_with_options(
     extra: &BuildExtraOptions<'_>,
 ) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
-    if req.mode == BuildMode::Release && extra.zoega.is_some() {
-        return Err(BuildError::InvalidRequest(
-            "release builds with --zoega are gated until the digital text provenance of old-icelandic-zoega 1.2.5 is confirmed by the maintainer".to_owned(),
-        ));
-    }
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
@@ -520,10 +521,7 @@ pub fn run_build_with_options(
             (None, Vec::new())
         };
 
-    if req.mode == BuildMode::Release {
-        id_map = working_id_map.clone();
-    }
-
+    let present_ids: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let mut report = BuildReport {
         data_version: req.data_version.to_owned(),
         alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
@@ -531,6 +529,7 @@ pub fn run_build_with_options(
         unmatched_ids: apply_report
             .unmatched
             .iter()
+            .filter(|r| !present_ids.contains(r.id.as_str()))
             .map(|r| r.id.clone())
             .collect(),
         pending_records: apply_report
@@ -667,6 +666,13 @@ pub fn run_build_with_options(
             {
                 continue;
             }
+            working_id_map.reserve_redirect(
+                &old_id,
+                &ptr.form_lemma,
+                "pointer",
+                target_id,
+                req.build_date,
+            )?;
             redirects.push(RedirectRecord {
                 old_id,
                 target: RedirectTarget::Redirect(target_id.to_owned()),
@@ -699,6 +705,38 @@ pub fn run_build_with_options(
         }
         _ => None,
     };
+
+    let resolutions = if let Some(rel_path) = &lang_cfg.resolutions_file {
+        let repo_root = req
+            .repo
+            .config_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let full_path = repo_root.join(rel_path);
+        Some(
+            ResolutionsFile::from_path(&full_path, &works)
+                .map_err(|e| BuildError::InvalidRequest(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(res) = &resolutions {
+        let applied = res
+            .apply_pre_morphology(&mut entries, &mut active_ids)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        for id in &applied.omitted_ids {
+            extra_wikt_by_id.remove(id);
+            defective_slots_by_id.remove(id);
+            defective_table_ids.remove(id);
+        }
+        for id in &applied.drop_wiktionary_form_ids {
+            extra_wikt_by_id.remove(id);
+            defective_slots_by_id.remove(id);
+            defective_table_ids.remove(id);
+        }
+    }
 
     // Step 5: Validate sources and classes.
     let classes_by_id: BTreeMap<String, &ClassInfo> = morphology
@@ -769,12 +807,19 @@ pub fn run_build_with_options(
     }
 
     // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
+    let runic_overrides = if let Some(res) = &resolutions {
+        res.build_runic_spelling_overrides(&entries)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?
+    } else {
+        RunicSpellingOverrides::default()
+    };
     let (orthography_majors, current_spellings) = spell_entries_and_forms(
         &mut entries,
         alphabet,
         &lang_cfg.pairings,
         lang_cfg.shared_rune_key_family.as_deref(),
         &runic_texts,
+        &runic_overrides,
         &mut report,
     )?;
 
@@ -805,6 +850,10 @@ pub fn run_build_with_options(
         }
     }
 
+    if req.mode == BuildMode::Release {
+        id_map = working_id_map.clone();
+    }
+
     // Step 8: Resolve cross-language links (if `--cross-pack` is supplied), then intra-pack
     // etymology and descendant targets.
     let (cross_links, cross_target_ids) = if let Some(cross_path) = extra.cross_pack {
@@ -821,6 +870,11 @@ pub fn run_build_with_options(
     } else {
         (None, BTreeSet::new())
     };
+    if let Some(res) = &resolutions {
+        let redirect_ids: BTreeSet<String> = redirect_map.keys().cloned().collect();
+        res.apply_link_resolutions(&mut entries, &active_ids, &cross_target_ids, &redirect_ids)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+    }
     resolve_and_validate_targets(
         &mut entries,
         &active_ids,
@@ -882,12 +936,12 @@ pub fn run_build_with_options(
     let pack_attribution = if zoega_stats.is_some() {
         pack_sources.push(PackSource {
             id: "zoega-1910".to_owned(),
-            name: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford, 1910)".to_owned(),
+            name: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain)".to_owned(),
             licence: "Public Domain (text)".to_owned(),
-            url: "https://github.com/stscoundrel/old-icelandic-zoega".to_owned(),
-            attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text via old-icelandic-zoega 1.2.5".to_owned(),
+            url: "https://germanic-lexicon-project.org/texts/oi_zoega_about.html".to_owned(),
+            attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain). Page scans by Sean Crist for the Germanic Lexicon Project (https://germanic-lexicon-project.org/texts/oi_zoega_about.html); digital text via Northvegr, Tim Stridmann (https://norroen.info/dct/zoega/), and old-icelandic-zoega 1.2.5 (https://github.com/stscoundrel/old-icelandic-zoega).".to_owned(),
         });
-        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text; Wurda contributors"
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain; scans by Sean Crist for the Germanic Lexicon Project; digital text via Northvegr, Tim Stridmann, and old-icelandic-zoega 1.2.5); Wurda contributors"
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
@@ -2428,6 +2482,7 @@ fn spell_entries_and_forms(
     pairings: &[String],
     shared_family: Option<&str>,
     runic_texts: &BTreeMap<(String, String), String>,
+    runic_overrides: &RunicSpellingOverrides,
     report: &mut BuildReport,
 ) -> Result<
     (
@@ -2470,14 +2525,22 @@ fn spell_entries_and_forms(
     let mut entry_spellings: BTreeMap<String, Vec<EntrySpellingInfo>> = BTreeMap::new();
 
     for entry in entries {
-        if is_runic_headword(&entry.lemma) {
+        if crate::runic_spellings::is_rune_or_sign_lemma(&entry.lemma)
+            || runic_overrides.skip_ids.contains(&entry.id)
+        {
             entry.rune_keys = Vec::new();
             entry_spellings.insert(entry.id.clone(), Vec::new());
             continue;
         }
-        let lemma_raw = runic_texts
-            .get(&(entry.id.clone(), entry.lemma.clone()))
+        let lemma_raw = runic_overrides
+            .text_overrides
+            .get(&entry.id)
             .map(String::as_str)
+            .or_else(|| {
+                runic_texts
+                    .get(&(entry.id.clone(), entry.lemma.clone()))
+                    .map(String::as_str)
+            })
             .unwrap_or(entry.lemma.as_str());
         let lemma_norm = if entry.lang == "non" {
             normalize_non_for_runic_spelling(lemma_raw)
@@ -3237,5 +3300,49 @@ mod part_a_tests {
                 .iter()
                 .any(|e| e.code == "morphology_error")
         );
+    }
+
+    #[test]
+    fn disambiguate_duplicate_import_keys_handles_non_empty_etym_numbers() {
+        let make = |page: &str, pos: &str, etym: &str| ImportedEntry {
+            key: crate::import::ImportKey {
+                page: page.to_owned(),
+                pos: pos.to_owned(),
+                etymology_number: etym.to_owned(),
+            },
+            attribution_id: format!("{page}:{pos}:{etym}"),
+            entry: EntryInput {
+                id: String::new(),
+                lang: "non".to_owned(),
+                lemma: page.to_owned(),
+                pos: wurda_lexicon::Pos::Noun,
+                affix: None,
+                gender: None,
+                class: None,
+                stems: None,
+                overrides: Vec::new(),
+                senses: Vec::new(),
+                name: None,
+                wiktionary_forms: Vec::new(),
+                rune_keys: Vec::new(),
+                sources: Vec::new(),
+                review: ReviewInput {
+                    status: ReviewStatus::Imported,
+                    by: None,
+                    date: None,
+                },
+                forms: Vec::new(),
+                etymology: crate::pack_writer::EtymologyInput::default(),
+            },
+        };
+        let mut items = vec![
+            make("seiðr", "noun", "1"),
+            make("seiðr", "noun", "1"),
+            make("seiðr", "noun", "2"),
+        ];
+        disambiguate_duplicate_import_keys(&mut items);
+        assert_eq!(items[0].key.etymology_number, "1");
+        assert_eq!(items[1].key.etymology_number, "3");
+        assert_eq!(items[2].key.etymology_number, "2");
     }
 }
