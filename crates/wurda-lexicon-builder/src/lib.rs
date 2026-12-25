@@ -5,6 +5,7 @@
 
 pub mod block_writer;
 pub mod build;
+pub mod clark_hall;
 pub mod curated;
 pub mod export;
 pub mod extract;
@@ -41,6 +42,10 @@ pub use curated::{
     apply_curated, apply_curated_on_import, load_curated_dir,
 };
 
+pub use clark_hall::{
+    CLARK_HALL_ENDING_LOCATOR, CLARK_HALL_WORK_ID, ClarkHallError, ClarkHallSource, ClarkHallStats,
+    PINNED_CLARK_HALL_SHA256, merge_clark_hall,
+};
 pub use extract::{
     BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,
     MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, TableReader, ZSTD_COMPRESSION_LEVEL,
@@ -67,8 +72,8 @@ pub use zoega::{
     CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256,
     ZOEGA_DICT_ENDINGS_LOCATOR, ZOEGA_WORK_ID, ZoegaError, ZoegaFormPointer, ZoegaOcrFix,
     ZoegaSource, ZoegaStats, ZoegaUnsureMatch, assign_zoega_compound_tables,
-    has_compound_last_part_source, is_zoega_only, madr_compound_overrides, merge_zoega,
-    merge_zoega_with_pointers, normalize_zoega_word,
+    has_compound_last_part_source, is_dictionary_only, is_zoega_only, madr_compound_overrides,
+    merge_zoega, merge_zoega_with_pointers, normalize_zoega_word,
 };
 
 /// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.

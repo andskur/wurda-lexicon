@@ -3,12 +3,21 @@
 //! `fixtures/ang.jsonl` holds shortened records of the English Wiktionary (CC BY-SA 4.0) from the
 //! kaikki.org extract of 2026-10-30.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
+use std::sync::Arc;
 
+use wurda_lexicon::{COMPOUND_LAST_PART_MARKER, FormOrigin, Pack, Pos, ReviewStatus};
 use wurda_lexicon_builder::extract::HeadwordSource;
 use wurda_lexicon_builder::import::{ImportReport, ImportedEntry};
-use wurda_lexicon_builder::{ImportConfig, ImportOptions, TableReader, import_jsonl_with_options};
+use wurda_lexicon_builder::pack_writer::{
+    EntryInput, EtymologyInput, FormInput, GlossInput, PackInput, PackMetaInput, ReviewInput,
+    SenseInput, SourceInput,
+};
+use wurda_lexicon_builder::{
+    CLARK_HALL_WORK_ID, ImportConfig, ImportOptions, PackWriter, TableReader,
+    import_jsonl_with_options,
+};
 
 fn old_english() -> ImportReport {
     let cfg = ImportConfig {
@@ -154,4 +163,95 @@ fn reconstruction_pages_are_marked() {
             .iter()
             .all(|s| !s.tags.iter().any(|t| t == "reconstruction"))
     );
+}
+
+/// A compound gets the stored table of its last part. The participle prefix of the simple verb
+/// does not stand after another prefix.
+#[test]
+fn a_prefixed_verb_takes_the_table_of_the_simple_one() {
+    let review = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+    let source = |locator: &str| SourceInput::Work {
+        work: CLARK_HALL_WORK_ID.to_owned(),
+        locator: locator.to_owned(),
+    };
+    let verb = |lemma: &str, slug: &str, locator: &str, forms: &[(&str, &str)]| EntryInput {
+        id: format!("ang/{slug}-1"),
+        lang: "ang".to_owned(),
+        lemma: lemma.to_owned(),
+        pos: Pos::Verb,
+        affix: None,
+        gender: None,
+        class: None,
+        stems: None,
+        overrides: vec![],
+        senses: vec![SenseInput {
+            id: "s1".to_owned(),
+            glosses: vec![GlossInput {
+                lang: "en".to_owned(),
+                text: "to bake".to_owned(),
+                source: source("1916"),
+                review: review.clone(),
+            }],
+            tags: vec![],
+        }],
+        name: None,
+        wiktionary_forms: vec![],
+        rune_keys: vec![],
+        sources: vec![source(locator)],
+        review: review.clone(),
+        forms: forms
+            .iter()
+            .map(|(slot, form)| FormInput {
+                slot: (*slot).to_owned(),
+                form: (*form).to_owned(),
+                origin: FormOrigin::Wiktionary,
+                rune_keys: vec![],
+            })
+            .collect(),
+        etymology: EtymologyInput::default(),
+    };
+    let input = PackInput {
+        meta: PackMetaInput {
+            data_version: "2026.12.25-1".to_owned(),
+            languages: vec!["ang".to_owned()],
+            sources: vec![],
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "test".to_owned(),
+            builder_version: "0.3.0".to_owned(),
+            alphabet_rule_pack: None,
+            morphology_table_pack: None,
+            orthography_majors: BTreeMap::new(),
+        },
+        entries: vec![
+            verb(
+                "ābacan",
+                "abacan",
+                &format!("1916 ({COMPOUND_LAST_PART_MARKER}ang/bacan-1)"),
+                &[],
+            ),
+            verb(
+                "bacan",
+                "bacan",
+                "1916",
+                &[
+                    ("VerbForm=Inf", "bacan"),
+                    ("Tense=Past|VerbForm=Part", "bacen"),
+                    ("Tense=Past|VerbForm=Part", "ġebacen"),
+                ],
+            ),
+        ],
+        redirects: vec![],
+    };
+    let pack = Pack::open(Arc::from(PackWriter::write(&input).expect("write"))).expect("open");
+    let entry = pack.entry("ang/abacan-1").expect("entry");
+    let rows = pack
+        .resolve_compound_forms(&entry)
+        .expect("read")
+        .expect("table");
+    let forms: Vec<&str> = rows.iter().map(|r| r.form.as_str()).collect();
+    assert_eq!(forms, ["ābacan", "ābacen"]);
 }

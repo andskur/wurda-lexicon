@@ -797,6 +797,7 @@ fn zoega_release_mode_is_gated_until_provenance_confirmed() {
                 sha256: PINNED_ZOEGA_SHA256,
             }),
             cross_pack: None,
+            clark_hall: None,
         },
     )
     .expect_err("release build with --zoega must be gated");

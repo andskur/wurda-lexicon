@@ -24,6 +24,7 @@ use wurda_morphology::{
 };
 
 use crate::build_manifest_pack;
+use crate::clark_hall::{CLARK_HALL_WORK_ID, ClarkHallError, ClarkHallSource, merge_clark_hall};
 use crate::curated::{
     BuildMode, CuratedError, CuratedFile, ReviewersFile, WorksFile,
     apply_curated_on_import_with_scratch, load_curated_dir,
@@ -48,7 +49,7 @@ use crate::report::{
 };
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
-    has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
+    has_compound_last_part_source, is_dictionary_only, madr_compound_overrides,
     merge_zoega_with_pointers,
 };
 
@@ -95,6 +96,9 @@ pub enum BuildError {
     Export(#[from] ExportError),
 
     /// Zoëga dictionary verification, parsing, or ID assignment error.
+    #[error("Clark Hall error: {0}")]
+    ClarkHall(#[from] ClarkHallError),
+    /// Zoëga source verification or import error.
     #[error("Zoega error: {0}")]
     Zoega(#[from] ZoegaError),
 
@@ -331,6 +335,8 @@ fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
 pub struct BuildExtraOptions<'a> {
     /// Optional Zoëga (1910) JSON dictionary source merged after Wiktionary import.
     pub zoega: Option<ZoegaSource<'a>>,
+    /// Optional text of Clark Hall's Old English dictionary (1916), merged after Wiktionary import.
+    pub clark_hall: Option<ClarkHallSource<'a>>,
     /// Optional verified sibling-language `.wpk` pack for resolving cross-language etymology
     /// links and populating reverse `CrossLinks` (section 20).
     pub cross_pack: Option<&'a Path>,
@@ -551,6 +557,28 @@ pub fn run_build_with_options(
         } else {
             (None, Vec::new())
         };
+
+    let clark_hall_stats = match extra.clark_hall {
+        Some(source) => {
+            for entry in &entries {
+                working_id_map.ensure_reserved_id(
+                    &entry.id,
+                    &entry.lemma,
+                    &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                    req.build_date,
+                );
+            }
+            Some(merge_clark_hall(
+                source,
+                req.language,
+                req.build_date,
+                &mut entries,
+                &mut spellings_by_id,
+                &mut working_id_map,
+            )?)
+        }
+        None => None,
+    };
 
     if req.mode == BuildMode::Release {
         id_map = working_id_map.clone();
@@ -861,6 +889,11 @@ pub fn run_build_with_options(
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
         write_atomic(&req.output_dir.join("zoega-report.json"), &zbytes)?;
     }
+    if let Some(stats) = &clark_hall_stats {
+        let bytes = serde_json::to_vec_pretty(stats)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("clark-hall-report.json"), &bytes)?;
+    }
     let report_json_path = req.output_dir.join("report.json");
     let report_md_path = req.output_dir.join("report.md");
     write_atomic(
@@ -892,6 +925,15 @@ pub fn run_build_with_options(
             attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text via old-icelandic-zoega 1.2.5".to_owned(),
         });
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text; Wurda contributors"
+    } else if clark_hall_stats.is_some() {
+        pack_sources.push(PackSource {
+            id: CLARK_HALL_WORK_ID.to_owned(),
+            name: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916)".to_owned(),
+            licence: "Public Domain (text)".to_owned(),
+            url: "https://www.gutenberg.org/ebooks/31543".to_owned(),
+            attribution: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text".to_owned(),
+        });
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text; Wurda contributors"
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
@@ -1550,7 +1592,7 @@ fn rebuild_expected_wiktionary_tables(
     let mut out = BTreeMap::new();
     let mut scratch_report = BuildReport::default();
     for entry in entries {
-        if is_zoega_only(entry) {
+        if is_dictionary_only(entry) {
             continue;
         }
         if let Some(cls) = &entry.class
@@ -1632,10 +1674,15 @@ fn generate_and_compare_forms(
             .unwrap_or(&[]);
         let has_any_wikt = !entry.wiktionary_forms.is_empty() || !extra_slice.is_empty();
 
+        // The table of a compound comes from its last part when it is asked for.
+        if has_compound_last_part_source(entry) {
+            continue;
+        }
+
         // When Wiktionary leads and an entry has Wiktionary forms but no Morphology class,
         // store Wiktionary's forms directly with FormOrigin::Wiktionary.
         let Some(class_fact) = &entry.class else {
-            if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+            if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
                 let wik_map =
                     collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
                 if !wik_map.is_empty() {
@@ -1668,7 +1715,7 @@ fn generate_and_compare_forms(
         };
 
         let mut wik_map_opt: Option<BTreeMap<String, Vec<String>>> = None;
-        if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+        if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
             let wm = collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
             if !wm.is_empty() {
                 wik_map_opt = Some(wm);
@@ -1760,7 +1807,7 @@ fn generate_and_compare_forms(
                 continue;
             }
         };
-        if is_zoega_only(entry)
+        if is_dictionary_only(entry)
             && morph_overrides.is_empty()
             && class_id == "noun.c1.m"
             && let Some(comp_ovs) = madr_compound_overrides(&entry.lemma)
@@ -1798,7 +1845,7 @@ fn generate_and_compare_forms(
         };
         match morphology.generate(&req) {
             Ok(paradigm) => {
-                if is_zoega_only(entry) {
+                if is_dictionary_only(entry) {
                     // Zoëga-only entries keep their verified class/stems/overrides and generate
                     // forms on demand so the full pack stays within the 5,000,000 B budget.
                     continue;

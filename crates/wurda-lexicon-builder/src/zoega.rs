@@ -254,13 +254,20 @@ const COMPOUND_LINKING_ELEMENTS: &[&str] = &["", "s", "a", "ar", "u", "i", "is"]
 /// Source locator used for classes inferred from endings printed directly in Zoëga (1910).
 pub const ZOEGA_DICT_ENDINGS_LOCATOR: &str = "1910 (dictionary endings)";
 
-/// Returns `true` when `entry` carries a `zoega-1910` source linking it to a compound last part.
+/// Returns `true` when `entry` comes only from a printed dictionary and has no Wiktionary source.
+pub fn is_dictionary_only(entry: &EntryInput) -> bool {
+    is_zoega_only(entry)
+        || (!entry.sources.is_empty() && entry.sources.iter().all(crate::clark_hall::is_clark_hall))
+}
+
+/// Returns `true` when `entry` has a dictionary source that links it to a compound last part.
 pub fn has_compound_last_part_source(entry: &EntryInput) -> bool {
     let check_src = |src: &SourceInput| -> bool {
         matches!(
             src,
             SourceInput::Work { work, locator }
-                if work == ZOEGA_WORK_ID && locator.contains(COMPOUND_LAST_PART_MARKER)
+                if (work == ZOEGA_WORK_ID || work == crate::clark_hall::CLARK_HALL_WORK_ID)
+                    && locator.contains(COMPOUND_LAST_PART_MARKER)
         )
     };
     entry.class.as_ref().is_some_and(|c| check_src(&c.source))

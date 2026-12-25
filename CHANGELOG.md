@@ -9,9 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Old English import: a table reader that works by cell position, `max_pack_bytes` per language and `default_rune_keys_only`.
+- Clark Hall's dictionary (1916) as a second source for Old English, with `--clark-hall <PATH>`. Its spellings are aligned with Wiktionary's (`ċ`, `ġ`, `sċ`, `þ`), and its cross references become search spellings.
 - Gothic import: Latin headwords for pages in Gothic letters, a table reader that works by cell position, and alternative spellings as search terms.
 - Optional section `21` (`ENTRY_EXTRAS`) with search spellings and verses that attest forms.
 - `PackWriter::write_with_sections` with `OptionalSections`.
+
+### Changed
+
+- `Pack::resolve_compound_forms` leaves out the participle prefix `ġe-` of the simple verb when the compound has another prefix.
 
 ## [0.3.0] - 2026-12-24
 

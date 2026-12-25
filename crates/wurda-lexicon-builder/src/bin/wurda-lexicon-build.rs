@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::process;
 
 use wurda_lexicon_builder::{
-    BuildError, BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
-    PINNED_ZOEGA_SHA256, ZoegaSource, run_build_with_options,
+    BuildError, BuildExtraOptions, BuildMode, BuildRequest, ClarkHallSource, DataRepoLayout,
+    MAX_PACK_BYTES, PINNED_CLARK_HALL_SHA256, PINNED_ZOEGA_SHA256, ZoegaSource,
+    run_build_with_options,
 };
 
 enum CliExit {
@@ -56,6 +57,7 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut mode = BuildMode::Preview;
     let mut prev_pack: Option<PathBuf> = None;
     let mut download_base_url: Option<String> = None;
+    let mut clark_hall_path: Option<PathBuf> = None;
     let mut zoega_path: Option<PathBuf> = None;
     let mut zoega_sha256: Option<String> = None;
     let mut cross_pack: Option<PathBuf> = None;
@@ -99,6 +101,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--download-base-url" => {
                 download_base_url = Some(next_val(&mut args, "--download-base-url")?);
+            }
+            "--clark-hall" => {
+                clark_hall_path = Some(PathBuf::from(next_val(&mut args, "--clark-hall")?));
             }
             "--zoega" => {
                 zoega_path = Some(PathBuf::from(next_val(&mut args, "--zoega")?));
@@ -160,6 +165,10 @@ fn parse_and_run() -> Result<(), CliErr> {
         MAX_PACK_BYTES,
         &BuildExtraOptions {
             zoega: zoega_src,
+            clark_hall: clark_hall_path.as_ref().map(|p| ClarkHallSource {
+                path: p.as_path(),
+                sha256: PINNED_CLARK_HALL_SHA256,
+            }),
             cross_pack: cross_pack.as_deref(),
         },
     ) {
@@ -208,6 +217,7 @@ Options:
   --mode <preview|release>    Build mode (default: preview)
   --prev-pack <PATH>          Previous .wpk pack for diff reporting
   --download-base-url <URL>   Override manifest download URL prefix
+  --clark-hall <PATH>         Optional Clark Hall (1916) text, Project Gutenberg 31543-0.txt
   --zoega <PATH>              Optional Zoega (1910) zoega-no-markup.json file
   --zoega-sha256 <HEX>        Expected SHA-256 of --zoega (defaults to pinned 1.2.5 digest)
   --cross-pack <PATH>         Optional verified sibling-language .wpk pack for cross links
