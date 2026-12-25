@@ -65,6 +65,13 @@ pub struct TextFormsRecord {
 pub struct TextFormsSection {
     /// Language whose rune rules `runic_text` follows and whose entries the words belong beside.
     pub related_language: String,
+    /// Display name of the words' own language (for example `"Old Gutnish"`).
+    pub language_name: String,
+    /// Heading for the words beside an entry of the related language (for example
+    /// `"On Gotland"`).
+    pub place_label: String,
+    /// Beginnings of the inscription numbers that belong to the same place (for example `"G "`).
+    pub inscription_prefixes: Vec<String>,
     /// Texts cited by the records.
     pub texts: Vec<TextSource>,
     /// Records sorted by strictly increasing `entry_idx`.
@@ -123,6 +130,9 @@ mod tests {
     fn sample() -> TextFormsSection {
         TextFormsSection {
             related_language: "non".to_owned(),
+            language_name: "Old Gutnish".to_owned(),
+            place_label: "On Gotland".to_owned(),
+            inscription_prefixes: vec!["G ".to_owned()],
             texts: vec![TextSource {
                 id: "guta-lag".to_owned(),
                 name: "Guta lag".to_owned(),

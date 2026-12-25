@@ -232,7 +232,7 @@ Optional sections of later minor versions:
 
 | ID | Section | Since | Content |
 | --- | --- | --- | --- |
-| 22 | `TEXT_FORMS` | 2.4 | block-compressed postcard record: the related language, the texts (name, manuscript, edition) and, per entry, the forms with their places in each text, the headword as printed, the grammar note and the spelling the rune rules read. Every form row index points into the entry's `FORMS` record. |
+| 22 | `TEXT_FORMS` | 2.4 | block-compressed postcard record: the related language, the display names, the inscription number prefixes of the same place, the texts (name, manuscript, edition) and, per entry, the forms with their places in each text, the headword as printed, the grammar note and the spelling the rune rules read. Every form row index points into the entry's `FORMS` record. |
 
 Sections 17 to 20 are described in `docs/decisions.md` and in the crate documentation. Section 21 is reserved.
 

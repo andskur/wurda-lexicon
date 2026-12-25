@@ -48,6 +48,9 @@ impl Fixture {
             r#"
 language = "gmq-ogt"
 related_language = "non"
+language_name = "Old Gutnish"
+place_label = "On Gotland"
+inscription_prefixes = ["G "]
 words = "words.jsonl"
 words_sha256 = "{}"
 work = "edition-1905"
@@ -175,6 +178,7 @@ fn words_carry_their_places_and_links() {
     assert_eq!((pack.header().major, pack.header().minor), (2, 4));
     let section = pack.text_forms().expect("text forms");
     assert_eq!(section.related_language, "non");
+    assert_eq!(section.place_label, "On Gotland");
 
     let linked = pack.cross_links_to("non/eyra-1");
     assert_eq!(linked.len(), 1);

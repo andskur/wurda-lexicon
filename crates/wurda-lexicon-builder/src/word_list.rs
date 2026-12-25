@@ -88,6 +88,13 @@ pub struct WordListConfig {
     pub language: String,
     /// Language code of the pack the words link to.
     pub related_language: String,
+    /// Display name of the language.
+    pub language_name: String,
+    /// Heading for the words beside an entry of the related language.
+    pub place_label: String,
+    /// Beginnings of the inscription numbers that belong to the same place.
+    #[serde(default)]
+    pub inscription_prefixes: Vec<String>,
     /// File name of the word list beside the configuration.
     pub words: String,
     /// SHA-256 of the word list.
@@ -406,6 +413,9 @@ pub fn build_word_list_pack(req: &WordListRequest<'_>) -> Result<WordListOutput,
     };
     let text_forms = TextFormsSection {
         related_language: config.related_language.clone(),
+        language_name: config.language_name.clone(),
+        place_label: config.place_label.clone(),
+        inscription_prefixes: config.inscription_prefixes.clone(),
         texts: config
             .texts
             .iter()
