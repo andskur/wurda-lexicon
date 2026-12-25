@@ -469,9 +469,10 @@ impl Pack {
         })?;
 
         with_flat(&inner.forms.backing, inner.forms.kind, &mut |reader| {
-            let forms_count = validate_indexed_section(reader, |_id, slice| {
+            let forms_count = validate_indexed_section(reader, |id, slice| {
                 let forms = decode_forms_record(slice)?;
-                validate_forms_bounds(&forms, string_count)
+                validate_forms_bounds(&forms, string_count)?;
+                inner.text_forms.check_form_rows(id, forms.rows.len())
             })?;
             if forms_count != entry_count {
                 return Err(PackError::Archive(

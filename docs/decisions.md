@@ -351,6 +351,8 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
 
 ## Format 2.4 text forms, and packs from a word list
 
-- **Decision:** Languages known only from a few edited texts get their own small pack, built from a checked word list instead of a Wiktionary extract. Optional section `TEXT_FORMS` (`22`) stores where each form stands. Section `21` stays free for other language extensions that are developed in parallel.
+- **Decision:** Languages known only from a few edited texts get their own small pack, built from a checked word list instead of a Wiktionary extract. Optional section `TEXT_FORMS` (`22`) stores where each form stands. Section `21` holds `RUNIC_SPELLINGS`.
 - **Reason:** Such words need their places (page and line of the edition) shown with them, and they must never look like generated forms. The pack of the related language has no room left under its size limit, and a separate pack lets an app load the words only when they are wanted.
+- **Runes:** `ʀ` is placed from the rune key of the related word. Where that word has `r` and `ʀ` together and the headword is spelled with a single `r` (*hamar* beside *hamarr*), one `r` is written.
+- **Validation:** `Pack::verify` refuses a form row index that points outside the forms of its entry.
 - **Compatibility:** Readers that do not know section `22` ignore it. Packs without text forms are written exactly as before.

@@ -788,6 +788,9 @@ fn respell(lemma: &str, config: &RuneConfig) -> Option<String> {
 
 /// Writes `ʀ` where the rune key of the related word has the yr rune (`R`). Returns `None` when
 /// the two words do not have the same number of places with an r and the difference matters.
+///
+/// Where the related word has `r` and `ʀ` together but this one is spelled with a single `r`
+/// (*hamar* beside *hamarr*), only the `r` of the stem is written: the text has no second one.
 fn place_yr(text: &str, key: &str) -> Option<String> {
     let key_runs: Vec<&str> = key
         .split(|c| !matches!(c, 'r' | 'R'))
@@ -813,7 +816,8 @@ fn place_yr(text: &str, key: &str) -> Option<String> {
         match (run.contains('r'), run.contains('R')) {
             (_, false) => out.extend(std::iter::repeat_n('r', len)),
             (false, true) => out.push('ʀ'),
-            (true, true) => out.push_str("rʀ"),
+            (true, true) if len > 1 => out.push_str("rʀ"),
+            (true, true) => out.push('r'),
         }
     }
     Some(out)
@@ -884,6 +888,9 @@ mod tests {
         assert_eq!(place_yr("ulfr", "ulfR").as_deref(), Some("ulfʀ"));
         assert_eq!(place_yr("faþir", "faþir").as_deref(), Some("faþir"));
         assert_eq!(place_yr("andrar", "antraR").as_deref(), Some("andraʀ"));
+        // A single r beside r and yr in the related word is the r of the stem.
+        assert_eq!(place_yr("hamar", "hamarR").as_deref(), Some("hamar"));
+        assert_eq!(place_yr("hamarr", "hamarR").as_deref(), Some("hamarʀ"));
         assert_eq!(place_yr("lamb", "lamb").as_deref(), Some("lamb"));
         // A different number of places with an r: only safe when no yr rune is involved.
         assert_eq!(place_yr("bryr", "bru"), None);

@@ -1,7 +1,7 @@
 //! Optional format 2.4 extension section `TEXT_FORMS` (22): word forms with their places in texts.
 //!
 //! A pack built from the word list of a text edition records, for each entry, which forms stand in
-//! which text and where. Section 21 is reserved for other language extensions.
+//! which text and where. Section 21 holds `RUNIC_SPELLINGS`.
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,33 @@ pub struct TextFormsSection {
     pub texts: Vec<TextSource>,
     /// Records sorted by strictly increasing `entry_idx`.
     pub records: Vec<TextFormsRecord>,
+}
+
+impl TextFormsSection {
+    /// Checks that every form row index of one entry points into its `FORMS` record.
+    pub(crate) fn check_form_rows(
+        &self,
+        entry_idx: u32,
+        form_count: usize,
+    ) -> Result<(), PackError> {
+        let Ok(at) = self
+            .records
+            .binary_search_by_key(&entry_idx, |rec| rec.entry_idx)
+        else {
+            return Ok(());
+        };
+        match self.records[at]
+            .rows
+            .iter()
+            .find(|row| row.form_row as usize >= form_count)
+        {
+            Some(row) => Err(PackError::Bounds(format!(
+                "TEXT_FORMS form_row {} of entry {entry_idx} out of bounds (count={form_count})",
+                row.form_row
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Encodes [`TextFormsSection`] into raw bytes for `SectionKind::TextForms` (22).
@@ -176,5 +203,15 @@ mod tests {
         unsorted.records.push(again);
         let bytes = encode_text_forms_section(&unsorted).expect("encode");
         assert!(decode_text_forms_section(&bytes, 2).is_err());
+    }
+    #[test]
+    fn form_rows_must_point_into_the_forms_of_the_entry() {
+        let sec = sample();
+        assert!(sec.check_form_rows(1, 1).is_ok());
+        assert!(sec.check_form_rows(1, 0).is_err());
+        assert!(
+            sec.check_form_rows(0, 0).is_ok(),
+            "an entry without text forms"
+        );
     }
 }
