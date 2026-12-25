@@ -419,6 +419,7 @@ pub fn run_build_with_options(
 
     let extra_wiktionary_forms_by_idx = import_report.extra_wiktionary_forms;
     let adj_form_of_records = import_report.adj_form_of_records;
+    let runic_form_of_records = import_report.runic_form_of_records;
     let defective_slots_by_idx = import_report.defective_wiktionary_slots;
     let defective_table_indices = import_report.defective_table_indices;
     let skipped_cells_by_idx = import_report.skipped_wiktionary_cells;
@@ -779,8 +780,17 @@ pub fn run_build_with_options(
 
     // Step 7b: Fold Wiktionary "Runic spelling of ..." entries onto their exact-lemma target
     // headwords, recording redirects and keeping standalone rune/sign entries intact.
-    let (runic_spellings, runic_report) =
+    let (mut runic_spellings, runic_report) =
         crate::runic_spellings::fold_runic_spelling_entries(&mut entries, &mut redirects);
+    if !runic_form_of_records.is_empty() {
+        crate::runic_spellings::attach_runic_form_of_records(
+            &entries,
+            &runic_report,
+            &runic_form_of_records,
+            &import_report.dump_date,
+            &mut runic_spellings,
+        );
+    }
     if runic_report.folded_count > 0 {
         for item in &runic_report.entries {
             if item.action == "folded" {
