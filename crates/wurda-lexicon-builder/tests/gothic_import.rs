@@ -137,6 +137,20 @@ fn the_etymon_template_names_the_parent_once() {
 }
 
 #[test]
+fn the_drawn_etymology_tree_is_not_prose() {
+    let report = gothic();
+    assert_eq!(entry(&report, "giban").entry.etymology.text, None);
+    let dry = &entry(&report, "þaursjan").entry.etymology;
+    let text = dry.text.as_deref().expect("prose");
+    assert!(
+        text.starts_with("Inherited from Proto-Germanic *þurzijaną."),
+        "{text}"
+    );
+    let parents = dry.links.iter().filter(|l| l.lang == "gem-pro").count();
+    assert_eq!(parents, 1, "etymon and inh name the same parent");
+}
+
+#[test]
 fn a_cell_with_two_forms_keeps_both() {
     let report = gothic();
     let word = entry(&report, "iudaius");

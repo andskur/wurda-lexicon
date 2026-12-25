@@ -2620,7 +2620,14 @@ fn map_etymology(
 
     (
         EtymologyInput {
-            text: rec.etymology_text.clone(),
+            text: if options.etymon_templates {
+                rec.etymology_text
+                    .as_deref()
+                    .and_then(|text| without_etymology_tree(text, &rec.word))
+                    .map(str::to_owned)
+            } else {
+                rec.etymology_text.clone()
+            },
             links,
             descendants,
         },
@@ -2651,6 +2658,26 @@ fn etymon_parents(tpl: &RawTemplate) -> Vec<(EtymologyRelation, &str, &str)> {
         }
     }
     parents
+}
+
+/// Leaves out the drawn tree that `{{etymon|tree=1}}` puts before the prose. Its lines lose their
+/// indents in the extract, and the last one names the page itself. `None` when nothing else is left.
+fn without_etymology_tree<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let Some(tree) = text.strip_prefix("Etymology tree\n") else {
+        return Some(text);
+    };
+    let mut start = 0;
+    for line in tree.split_inclusive('\n') {
+        start += line.len();
+        let names_page = line
+            .trim_end()
+            .strip_suffix(word)
+            .is_some_and(|before| before.ends_with(' '));
+        if names_page {
+            return Some(tree[start..].trim()).filter(|prose| !prose.is_empty());
+        }
+    }
+    Some(text)
 }
 
 /// Keeps the first link to a word. A page often names the same parent in `{{etymon}}` and in
