@@ -48,8 +48,10 @@ pub struct CrossLinksSection {
 pub struct EntrySpellings {
     /// Zero-based entry index in `ENTRIES`.
     pub entry_idx: u32,
-    /// Spellings as the source writes them, sorted and unique.
+    /// Spellings of the headword as the source writes them, sorted and unique.
     pub spellings: Vec<String>,
+    /// Inflected forms that the source lists without a place in the table, sorted and unique.
+    pub forms: Vec<String>,
 }
 
 /// One verse of the attesting text.
@@ -68,8 +70,11 @@ pub struct VerseRef {
 pub struct FormVerses {
     /// Spelling key from [`text_form_key`].
     pub key: String,
-    /// Number of times the spelling occurs in the text.
-    pub count: u32,
+    /// Number of verses with this spelling.
+    pub places: u32,
+    /// Number of entries in the pack with a headword or form of this spelling. If there are several,
+    /// the spelling alone does not show which word the text has.
+    pub headwords: u32,
     /// The first verses with this spelling, in the order of the text.
     pub verses: Vec<VerseRef>,
 }

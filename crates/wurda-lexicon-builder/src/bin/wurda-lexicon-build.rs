@@ -58,6 +58,7 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut prev_pack: Option<PathBuf> = None;
     let mut download_base_url: Option<String> = None;
     let mut clark_hall_path: Option<PathBuf> = None;
+    let mut text_path: Option<PathBuf> = None;
     let mut zoega_path: Option<PathBuf> = None;
     let mut zoega_sha256: Option<String> = None;
     let mut cross_pack: Option<PathBuf> = None;
@@ -104,6 +105,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--clark-hall" => {
                 clark_hall_path = Some(PathBuf::from(next_val(&mut args, "--clark-hall")?));
+            }
+            "--text" => {
+                text_path = Some(PathBuf::from(next_val(&mut args, "--text")?));
             }
             "--zoega" => {
                 zoega_path = Some(PathBuf::from(next_val(&mut args, "--zoega")?));
@@ -170,6 +174,7 @@ fn parse_and_run() -> Result<(), CliErr> {
                 sha256: PINNED_CLARK_HALL_SHA256,
             }),
             cross_pack: cross_pack.as_deref(),
+            text: text_path.as_deref(),
         },
     ) {
         Ok(out) => {
@@ -218,6 +223,7 @@ Options:
   --prev-pack <PATH>          Previous .wpk pack for diff reporting
   --download-base-url <URL>   Override manifest download URL prefix
   --clark-hall <PATH>         Optional Clark Hall (1916) text, Project Gutenberg 31543-0.txt
+  --text <PATH>               Optional TEI file of the text in the language's `text` setting
   --zoega <PATH>              Optional Zoega (1910) zoega-no-markup.json file
   --zoega-sha256 <HEX>        Expected SHA-256 of --zoega (defaults to pinned 1.2.5 digest)
   --cross-pack <PATH>         Optional verified sibling-language .wpk pack for cross links

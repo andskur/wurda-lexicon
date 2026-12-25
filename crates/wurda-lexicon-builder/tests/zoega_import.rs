@@ -792,6 +792,7 @@ fn zoega_release_mode_is_gated_until_provenance_confirmed() {
         },
         MAX_PACK_BYTES,
         &BuildExtraOptions {
+            text: None,
             zoega: Some(ZoegaSource {
                 path: Path::new("zoega-no-markup.json"),
                 sha256: PINNED_ZOEGA_SHA256,

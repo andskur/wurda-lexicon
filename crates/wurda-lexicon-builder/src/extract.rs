@@ -82,6 +82,29 @@ pub struct SourceConfig {
     pub extract_content_sha256: String,
 }
 
+/// `[language.<lang>.text]` section: a text whose verses attest word forms.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextConfig {
+    /// Display name, for example `Gothic Bible`.
+    pub name: String,
+    /// Edition the spellings come from.
+    pub edition: String,
+    /// Address of the digital text.
+    pub url: String,
+    /// Credit line for the digital text.
+    pub attribution: String,
+    /// Expected lowercase hex SHA-256 digest of the TEI file.
+    pub sha256: String,
+    /// Names of the books to read, in the order of the file.
+    pub books: Vec<String>,
+    /// Number of verses stored for each spelling.
+    pub max_verses: usize,
+    /// `true` once the holders of the digital text have agreed to its use. A release build stops
+    /// without it.
+    pub cleared_for_release: bool,
+}
+
 /// `[language.<lang>]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +156,14 @@ pub struct LanguageConfig {
     /// Optional map from Wiktionary inflection template name to Morphology class ID.
     #[serde(default)]
     pub template_classes: BTreeMap<String, String>,
+    /// Optional map from inflection template name to the Morphology classes its tables can have,
+    /// in order of preference. An entry gets the first class that generates its whole table, and
+    /// none if no class does. `{class}` in a name stands for the template argument `class`.
+    #[serde(default)]
+    pub table_classes: BTreeMap<String, Vec<String>>,
+    /// Optional text whose verses attest word forms.
+    #[serde(default)]
+    pub text: Option<TextConfig>,
     /// Reader that turns this language's Wiktionary inflection templates and tables into
     /// Morphology classes, overrides, and form rows.
     #[serde(default)]

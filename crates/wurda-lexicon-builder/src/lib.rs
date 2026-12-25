@@ -18,6 +18,7 @@ pub mod pack_writer;
 pub mod report;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod text_source;
 pub mod zoega;
 
 pub use build::{

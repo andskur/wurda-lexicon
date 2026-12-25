@@ -935,6 +935,13 @@ impl Pack {
             .map_or(&[], |i| recs[i].spellings.as_slice())
     }
 
+    /// Returns inflected forms of entry `entry_idx` that its table does not have (section `21`).
+    pub fn listed_forms(&self, entry_idx: u32) -> &[String] {
+        let recs = &self.inner.entry_extras.spellings;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .map_or(&[], |i| recs[i].forms.as_slice())
+    }
+
     /// Returns the text whose verses attest forms in this pack, if it carries one (section `21`).
     pub fn text_attestation(&self) -> Option<&TextAttestation> {
         self.inner.entry_extras.text.as_ref()
