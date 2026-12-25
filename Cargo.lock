@@ -1176,8 +1176,8 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wurda-alphabet"
-version = "0.1.0"
-source = "git+https://github.com/andskur/wurda-alphabet?rev=e25427bdb82e5b26a550f90e9f8266e9d142a936#e25427bdb82e5b26a550f90e9f8266e9d142a936"
+version = "0.2.0"
+source = "git+https://github.com/andskur/wurda-alphabet?rev=1c2b5b11547f69220c354a7f3719cd583832b61f#1c2b5b11547f69220c354a7f3719cd583832b61f"
 dependencies = [
  "jsonschema",
  "postcard",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fst",
  "minisign-verify",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon-builder"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "blake2",
@@ -1232,8 +1232,8 @@ dependencies = [
 
 [[package]]
 name = "wurda-morphology"
-version = "0.2.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=492c32ec4a2ee0829ecc0a4ae33b08d2437064ed#492c32ec4a2ee0829ecc0a4ae33b08d2437064ed"
+version = "0.3.0"
+source = "git+https://github.com/andskur/wurda-morphology?rev=12d99181c9574ae8cc0e94cfa52629d062d31e62#12d99181c9574ae8cc0e94cfa52629d062d31e62"
 dependencies = [
  "postcard",
  "serde",
