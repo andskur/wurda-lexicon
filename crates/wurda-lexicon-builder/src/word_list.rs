@@ -189,6 +189,8 @@ struct WordLine {
     #[serde(default)]
     forms: Vec<FormLine>,
     #[serde(default)]
+    places_under: Vec<String>,
+    #[serde(default)]
     related: Option<RelatedLine>,
 }
 
@@ -384,6 +386,7 @@ pub fn build_word_list_pack(req: &WordListRequest<'_>) -> Result<WordListOutput,
             other_headwords: word.also.clone(),
             grammar: word.grammar.clone(),
             runic_text,
+            places_under: word.places_under.clone(),
             rows,
         });
         entries.push(entry);
@@ -579,6 +582,16 @@ fn read_words(text: &str, config: &WordListConfig) -> Result<Vec<WordLine>, Word
             }
         }
         words.push(word);
+    }
+    if let Some((word, id)) = words
+        .iter()
+        .flat_map(|w| w.places_under.iter().map(move |id| (w, id)))
+        .find(|(_, id)| !seen.contains(*id))
+    {
+        return Err(WordListError::Config(format!(
+            "'{}' has its places under '{id}', which is not in the list",
+            word.id
+        )));
     }
     words.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(words)

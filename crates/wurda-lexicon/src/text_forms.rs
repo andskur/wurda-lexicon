@@ -54,6 +54,8 @@ pub struct TextFormsRecord {
     /// Lemma respelled for the rune rules of the related language, or `None` when no sourced rule
     /// covers all of its sounds.
     pub runic_text: Option<String>,
+    /// Entries under which the edition lists the places of this word, for words without rows.
+    pub places_under: Vec<String>,
     /// Forms with their places.
     pub rows: Vec<TextFormRow>,
 }
@@ -135,6 +137,7 @@ mod tests {
                 other_headwords: Vec::new(),
                 grammar: Some("n.".to_owned()),
                 runic_text: None,
+                places_under: Vec::new(),
                 rows: vec![TextFormRow {
                     form_row: 0,
                     text: 0,
