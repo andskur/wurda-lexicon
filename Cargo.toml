@@ -33,7 +33,7 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "4cbe79e144f4a02e66589d4dbe4c6031b51e6921" } # OLD-ENGLISH-STAGE-DEP
+wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "cf2b329b58d8235037eba8572cbb84e2cbd61f2c" } # OLD-ENGLISH-STAGE-DEP
 wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "7c24b32983804cd8a0aa9908254359070bec7b1e" } # OLD-ENGLISH-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
