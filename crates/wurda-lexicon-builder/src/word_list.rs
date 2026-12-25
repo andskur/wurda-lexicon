@@ -31,6 +31,9 @@ pub enum WordListError {
     /// Stable IDs can't be assigned.
     #[error("{0}")]
     Ids(#[from] IdError),
+    /// No list gives a meaning for a word.
+    #[error("no source gives a meaning for `{0}`")]
+    NoMeaning(String),
     /// A row is not valid.
     #[error("{file}:{line}: {reason}")]
     Row {
@@ -131,12 +134,18 @@ pub fn merge_word_lists(
     id_map: &mut IdMap,
     spellings: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<WordListStats>, WordListError> {
+    if lists.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut stats = Vec::new();
     for list in lists {
         let text = std::fs::read_to_string(root.join(&list.file))?;
         stats.push(merge_one(
             list, &text, dump_date, language, build_date, entries, id_map, spellings,
         )?);
+    }
+    if let Some(entry) = entries.iter().find(|e| e.senses.is_empty()) {
+        return Err(WordListError::NoMeaning(entry.id.clone()));
     }
     Ok(stats)
 }
@@ -299,9 +308,6 @@ fn merge_one(
             add_spellings(spellings, &target.id, &target.lemma, all);
             stats.joined += 1;
             continue;
-        }
-        if row.meanings.is_empty() {
-            return Err(fail("a new word needs a meaning".to_owned()));
         }
         let page = match &list.work {
             Some(work) => format!("{work}:{lemma}"),

@@ -200,7 +200,7 @@ Steps, each logged with counts:
 | `number` | tells apart words with the same headword and part of speech |
 | `gender` | `m`, `f` or `n` |
 | `spellings` | further spellings of the headword |
-| `meanings` | `lang` and `text`, one sense each; a new entry needs at least one |
+| `meanings` | `lang` and `text`, one sense each; every entry needs one after all lists are read |
 | `locator` | place in the work, for lists with a `work` from `sources/works.yaml` |
 | `page` | Wiktionary page that lists the word, for lists without a `work` |
 | `reconstructed` | the source marks the word as reconstructed |
@@ -324,13 +324,14 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | A gloss equal to the query, first sense | 900 |
 | A gloss equal to the query, other sense | 850 |
 | Headword prefix | 700 minus the extra letters, at least 600 |
+| A meaning quoted from an ancestor (`Proto-West Germanic *swerd “sword”`) with a part equal to the query | 610 |
 | Every query word in one gloss | 600 |
 | Exact inflected form | 550 |
 | Headword with one edit | 500 |
 | Headword with two edits | 400 |
 | Every query word in one gloss of another language than English | 190 |
 
-A meaning in another language ranks below every English one, because a German word can look like an English one (*Gift* is "poison"). Its preview names the language: `German: gift`.
+A meaning in another language ranks below every English one, because a German word can look like an English one (*Gift* is "poison"). Its preview names the language: `German: gift`. Previews of other matches show the first English meaning, or else the first meaning with its language.
 
 ## Reader
 

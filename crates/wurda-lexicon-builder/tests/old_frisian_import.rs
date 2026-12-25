@@ -236,9 +236,12 @@ fn word_lists_join_and_add_entries() {
     assert_eq!(dei.forms().rows.len(), 2);
 
     // The family tree joins the entry of the book and adds the ancestor.
-    let (id, score, matched, _) = hits(&pack, "swird").remove(0);
+    let (id, score, matched, preview) = hits(&pack, "swird").remove(0);
     assert_eq!((id.as_str(), score), ("ofs/swerd-1", 950));
     assert_eq!(matched, MatchKind::Headword);
+    // An English meaning is shown before the German one of the book.
+    assert_eq!(preview, "Proto-West Germanic *swerd “sword”");
+    assert_eq!(hits(&pack, "sword")[0].1, 610);
 }
 
 #[test]
@@ -251,16 +254,13 @@ fn german_meanings_rank_below_english_ones_and_name_their_language() {
     assert_eq!(ids, ["ofs/jeft-1", "ofs/ieft-1"]);
     assert_eq!(found[1].3, "German: gift");
     assert_eq!(hits(&pack, "schwert")[0].0, "ofs/swerd-1");
+    assert_eq!(hits(&pack, "ieft")[0].3, "German: gift");
 }
 
 #[test]
 fn invalid_rows_stop_the_build_with_file_and_line() {
     let tmp = TempDir::new("invalid");
     for (row, reason) in [
-        (
-            r#"{"lemma":"a","pos":"noun","locator":"p. 1"}"#,
-            "a new word needs a meaning",
-        ),
         (
             r#"{"lemma":"*a","pos":"noun","locator":"p. 1"}"#,
             "asterisk",
@@ -284,4 +284,8 @@ fn invalid_rows_stop_the_build_with_file_and_line() {
         assert!(err.contains("data/ofs/book.jsonl:1"), "{err}");
         assert!(err.contains(reason), "{err}");
     }
+    let err = build(&tmp.0, r#"{"lemma":"a","pos":"noun","locator":"p. 1"}"#, "")
+        .expect_err("a word without any meaning must be refused")
+        .to_string();
+    assert!(err.contains("ofs/a-1"), "{err}");
 }

@@ -1304,6 +1304,23 @@ impl EntryView {
             .and_then(|fact| self.pack.string(fact.value))
     }
 
+    /// First English meaning of the entry, or else its first meaning with the name of its language
+    /// (`German: haus`).
+    pub fn gloss_preview(&self) -> Result<String, PackError> {
+        let mut first = None;
+        for gloss in self.record.senses.iter().flat_map(|s| &s.glosses) {
+            let lang = self.pack.string_result(gloss.lang)?;
+            if lang == "en" {
+                return self.pack.string_result(gloss.text);
+            }
+            if first.is_none() {
+                let text = self.pack.string_result(gloss.text)?;
+                first = Some(crate::search::gloss_in_language(&lang, &text));
+            }
+        }
+        Ok(first.unwrap_or_default())
+    }
+
     /// Returns a cloned owned [`EntryRecord`].
     pub fn to_owned(&self) -> Result<EntryRecord, PackError> {
         Ok(self.record.clone())
