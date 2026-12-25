@@ -72,6 +72,9 @@ pub enum SectionKind {
     /// Optional reverse cross-language link index (`CROSS_LINKS`, format minor 3): sorted target
     /// entry IDs mapped to local entry indices.
     CrossLinks = 20,
+    /// Optional further spellings of headwords (`SPELLINGS`, format minor 4), also found by
+    /// headword search.
+    Spellings = 21,
 }
 
 impl SectionKind {
@@ -96,7 +99,7 @@ impl SectionKind {
     ];
 
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -117,6 +120,7 @@ impl SectionKind {
         Self::DescendantRomans,
         Self::EntryMeta,
         Self::CrossLinks,
+        Self::Spellings,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -142,6 +146,7 @@ impl SectionKind {
             18 => Some(Self::DescendantRomans),
             19 => Some(Self::EntryMeta),
             20 => Some(Self::CrossLinks),
+            21 => Some(Self::Spellings),
             _ => None,
         }
     }
@@ -164,6 +169,7 @@ impl SectionKind {
                 | Self::Sources
                 | Self::EntryMeta
                 | Self::CrossLinks
+                | Self::Spellings
         )
     }
 

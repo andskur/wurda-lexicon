@@ -363,7 +363,8 @@ fn search_headwords(
                 best_by_entry,
                 p.entry_idx,
                 CandidateMatch {
-                    score: 1000,
+                    // A further spelling of the headword ranks just below the headword.
+                    score: if p.secondary == 0 { 1000 } else { 950 },
                     kind_rank: 0,
                     matched: MatchKind::Headword,
                     gloss_preview: None,
@@ -612,6 +613,27 @@ fn search_glosses(
         for gloss in &sense.glosses {
             let full_gloss = pack.string_result(gloss.text)?;
             let trimmed_gloss = full_gloss.trim();
+            if pack.string_result(gloss.lang)? != "en" {
+                // A German word can look like an English one ("gift"), so meanings in another
+                // language rank below every English one and say which language they are in.
+                let stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
+                    .into_iter()
+                    .flat_map(|w| english_singular_candidates(&w))
+                    .collect();
+                if best_for_sense.is_none()
+                    && query_word_stem_sets
+                        .iter()
+                        .all(|req| !req.is_disjoint(&stems))
+                {
+                    let lang = pack.string_result(gloss.lang)?;
+                    best_for_sense = Some((
+                        190,
+                        10,
+                        format!("{}: {trimmed_gloss}", language_name(&lang)),
+                    ));
+                }
+                continue;
+            }
             let is_zoega_gloss = pack.source(gloss.source).ok().is_some_and(|s| {
                 matches!(
                     s,
@@ -667,6 +689,14 @@ fn search_glosses(
     }
 
     Ok(gloss_truncated)
+}
+
+/// Name of a language that packs carry meanings in, or its code.
+fn language_name(code: &str) -> &str {
+    match code {
+        "de" => "German",
+        other => other,
+    }
 }
 
 /// Returns `true` only when every query term matches outside Zoëga parenthetical quotations

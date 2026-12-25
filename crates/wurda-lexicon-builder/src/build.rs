@@ -46,6 +46,7 @@ use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
     SkippedWiktionaryCell,
 };
+use crate::word_list::{WordListError, add_spellings, merge_word_lists};
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
     has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
@@ -97,6 +98,9 @@ pub enum BuildError {
     /// Zoëga dictionary verification, parsing, or ID assignment error.
     #[error("Zoega error: {0}")]
     Zoega(#[from] ZoegaError),
+    /// Word list error.
+    #[error("word list {0}")]
+    WordList(#[from] WordListError),
 
     /// Build configuration or dependency engine validation error.
     #[error("invalid build request: {0}")]
@@ -522,6 +526,49 @@ pub fn run_build_with_options(
             (None, Vec::new())
         };
 
+    // Word lists of the data repository, and further spellings of the headwords.
+    let mut spellings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if lang_cfg.wiktionary_spellings {
+        let lemma_by_id: BTreeMap<&str, &str> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.lemma.as_str()))
+            .collect();
+        for (key, alts) in &alt_spellings_by_key {
+            if let Some(id) = id_by_import_key.get(key)
+                && let Some(lemma) = lemma_by_id.get(id.as_str())
+            {
+                let words = alts
+                    .iter()
+                    .map(|a| a.trim_start_matches('*').to_owned())
+                    .collect();
+                add_spellings(&mut spellings, id, lemma, words);
+            }
+        }
+    }
+    let word_list_stats = if lang_cfg.word_lists.is_empty() {
+        Vec::new()
+    } else {
+        for entry in &entries {
+            working_id_map.ensure_reserved_id(
+                &entry.id,
+                &entry.lemma,
+                &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                req.build_date,
+            );
+        }
+        let root = req.repo.config_path.parent().and_then(Path::parent);
+        merge_word_lists(
+            &lang_cfg.word_lists,
+            root.unwrap_or(Path::new(".")),
+            &config.source.dump_date,
+            req.language,
+            req.build_date,
+            &mut entries,
+            &mut working_id_map,
+            &mut spellings,
+        )?
+    };
+
     if req.mode == BuildMode::Release {
         id_map = working_id_map.clone();
     }
@@ -828,6 +875,11 @@ pub fn run_build_with_options(
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
         write_atomic(&req.output_dir.join("zoega-report.json"), &zbytes)?;
     }
+    if !word_list_stats.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&word_list_stats)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("word-lists.json"), &bytes)?;
+    }
     let report_json_path = req.output_dir.join("report.json");
     let report_md_path = req.output_dir.join("report.md");
     write_atomic(
@@ -862,13 +914,30 @@ pub fn run_build_with_options(
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
+    let mut pack_attribution = pack_attribution.to_owned();
+    for list in &lang_cfg.word_lists {
+        let Some(key) = &list.work else { continue };
+        let work = works.works.get(key).ok_or_else(|| {
+            BuildError::InvalidRequest(format!("word list work '{key}' is not in works.yaml"))
+        })?;
+        let licence = list.licence.clone().unwrap_or_default();
+        let name = format!("{}, {} ({})", work.author, work.title, work.year);
+        pack_attribution = format!("{name}, {licence}; {pack_attribution}");
+        pack_sources.push(PackSource {
+            id: key.clone(),
+            attribution: format!("{name}, {licence}"),
+            name,
+            licence,
+            url: work.url.clone().unwrap_or_default(),
+        });
+    }
     let pack_input = PackInput {
         meta: PackMetaInput {
             data_version: req.data_version.to_owned(),
             languages: vec![req.language.to_owned()],
             sources: pack_sources,
             licence: "CC BY-SA 4.0".to_owned(),
-            attribution: pack_attribution.to_owned(),
+            attribution: pack_attribution,
             builder_version: env!("CARGO_PKG_VERSION").to_owned(),
             alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
             morphology_table_pack: Some(morphology.table_pack_version().to_owned()),
@@ -888,11 +957,12 @@ pub fn run_build_with_options(
     } else {
         None
     };
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended(
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_spellings(
         &pack_input,
         name_elements.as_ref(),
         entry_meta.as_ref(),
         cross_links.as_ref(),
+        &spellings,
     )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
@@ -2256,6 +2326,16 @@ fn map_wiktextract_slot_to_ud(
 ) -> MappedSlot {
     if raw_slot == "untagged" {
         return MappedSlot::Unmapped;
+    }
+    // Readers that know the cell by its position in the table give the slot itself.
+    if raw_slot.contains('=') {
+        return match Slot::parse(raw_slot) {
+            Ok(slot) => MappedSlot::Slot(slot.to_string()),
+            Err(_) => {
+                *unmapped_tags.entry(raw_slot.to_owned()).or_default() += 1;
+                MappedSlot::Unmapped
+            }
+        };
     }
     let is_participle = raw_slot.split('.').any(|t| t == "participle");
     let is_infinitive = raw_slot.split('.').any(|t| t == "infinitive");

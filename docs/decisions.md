@@ -348,3 +348,10 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 ## Format 2.3 compressed FSTs and block sizes
 
 Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) also block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`, matching the existing `MAX_ZSTD_WINDOW_SIZE`). Released `wurda-lexicon` `0.3.0` readers reject those packs cleanly because they require raw FSTs and exact `32 KiB` blocks. Format 2.3 packs therefore require `wurda-lexicon` `0.4` or later. Proto-Germanic packs omit sections 19 and 20, stay at format `2.0..=2.2` with raw FSTs and `32 KiB` blocks, and remain readable by `0.3.0`.
+
+## Old Frisian: word lists and further spellings (format 2.4)
+
+- **Decision:** Words from a printed dictionary and from the family trees of the ancestor languages come in as word lists: JSON Lines files in the data repository in which each row says which entry it joins. The builder does not guess which words belong together. Further spellings of a headword go in the optional section `21` (`SPELLINGS`).
+- **Reason:** Matching words across sources needs judgement, so the choices are data that can be reviewed line by line. Old Frisian texts spell a word in many ways, and a reader who searches one of these spellings should find the word. Readers of format `2.3` ignore section `21` and open the pack without the spellings.
+- **Tables:** Wiktextract gives Old Frisian verb cells without a mood and drops a cell that repeats an earlier one, so the reader (`table_reader = "old-frisian"`) tells the mood by the position in the table. A table with a second stem or a missing part gets no class; its cells are stored as Wiktionary lists them.
+- **Spec section:** `docs/spec.md` (Word lists, Pack format, Folding and search)

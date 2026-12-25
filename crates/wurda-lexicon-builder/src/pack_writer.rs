@@ -10,7 +10,9 @@ use wurda_lexicon::codec::{
     encode_descendant_romans_section, encode_names_section, encode_redirects_section,
     encode_reviews_section, encode_source_record, split_rune_key,
 };
-use wurda_lexicon::extensions::{encode_cross_links_section, encode_entry_meta_section};
+use wurda_lexicon::extensions::{
+    encode_cross_links_section, encode_entry_meta_section, encode_spellings_section,
+};
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
     SectionKind, align_up_16, encode_indexed_blobs, fold_term,
@@ -25,7 +27,8 @@ use wurda_lexicon::{
     FormRow, Gender, Gloss, InscriptionSource, LEMMA_POSTING_SLOT, NameData, NameElementsData,
     NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta, PackSource,
     Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense,
-    SourceId, SourceRef, StringId, WiktionaryForm, WiktionarySource, WorkSource,
+    SourceId, SourceRef, SpellingsRecord, SpellingsSection, StringId, WiktionaryForm,
+    WiktionarySource, WorkSource,
 };
 
 use crate::block_writer::{compress_block_section, compress_block_section_with};
@@ -540,6 +543,24 @@ impl PackWriter {
         entry_meta: Option<&EntryMetaSection>,
         cross_links: Option<&CrossLinksSection>,
     ) -> Result<Vec<u8>, WriterError> {
+        Self::write_with_spellings(
+            input,
+            name_elements,
+            entry_meta,
+            cross_links,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Like [`PackWriter::write_extended`], with further headword spellings by entry ID, stored in
+    /// section 21 (`SPELLINGS`) and found by headword search.
+    pub fn write_with_spellings(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        spellings: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -628,6 +649,7 @@ impl PackWriter {
         let mut gloss_postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         let mut runekey_postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
 
+        let mut spelling_records: Vec<SpellingsRecord> = Vec::new();
         let mut first_pos = Vec::new();
         let mut second_pos = Vec::new();
         let mut counts = PackCounts {
@@ -654,13 +676,31 @@ impl PackWriter {
             let folded_lemma = fold_term(&entry.lemma);
             if !folded_lemma.is_empty() {
                 lemma_postings
-                    .entry(folded_lemma)
+                    .entry(folded_lemma.clone())
                     .or_default()
                     .push(Posting {
                         entry_idx,
                         secondary: 0,
                         flags: 0,
                     });
+            }
+            if let Some(more) = spellings.get(&entry.id).filter(|m| !m.is_empty()) {
+                let folded: BTreeSet<String> = more
+                    .iter()
+                    .map(|s| fold_term(s))
+                    .filter(|f| !f.is_empty() && *f != folded_lemma)
+                    .collect();
+                for key in folded {
+                    lemma_postings.entry(key).or_default().push(Posting {
+                        entry_idx,
+                        secondary: 1,
+                        flags: 0,
+                    });
+                }
+                spelling_records.push(SpellingsRecord {
+                    entry_idx,
+                    spellings: more.clone(),
+                });
             }
 
             for rk in &entry.rune_keys {
@@ -892,6 +932,18 @@ impl PackWriter {
                 compress(&encode_cross_links_section(links)?)?,
             ));
             minor = minor.max(3);
+        }
+
+        if !spelling_records.is_empty() {
+            let section = SpellingsSection {
+                records: spelling_records,
+            };
+            sections.push((
+                SectionKind::Spellings,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_spellings_section(&section)?)?,
+            ));
+            minor = minor.max(4);
         }
 
         assemble_container(&sections, minor)

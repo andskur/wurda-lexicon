@@ -189,6 +189,26 @@ Steps, each logged with counts:
 8. Resolve etymology and descendant targets to IDs.
 9. Write the pack, the SQLite and JSONL exports, the report and the manifest draft.
 
+### Word lists
+
+`word_lists` in the language config names JSON Lines files in the data repository that add to the Wiktionary extract. They are read in order after Wiktionary, so a row can join an entry of Wiktionary or of an earlier list. Unknown fields stop the build with the file and line.
+
+| Field | Meaning |
+| --- | --- |
+| `lemma` | headword without an asterisk |
+| `pos` | part of speech as Wiktextract writes it, `x` when the source does not say |
+| `number` | tells apart words with the same headword and part of speech |
+| `gender` | `m`, `f` or `n` |
+| `spellings` | further spellings of the headword |
+| `meanings` | `lang` and `text`, one sense each; a new entry needs at least one |
+| `locator` | place in the work, for lists with a `work` from `sources/works.yaml` |
+| `page` | Wiktionary page that lists the word, for lists without a `work` |
+| `reconstructed` | the source marks the word as reconstructed |
+| `ancestors` | `relation` (`inherited`, `borrowed`, `uncertain`), `lang`, `term`, `gloss`, the nearest first |
+| `join` | page, part of speech and number of the entry that the row belongs to; the page of a list entry is `<work>:<lemma>`, or `<language>:<lemma>` without a work |
+
+A joined row adds its meanings, source, spellings and missing ancestors, and a gender when the entry has none. The headword and the table stay as they are. `word-lists.json` in the output counts added and joined rows.
+
 ## Pack format
 
 Format major `2` (`2.0`), little endian, read-only, every section aligned to 16 bytes. Format `1.0` was never published and is removed: the reader supports major `2` only.
@@ -227,6 +247,16 @@ All 16 sections below are required in format major `2`:
 | 14 | `ETYM_NODES` | block-compressed | chunked (stride `32`) hash-consed shared descendant DAG nodes |
 | 15 | `SOURCES` | block-compressed | offset-indexed deduplicated source citation records (Wiktionary URLs stored explicitly, never derived) |
 | 16 | `REVIEWS` | raw | deduplicated LEB128 varint review records table, eagerly decoded at `Pack::open` |
+
+Optional sections added by minor versions:
+
+| ID | Section | Minor | Content |
+| --- | --- | --- | --- |
+| 17 | `NAME_ELEMENTS` | 1 | elements of two-part names with their evidence |
+| 18 | `DESCENDANT_ROMANS` | 2 | Wiktionary's Latin spelling of descendant terms |
+| 19 | `ENTRY_META` | 3 | per-entry notes: attested by a dictionary, reconstructed senses, why there is no table |
+| 20 | `CROSS_LINKS` | 3 | links between the packs of two languages |
+| 21 | `SPELLINGS` | 4 | further spellings of a headword: postcard-encoded records `(entry_idx, spellings)` in strictly increasing order, none empty. `FST_LEMMA` finds them too, with a non-zero secondary value |
 
 ### Block-compressed container
 
@@ -290,6 +320,7 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | Match | Score |
 | --- | --- |
 | Exact headword | 1000 |
+| Exact further spelling of the headword (`SPELLINGS`) | 950 |
 | A gloss equal to the query, first sense | 900 |
 | A gloss equal to the query, other sense | 850 |
 | Headword prefix | 700 minus the extra letters, at least 600 |
@@ -297,6 +328,9 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | Exact inflected form | 550 |
 | Headword with one edit | 500 |
 | Headword with two edits | 400 |
+| Every query word in one gloss of another language than English | 190 |
+
+A meaning in another language ranks below every English one, because a German word can look like an English one (*Gift* is "poison"). Its preview names the language: `German: gift`.
 
 ## Reader
 

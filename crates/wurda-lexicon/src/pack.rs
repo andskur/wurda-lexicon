@@ -20,8 +20,8 @@ use crate::codec::{
 };
 use crate::error::PackError;
 use crate::extensions::{
-    CrossLinksSection, EntryMetaRecord, EntryMetaSection, decode_cross_links_section,
-    decode_entry_meta_section,
+    CrossLinksSection, EntryMetaRecord, EntryMetaSection, SpellingsSection,
+    decode_cross_links_section, decode_entry_meta_section, decode_spellings_section,
 };
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -117,6 +117,7 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
+    spellings: SpellingsSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -280,6 +281,16 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let spellings = known[(SectionKind::Spellings.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::Spellings.as_u32())?;
+                decode_spellings_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
             let (range, flags) = take(kind)?;
             let span = read_section_span(range, flags, kind.as_u32())?;
@@ -317,6 +328,7 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
+                spellings,
                 redirects,
                 reviews,
                 fst_id,
@@ -885,6 +897,17 @@ impl Pack {
             .map(|i| &recs[i])
     }
 
+    /// Returns further spellings of the headword of entry `id` from section `21`, in the order
+    /// of their sources.
+    pub fn spellings(&self, id: &str) -> &[String] {
+        let recs = &self.inner.spellings.records;
+        self.resolve_lookup_index(id)
+            .ok()
+            .and_then(|idx| recs.binary_search_by_key(&idx, |r| r.entry_idx).ok())
+            .map(|i| recs[i].spellings.as_slice())
+            .unwrap_or_default()
+    }
+
     /// Returns local entry indices linking to external `target_id` from section `20`.
     pub fn cross_links_to(&self, target_id: &str) -> Vec<EntryRef> {
         let buckets = &self.inner.cross_links.buckets;
@@ -1349,7 +1372,7 @@ impl EtymologyView {
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 20],
+    known: [Option<(Range<usize>, u32)>; SectionKind::ALL.len()],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1357,7 +1380,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 20] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; SectionKind::ALL.len()] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;

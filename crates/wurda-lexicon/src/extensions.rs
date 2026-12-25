@@ -40,6 +40,22 @@ pub struct CrossLinksSection {
     pub buckets: Vec<CrossLinkBucket>,
 }
 
+/// Further spellings of one headword.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpellingsRecord {
+    /// Zero-based entry index in `ENTRIES`.
+    pub entry_idx: u32,
+    /// Spellings other than the headword, in the order of the source.
+    pub spellings: Vec<String>,
+}
+
+/// Optional section `21` (`SPELLINGS`), sorted strictly by `entry_idx`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpellingsSection {
+    /// Records sorted by strictly increasing `entry_idx`.
+    pub records: Vec<SpellingsRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CompactEntryMetaRecord {
     entry_idx: u32,
@@ -233,6 +249,47 @@ pub fn decode_cross_links_section(
     Ok(section)
 }
 
+/// Encodes [`SpellingsSection`] into raw bytes for `SectionKind::Spellings` (21).
+pub fn encode_spellings_section(section: &SpellingsSection) -> Result<Vec<u8>, PackError> {
+    postcard::to_stdvec(section)
+        .map_err(|err| PackError::Archive(format!("failed to encode SPELLINGS: {err}")))
+}
+
+/// Decodes and validates [`SpellingsSection`] from raw bytes of section `21`.
+pub fn decode_spellings_section(
+    bytes: &[u8],
+    entry_count: u32,
+) -> Result<SpellingsSection, PackError> {
+    let (section, rem) = postcard::take_from_bytes::<SpellingsSection>(bytes)
+        .map_err(|err| PackError::Archive(format!("invalid SPELLINGS section: {err}")))?;
+    if !rem.is_empty() {
+        return Err(PackError::Archive(
+            "trailing bytes in SPELLINGS section".to_owned(),
+        ));
+    }
+    let mut prev: Option<u32> = None;
+    for rec in &section.records {
+        if rec.entry_idx >= entry_count {
+            return Err(PackError::Bounds(format!(
+                "SPELLINGS entry_idx {} out of bounds (count={entry_count})",
+                rec.entry_idx
+            )));
+        }
+        if prev.is_some_and(|p| rec.entry_idx <= p) {
+            return Err(PackError::Archive(
+                "SPELLINGS records must be sorted strictly by entry_idx".to_owned(),
+            ));
+        }
+        if rec.spellings.is_empty() || rec.spellings.iter().any(String::is_empty) {
+            return Err(PackError::Archive(
+                "SPELLINGS records must not be empty".to_owned(),
+            ));
+        }
+        prev = Some(rec.entry_idx);
+    }
+    Ok(section)
+}
+
 /// All 16 inflected forms of `maðr` (masculine consonant stem `noun.c1.m`) used for
 /// verified `-maðr` compounds (for example `úlundarmaðr`).
 const MADR_SUFFIX_SLOTS: [(&str, &[&str]); 16] = [
@@ -314,6 +371,31 @@ mod tests {
         let bytes = encode_entry_meta_section(&sec).expect("encode");
         assert_eq!(decode_entry_meta_section(&bytes, 1).expect("decode"), sec);
         assert!(decode_entry_meta_section(&bytes, 0).is_err());
+    }
+
+    #[test]
+    fn spellings_roundtrip_and_order() {
+        let rec = |entry_idx, s: &str| SpellingsRecord {
+            entry_idx,
+            spellings: vec![s.to_owned()],
+        };
+        let sec = SpellingsSection {
+            records: vec![rec(0, "schelda"), rec(2, "menska")],
+        };
+        let bytes = encode_spellings_section(&sec).expect("encode");
+        assert_eq!(decode_spellings_section(&bytes, 3).expect("decode"), sec);
+        assert!(decode_spellings_section(&bytes, 2).is_err());
+        for bad in [
+            vec![rec(2, "a"), rec(0, "b")],
+            vec![rec(0, "")],
+            vec![SpellingsRecord {
+                entry_idx: 0,
+                spellings: Vec::new(),
+            }],
+        ] {
+            let bytes = encode_spellings_section(&SpellingsSection { records: bad }).expect("enc");
+            assert!(decode_spellings_section(&bytes, 3).is_err());
+        }
     }
 
     #[test]

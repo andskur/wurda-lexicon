@@ -90,6 +90,35 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          "table_reader": {
+            "enum": ["proto-germanic", "old-norse", "old-frisian"]
+          },
+          "head_gender": {
+            "type": "boolean"
+          },
+          "plus_etymology_templates": {
+            "type": "boolean"
+          },
+          "spelling_replacements": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "wiktionary_spellings": {
+            "type": "boolean"
+          },
+          "word_lists": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["file"],
+              "properties": {
+                "file": { "type": "string", "minLength": 1 },
+                "work": { "type": "string", "minLength": 1 },
+                "licence": { "type": "string", "minLength": 1 }
+              }
+            }
           }
         }
       }

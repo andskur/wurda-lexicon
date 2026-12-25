@@ -9,6 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, OverrideKind, Pos, ReviewStatus};
 
 use crate::extract::{LineReadError, MAX_JSONL_LINE_BYTES, TableReader, read_bounded_line};
+use crate::old_frisian;
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
     GlossInput, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput,
@@ -148,17 +149,17 @@ pub fn is_runic_headword(lemma: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct RawRecord {
-    word: String,
+pub(crate) struct RawRecord {
+    pub(crate) word: String,
     lang_code: String,
     pos: String,
     original_title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     etymology_number: Option<String>,
     #[serde(default)]
-    head_templates: Vec<RawTemplate>,
+    pub(crate) head_templates: Vec<RawTemplate>,
     #[serde(default)]
-    inflection_templates: Vec<RawTemplate>,
+    pub(crate) inflection_templates: Vec<RawTemplate>,
     #[serde(default)]
     senses: Vec<RawSense>,
     etymology_text: Option<String>,
@@ -167,14 +168,14 @@ struct RawRecord {
     #[serde(default)]
     descendants: Vec<RawDescendant>,
     #[serde(default)]
-    forms: Vec<RawForm>,
+    pub(crate) forms: Vec<RawForm>,
 }
 
 #[derive(Deserialize)]
-struct RawTemplate {
-    name: String,
+pub(crate) struct RawTemplate {
+    pub(crate) name: String,
     #[serde(default)]
-    args: BTreeMap<String, serde_json::Value>,
+    pub(crate) args: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -195,10 +196,11 @@ struct RawSense {
 }
 
 #[derive(Deserialize)]
-struct RawForm {
-    form: String,
+pub(crate) struct RawForm {
+    pub(crate) form: String,
     #[serde(default)]
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -479,7 +481,11 @@ fn map_record(
 ) -> Result<MapOutcome, String> {
     let lemma_raw = rec.word.trim();
     let lemma_stripped = lemma_raw.strip_prefix('*').unwrap_or(lemma_raw);
-    let lemma: String = lemma_stripped.nfc().collect();
+    let page_lemma: String = lemma_stripped.nfc().collect();
+    let lemma = match options.table_reader {
+        TableReader::OldFrisian => old_frisian::headword(rec).unwrap_or(page_lemma),
+        _ => page_lemma,
+    };
     if lemma.is_empty() {
         return Err("empty lemma".to_owned());
     }
@@ -501,14 +507,27 @@ fn map_record(
         date: None,
     };
 
-    let gender_val = extract_gender(rec, pos, options);
+    let mut gender_val = extract_gender(rec, pos, options);
+    if options.table_reader == TableReader::OldFrisian {
+        gender_val = old_frisian::table_gender(rec).or(gender_val);
+    }
     let gender = gender_val.map(|g| FactInput {
         value: g,
         source: source.clone(),
         review: review.clone(),
     });
 
-    let class_info = map_class(rec, pos, gender_val, options);
+    let (class_info, own_stems) = if options.table_reader == TableReader::OldFrisian {
+        let (class_id, stems) = old_frisian::class_and_stems(rec);
+        let info = ClassInfo {
+            class_id,
+            unmapped: None,
+            needs_override_review: false,
+        };
+        (info, stems)
+    } else {
+        (map_class(rec, pos, gender_val, options), None)
+    };
     let class = class_info.class_id.as_ref().map(|c| FactInput {
         value: c.clone(),
         source: source.clone(),
@@ -516,14 +535,14 @@ fn map_record(
     });
 
     let overrides = match options.table_reader {
-        TableReader::ProtoGermanic => Vec::new(),
+        TableReader::ProtoGermanic | TableReader::OldFrisian => Vec::new(),
         TableReader::OldNorse => {
             extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review)
         }
     };
 
     let (stem_vals, stem_warning) = extract_stems(rec);
-    let stems = stem_vals.map(|s| FactInput {
+    let stems = stem_vals.or(own_stems).map(|s| FactInput {
         value: s,
         source: source.clone(),
         review: review.clone(),
@@ -556,6 +575,7 @@ fn map_record(
         skipped_cells,
     } = match options.table_reader {
         TableReader::OldNorse => map_non_wiktionary_forms(rec, &lemma, pos),
+        TableReader::OldFrisian => old_frisian::table_forms(rec, pos),
         TableReader::ProtoGermanic => NonWiktionaryForms {
             primary: map_wiktionary_forms(rec, pos),
             extra: Vec::new(),
@@ -601,7 +621,7 @@ fn map_record(
     })
 }
 
-fn percent_encode_wiki_path(page: &str) -> String {
+pub(crate) fn percent_encode_wiki_path(page: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(page.len());
     for byte in page.bytes() {
@@ -628,7 +648,7 @@ fn percent_encode_wiki_path(page: &str) -> String {
     out
 }
 
-fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
+pub(crate) fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
     match pos {
         "noun" => Some((Pos::Noun, None)),
         "name" => Some((Pos::Propn, None)),
@@ -636,7 +656,7 @@ fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
         "adj" => Some((Pos::Adj, None)),
         "adv" => Some((Pos::Adv, None)),
         "pron" => Some((Pos::Pron, None)),
-        "det" => Some((Pos::Det, None)),
+        "det" | "article" => Some((Pos::Det, None)),
         "num" => Some((Pos::Num, None)),
         "prep" => Some((Pos::Adp, None)),
         "conj" => Some((Pos::Cconj, None)),
@@ -648,7 +668,7 @@ fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
     }
 }
 
-fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
+pub(crate) fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
     tpl.args
         .get(key)
         .and_then(|v| v.as_str())
@@ -1674,12 +1694,12 @@ fn is_mediopassive_verb_block(block: &FormBlock<'_>) -> bool {
     total > 0 && mp * 2 > total
 }
 
-struct NonWiktionaryForms {
-    primary: Vec<WiktionaryFormInput>,
-    extra: Vec<WiktionaryFormInput>,
-    defective_slots: Vec<String>,
-    is_defective_table: bool,
-    skipped_cells: Vec<(String, String)>,
+pub(crate) struct NonWiktionaryForms {
+    pub(crate) primary: Vec<WiktionaryFormInput>,
+    pub(crate) extra: Vec<WiktionaryFormInput>,
+    pub(crate) defective_slots: Vec<String>,
+    pub(crate) is_defective_table: bool,
+    pub(crate) skipped_cells: Vec<(String, String)>,
 }
 
 fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktionaryForms {

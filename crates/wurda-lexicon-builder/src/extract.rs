@@ -140,6 +140,27 @@ pub struct LanguageConfig {
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]
     pub spelling_replacements: BTreeMap<char, String>,
+    /// When `true`, the alternative forms that Wiktionary lists are stored as further spellings
+    /// of the headword and found by search.
+    #[serde(default)]
+    pub wiktionary_spellings: bool,
+    /// Word lists in this repository that add words and meanings to the Wiktionary extract.
+    #[serde(default)]
+    pub word_lists: Vec<WordListConfig>,
+}
+
+/// One word list from `[[language.<lang>.word_lists]]`, see [`crate::word_list`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordListConfig {
+    /// Path of the JSON Lines file, relative to the root of the data repository.
+    pub file: String,
+    /// Key of the work in `sources/works.yaml`, for lists transcribed from a book.
+    #[serde(default)]
+    pub work: Option<String>,
+    /// Licence of the work, shown in the pack's source list.
+    #[serde(default)]
+    pub licence: Option<String>,
 }
 
 /// Wiktionary table reader selected by `table_reader` in `config/<lang>.toml`.
@@ -151,6 +172,8 @@ pub enum TableReader {
     ProtoGermanic,
     /// Reads Old Norse (`non-*`) templates and tables.
     OldNorse,
+    /// Reads Old Frisian (`ofs-*`) templates and tables, verb tables by cell position.
+    OldFrisian,
 }
 
 /// `[release]` section from `config/build.toml`.
