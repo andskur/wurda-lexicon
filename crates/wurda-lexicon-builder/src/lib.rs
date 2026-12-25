@@ -8,6 +8,7 @@ pub mod build;
 pub mod curated;
 pub mod export;
 pub mod extract;
+mod gothic;
 pub mod ids;
 pub mod import;
 pub mod name_elements;
@@ -57,8 +58,8 @@ pub use import::{
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
-    FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+    FormOverrideInput, GlossInput, NameInput, OptionalSections, PackInput, PackMetaInput,
+    PackWriter, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput, WriterError,
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};

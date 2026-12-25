@@ -12,10 +12,10 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
-    CrossLinkBucket, CrossLinksSection, DataVersion, EntryMetaRecord, EntryMetaSection,
-    EtymologyRelation, FormOrigin, Gender, ManifestError, NameElementsData, NameKind, NameSource,
-    OverrideKind, Pack, PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget,
-    ReleaseManifest, sha256_hex,
+    CrossLinkBucket, CrossLinksSection, DataVersion, EntryExtrasSection, EntryMetaRecord,
+    EntryMetaSection, EntrySpellings, EtymologyRelation, FormOrigin, Gender, ManifestError,
+    NameElementsData, NameKind, NameSource, OverrideKind, Pack, PackError, PackSource, Pos,
+    Position, RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -39,8 +39,8 @@ use crate::import::{
 };
 use crate::name_elements::{load_name_elements_file, validate_name_elements};
 use crate::pack_writer::{
-    DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, PackInput, PackMetaInput,
-    PackWriter, ReviewInput, SourceInput, WriterError,
+    DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, OptionalSections,
+    PackInput, PackMetaInput, PackWriter, ReviewInput, SourceInput, WriterError,
 };
 use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
@@ -281,6 +281,17 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn disambiguate_shared_etymology_numbers(imported: &mut [ImportedEntry]) {
+    let mut seen: BTreeMap<crate::import::ImportKey, u32> = BTreeMap::new();
+    for item in imported {
+        let count = seen.entry(item.key.clone()).or_default();
+        *count += 1;
+        if *count > 1 {
+            item.key.etymology_number = format!("{}-{count}", item.key.etymology_number);
+        }
+    }
+}
+
 fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
     let mut used_nums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut empty_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
@@ -397,6 +408,8 @@ pub fn run_build_with_options(
         table_reader: lang_cfg.table_reader,
         head_gender: lang_cfg.head_gender,
         plus_etymology_templates: lang_cfg.plus_etymology_templates,
+        headword: lang_cfg.headword,
+        search_spellings: lang_cfg.search_spellings,
     };
     let import_report =
         stream_verify_and_import(&config, req.extract_path, req.language, &import_opts)?;
@@ -427,6 +440,7 @@ pub fn run_build_with_options(
     let defective_slots_by_idx = import_report.defective_wiktionary_slots;
     let defective_table_indices = import_report.defective_table_indices;
     let skipped_cells_by_idx = import_report.skipped_wiktionary_cells;
+    let search_spellings_by_idx = import_report.search_spellings;
     let wiktionary_forms_lead = lang_cfg
         .wiktionary_forms_lead
         .unwrap_or(lang_cfg.dictionary_attested);
@@ -435,6 +449,9 @@ pub fn run_build_with_options(
     let mut imported_work = import_report.imported;
     if lang_cfg.disambiguate_duplicate_keys {
         disambiguate_duplicate_import_keys(&mut imported_work);
+    }
+    if lang_cfg.disambiguate_shared_numbers {
+        disambiguate_shared_etymology_numbers(&mut imported_work);
     }
     let key_by_idx: Vec<crate::import::ImportKey> =
         imported_work.iter().map(|i| i.key.clone()).collect();
@@ -478,6 +495,17 @@ pub fn run_build_with_options(
                 .entry(id.clone())
                 .or_default()
                 .extend(slots);
+        }
+    }
+    let mut spellings_by_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (idx, spellings) in search_spellings_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            spellings_by_id
+                .entry(id.clone())
+                .or_default()
+                .extend(spellings);
         }
     }
     let mut defective_table_ids: BTreeSet<String> = BTreeSet::new();
@@ -893,11 +921,18 @@ pub fn run_build_with_options(
     } else {
         None
     };
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended(
+    let entry_extras = EntryExtrasSection {
+        spellings: build_entry_spellings(&pack_input.entries, &spellings_by_id),
+        text: None,
+    };
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_sections(
         &pack_input,
-        name_elements.as_ref(),
-        entry_meta.as_ref(),
-        cross_links.as_ref(),
+        OptionalSections {
+            name_elements: name_elements.as_ref(),
+            entry_meta: entry_meta.as_ref(),
+            cross_links: cross_links.as_ref(),
+            entry_extras: Some(&entry_extras),
+        },
     )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
@@ -2359,6 +2394,24 @@ fn map_wiktextract_slot_to_ud(
     }
 }
 
+/// Lists the other spellings of every entry in the order the pack writer numbers the entries.
+fn build_entry_spellings(
+    entries: &[EntryInput],
+    by_id: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<EntrySpellings> {
+    let mut ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.iter()
+        .enumerate()
+        .filter_map(|(idx, id)| {
+            by_id.get(*id).map(|spellings| EntrySpellings {
+                entry_idx: idx as u32,
+                spellings: spellings.iter().cloned().collect(),
+            })
+        })
+        .collect()
+}
+
 fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
     let mut sorted: Vec<&EntryInput> = entries.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2471,13 +2524,9 @@ fn spell_entries_and_forms(
             let res = if let Some(cached) = lemma_cache.get(&key) {
                 cached.clone()
             } else {
-                let computed = compute_rune_keys_traced(
-                    alphabet,
-                    lemma_spelling_input,
-                    pairing_id,
-                    rune_keys,
-                )
-                .map_err(|e| e.to_string());
+                let computed =
+                    compute_rune_keys_traced(alphabet, lemma_spelling_input, pairing_id, rune_keys)
+                        .map_err(|e| e.to_string());
                 lemma_cache.insert(key, computed.clone());
                 computed
             };
@@ -2511,13 +2560,9 @@ fn spell_entries_and_forms(
                 let res = if let Some(cached) = form_cache.get(&key) {
                     cached.clone()
                 } else {
-                    let computed = compute_rune_keys_untraced(
-                        alphabet,
-                        spelling_input,
-                        pairing_id,
-                        rune_keys,
-                    )
-                    .map_err(|e| e.to_string());
+                    let computed =
+                        compute_rune_keys_untraced(alphabet, spelling_input, pairing_id, rune_keys)
+                            .map_err(|e| e.to_string());
                     form_cache.insert(key, computed.clone());
                     computed
                 };

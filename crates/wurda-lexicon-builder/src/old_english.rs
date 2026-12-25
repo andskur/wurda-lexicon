@@ -135,11 +135,15 @@ fn map_adj_class(rec: &RawRecord, lemma: &str) -> ClassInfo {
     {
         return unmapped(Some("no ang-adecl table".to_owned()));
     }
-    if lemma.ends_with("iġ") {
-        return mapped("adj.ig");
-    }
     if lemma.ends_with('e') {
         return mapped("adj.ja");
+    }
+    // The words in -iġ that lose the i before an ending (hāliġ, hālġe) have a class of their own.
+    if lemma.strip_suffix("iġ").is_some_and(|stem| {
+        let short = format!("{stem}ġe");
+        rec.forms.iter().any(|f| f.form.nfc().eq(short.nfc()))
+    }) {
+        return mapped("adj.ig");
     }
     let (_, blocks) = split_form_blocks(&rec.forms);
     let feminine = blocks
@@ -287,6 +291,11 @@ impl Collector {
         if form.is_empty() || form == "?" {
             return;
         }
+        if form.contains('*') {
+            self.skipped
+                .push((form.to_owned(), "asterisk inside a cell".to_owned()));
+            return;
+        }
         if let Some(reason) = check_non_cell_validity(lemma, form) {
             self.skipped.push((form.to_owned(), reason.to_owned()));
             return;
@@ -310,7 +319,10 @@ pub(crate) fn map_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktionary
 
     match pos {
         Pos::Noun | Pos::Propn => {
-            for block in blocks.iter().filter(|b| b.header != "strong" && b.header != "weak") {
+            for block in blocks
+                .iter()
+                .filter(|b| b.header != "strong" && b.header != "weak")
+            {
                 for fm in block.rows.iter().filter(|f| !is_metadata(f)) {
                     if has(fm, "singular") || has(fm, "plural") {
                         out.cells(lemma, plain_slots(fm, None), &fm.form);
@@ -398,7 +410,11 @@ fn plain_slots(fm: &RawForm, strength: Option<&str>) -> Vec<String> {
     ];
     const GENDERS: [&str; 3] = ["masculine", "feminine", "neuter"];
     let present = |set: &[&'static str]| -> Vec<Option<&'static str>> {
-        let found: Vec<_> = set.iter().filter(|t| has(fm, t)).map(|t| Some(*t)).collect();
+        let found: Vec<_> = set
+            .iter()
+            .filter(|t| has(fm, t))
+            .map(|t| Some(*t))
+            .collect();
         if found.is_empty() { vec![None] } else { found }
     };
     let rest: Vec<&str> = fm

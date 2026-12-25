@@ -32,8 +32,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "ba1e0a070ebaadcc95bcc72206b098be1c1ef88a" } # OLD-ENGLISH-STAGE-DEP
-wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "5a5ff7fb5b8a86a2792776e1232a9298680c6716" } # OLD-ENGLISH-STAGE-DEP
+wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "4cbe79e144f4a02e66589d4dbe4c6031b51e6921" } # OLD-ENGLISH-STAGE-DEP
+wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "e2b212f2c835f63210fafcbacebb4b0375b786ff" } # OLD-ENGLISH-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]

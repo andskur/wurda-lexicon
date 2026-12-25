@@ -100,6 +100,10 @@ pub struct LanguageConfig {
     /// sharing the same `(page, pos, "")` key in file order before ID assignment.
     #[serde(default)]
     pub disambiguate_duplicate_keys: bool,
+    /// When `true`, records that share even their etymology number get a suffix (`1-2`) in file
+    /// order. Without it such records are reported as ambiguous and left out.
+    #[serde(default)]
+    pub disambiguate_shared_numbers: bool,
     /// When `true`, skip Wiktionary records whose senses are all tagged `"form-of"`.
     #[serde(default)]
     pub skip_form_of: bool,
@@ -144,6 +148,26 @@ pub struct LanguageConfig {
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]
     pub spelling_replacements: BTreeMap<char, String>,
+    /// Where the headword of a record comes from.
+    #[serde(default)]
+    pub headword: HeadwordSource,
+    /// When `true`, alternative spellings find their word in a search. A record that is only an
+    /// alternative spelling and has no inflection table is then no entry of its own.
+    #[serde(default)]
+    pub search_spellings: bool,
+}
+
+/// Source of the headword selected by `headword` in `config/<lang>.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeadwordSource {
+    /// The page title.
+    #[default]
+    Page,
+    /// The Latin transliteration, for languages whose page titles are in another script.
+    Romanization,
+    /// The headword line, which can have length marks that the page title leaves out.
+    Canonical,
 }
 
 /// Wiktionary table reader selected by `table_reader` in `config/<lang>.toml`.
@@ -155,6 +179,8 @@ pub enum TableReader {
     ProtoGermanic,
     /// Reads Old Norse (`non-*`) templates and tables.
     OldNorse,
+    /// Reads Gothic (`got-*`) templates and tables by their position.
+    Gothic,
     /// Reads Old English (`ang-*`) templates and tables.
     OldEnglish,
 }

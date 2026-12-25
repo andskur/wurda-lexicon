@@ -348,3 +348,16 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 ## Format 2.3 compressed FSTs and block sizes
 
 Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) also block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`, matching the existing `MAX_ZSTD_WINDOW_SIZE`). Released `wurda-lexicon` `0.3.0` readers reject those packs cleanly because they require raw FSTs and exact `32 KiB` blocks. Format 2.3 packs therefore require `wurda-lexicon` `0.4` or later. Proto-Germanic packs omit sections 19 and 20, stay at format `2.0..=2.2` with raw FSTs and `32 KiB` blocks, and remain readable by `0.3.0`.
+
+## 2026-12-25: Gothic import and section 21
+
+- **Question:** How the Gothic Wiktionary extract is read, and where alternative spellings and text references are stored.
+- **Options:** Rules tied to the language code vs settings in the language's config file; page titles vs transliterations as headwords; dropping alternative-spelling pages vs making them entries vs making them searchable.
+- **Choice:**
+  - Headwords come from the setting `headword`: `page` (default), `romanization` (the form tagged `romanization`, else the transliteration in the headword line) or `canonical` (the form tagged `canonical`). The page title stays the import key and the source link.
+  - `search_spellings = true` keeps alternative spellings. A page that is only an alternative spelling and has no table of its own becomes a search term of the main word, not an entry.
+  - `disambiguate_shared_numbers = true` keeps records that share a page, part of speech and etymology number (`wisan` "to be" and `wisan` "to remain").
+  - `table_reader = "gothic"` reads the tables by the position of a cell. Wiktextract tags the passive `error-unrecognized-form`, does not separate the indicative from the subjunctive, and leaves out a cell that repeats an earlier one. Cells that do not fit the layout are reported, never guessed.
+  - Optional section `21` (`ENTRY_EXTRAS`) holds the search spellings, and for a language with an attesting text the verses of each spelling. Packs without it are unchanged.
+- **Reason:** A new language needs a config file, not a new check for its code. The word `iudaius` is found under `judaius` without a second entry that has no meaning of its own.
+- **Spec section:** `docs/spec.md` (Pack format, Builder config)
