@@ -20,8 +20,9 @@ use crate::codec::{
 };
 use crate::error::PackError;
 use crate::extensions::{
-    CrossLinksSection, EntryMetaRecord, EntryMetaSection, decode_cross_links_section,
-    decode_entry_meta_section,
+    CrossLinksSection, EntryMetaRecord, EntryMetaSection, RunicSpellingEntry,
+    RunicSpellingsSection, decode_cross_links_section, decode_entry_meta_section,
+    decode_runic_spellings_section,
 };
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -118,6 +119,7 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
+    runic_spellings: RunicSpellingsSection,
     text_forms: TextFormsSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
@@ -282,6 +284,16 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let runic_spellings = known[(SectionKind::RunicSpellings.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::RunicSpellings.as_u32())?;
+                decode_runic_spellings_section(span.as_ref(), entries.count, sources.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let text_forms = known[(SectionKind::TextForms.as_u32() as usize) - 1]
             .as_ref()
             .map(|(range, flags)| {
@@ -329,6 +341,7 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
+                runic_spellings,
                 text_forms,
                 redirects,
                 reviews,
@@ -909,6 +922,23 @@ impl Pack {
             .iter()
             .filter_map(|&i| self.entry_by_index(i).map(|v| v.to_ref()))
             .collect()
+    }
+
+    /// Returns Wiktionary runic spellings attached to `entry_idx` from section `21`.
+    pub fn runic_spellings(&self, entry_idx: u32) -> &[RunicSpellingEntry] {
+        let recs = &self.inner.runic_spellings.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| recs[i].spellings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns Wiktionary runic spellings attached to entry ID `id` (following redirects).
+    pub fn runic_spellings_for_id(&self, id: &str) -> &[RunicSpellingEntry] {
+        match self.resolve_lookup_index(id) {
+            Ok(idx) => self.runic_spellings(idx),
+            Err(_) => &[],
+        }
     }
 
     /// Returns the optional word forms with their places in texts from section `22`.

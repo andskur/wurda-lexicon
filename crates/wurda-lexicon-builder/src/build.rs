@@ -628,7 +628,7 @@ pub fn run_build_with_options(
     }
 
     let mut redirects = collect_redirects(&working_id_map);
-    let active_ids: BTreeSet<String> = working_id_map
+    let mut active_ids: BTreeSet<String> = working_id_map
         .entries()
         .values()
         .filter(|e| e.state == IdState::Active)
@@ -673,7 +673,7 @@ pub fn run_build_with_options(
         }
         redirects.sort_by(|a, b| a.old_id.cmp(&b.old_id));
     }
-    let redirect_map: BTreeMap<String, RedirectTarget> = redirects
+    let mut redirect_map: BTreeMap<String, RedirectTarget> = redirects
         .iter()
         .map(|r| (r.old_id.clone(), r.target.clone()))
         .collect();
@@ -777,6 +777,24 @@ pub fn run_build_with_options(
         &mut report,
     )?;
 
+    // Step 7b: Fold Wiktionary "Runic spelling of ..." entries onto their exact-lemma target
+    // headwords, recording redirects and keeping standalone rune/sign entries intact.
+    let (runic_spellings, runic_report) =
+        crate::runic_spellings::fold_runic_spelling_entries(&mut entries, &mut redirects);
+    if runic_report.folded_count > 0 {
+        for item in &runic_report.entries {
+            if item.action == "folded" {
+                active_ids.remove(&item.old_id);
+                if let Some(target_id) = item.targets.first() {
+                    redirect_map.insert(
+                        item.old_id.clone(),
+                        RedirectTarget::Redirect(target_id.clone()),
+                    );
+                }
+            }
+        }
+    }
+
     // Step 8: Resolve cross-language links (if `--cross-pack` is supplied), then intra-pack
     // etymology and descendant targets.
     let (cross_links, cross_target_ids) = if let Some(cross_path) = extra.cross_pack {
@@ -819,6 +837,11 @@ pub fn run_build_with_options(
     )?;
 
     fs::create_dir_all(req.output_dir)?;
+    if runic_report.total_inspected > 0 {
+        let rbytes = serde_json::to_vec_pretty(&runic_report)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("runic-spellings-report.json"), &rbytes)?;
+    }
     if let Some(ref zstats) = zoega_stats {
         let zbytes = serde_json::to_vec_pretty(zstats)
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
@@ -884,11 +907,12 @@ pub fn run_build_with_options(
     } else {
         None
     };
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended(
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_extended_with_runic(
         &pack_input,
         name_elements.as_ref(),
         entry_meta.as_ref(),
         cross_links.as_ref(),
+        &runic_spellings,
     )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
