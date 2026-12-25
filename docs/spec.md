@@ -228,6 +228,14 @@ All 16 sections below are required in format major `2`:
 | 15 | `SOURCES` | block-compressed | offset-indexed deduplicated source citation records (Wiktionary URLs stored explicitly, never derived) |
 | 16 | `REVIEWS` | raw | deduplicated LEB128 varint review records table, eagerly decoded at `Pack::open` |
 
+Optional sections of later minor versions:
+
+| ID | Section | Since | Content |
+| --- | --- | --- | --- |
+| 22 | `TEXT_FORMS` | 2.4 | block-compressed postcard record: the related language, the display names, the inscription number prefixes of the same place, the texts (name, manuscript, edition) and, per entry, the forms with their places in each text, the headword as printed, the grammar note and the spelling the rune rules read. Every form row index points into the entry's `FORMS` record. |
+
+Sections 17 to 20 are described in `docs/decisions.md` and in the crate documentation. Section 21 is `RUNIC_SPELLINGS`, described in the crate documentation.
+
 ### Block-compressed container
 
 When `flags & 0x0000_0001 != 0`, the section payload is:
@@ -325,6 +333,15 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | `LICENSE`, `ATTRIBUTION.md` | CC BY-SA 4.0 and the attribution text |
 
 CI builds everything and opens a draft release. The maintainer reviews the report, signs the manifest and the pack offline with `wurda sign`, attaches the signatures and publishes. No CI job or agent holds the private key.
+
+## Packs from the word list of a text edition
+
+`wurda-lexicon-build --word-list <word-list.toml>` builds a pack for a language known from a few texts. The word list is a JSON Lines file, one word per line, read from the glossary of an edition: headword, part of speech, meanings in English and in the language of the edition, and every form with its places. The configuration (`schemas/word-list.schema.json`) names the texts, the sources, the checksum of the list and the rules that respell a headword for the rune rules of the related language.
+
+- Nothing is generated: no paradigm tables, no inflection classes, no meanings from the related language.
+- A form without a place, a link without a reason, a link to a missing entry and a list with another checksum are refused.
+- The pack is used beside the pack of the related language (`--cross-pack`), which the links were checked against. `Pack::text_forms()` tells an app which language it belongs beside.
+- A word with a sound that has no sourced rune rule gets no runic spelling. The yr rune is taken from the related word; a final r without a related word gets no runic spelling.
 
 ## Diff report
 

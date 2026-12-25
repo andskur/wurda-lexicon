@@ -5,6 +5,13 @@ All notable changes to `wurda-lexicon` and `wurda-lexicon-builder` are documente
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Optional pack format `2.4` `TEXT_FORMS` section (`22`): word forms with their places in the texts of an edition, read with `Pack::text_forms()` and `Pack::text_forms_for()`.
+- `wurda-lexicon-build --word-list` and `build_word_list_pack`: builds a small pack from the checked word list of a text edition, linked to the pack of a related language.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

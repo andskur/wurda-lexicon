@@ -21,6 +21,7 @@ use wurda_lexicon::names::encode_name_elements_section;
 use wurda_lexicon::record_codec::{
     encode_entry_record, encode_etym_node, encode_etym_record, encode_forms_record,
 };
+use wurda_lexicon::text_forms::encode_text_forms_section;
 use wurda_lexicon::{
     AffixKind, CrossLinksSection, DescendantNode, EntryEtymology, EntryForms, EntryMetaSection,
     EntryRecord, EtymNodeId, EtymologyLink, EtymologyRelation, Fact, FormOrigin, FormOverride,
@@ -28,7 +29,7 @@ use wurda_lexicon::{
     NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta, PackSource,
     Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef,
     RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection, Sense, SourceId, SourceRef,
-    StringId, WiktionaryForm, WiktionarySource, WorkSource,
+    StringId, TextFormsSection, WiktionaryForm, WiktionarySource, WorkSource,
 };
 
 use crate::block_writer::{compress_block_section, compress_block_section_with};
@@ -568,6 +569,43 @@ impl PackWriter {
         cross_links: Option<&CrossLinksSection>,
         runic_spellings: &[RunicSpellingInput],
     ) -> Result<Vec<u8>, WriterError> {
+        Self::write_all(
+            input,
+            name_elements,
+            entry_meta,
+            cross_links,
+            runic_spellings,
+            None,
+        )
+    }
+
+    /// Like [`PackWriter::write_extended`], with optional section 22 (`TEXT_FORMS`, format
+    /// minor `4`). Records refer to entries by their index after sorting by `id`.
+    pub fn write_with_text_forms(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        text_forms: Option<&TextFormsSection>,
+    ) -> Result<Vec<u8>, WriterError> {
+        Self::write_all(
+            input,
+            name_elements,
+            entry_meta,
+            cross_links,
+            &[],
+            text_forms,
+        )
+    }
+
+    fn write_all(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        runic_spellings: &[RunicSpellingInput],
+        text_forms: Option<&TextFormsSection>,
+    ) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -827,7 +865,8 @@ impl PackWriter {
 
         let has_extensions = entry_meta.is_some_and(|m| !m.records.is_empty())
             || cross_links.is_some_and(|l| !l.buckets.is_empty())
-            || !runic_records.is_empty();
+            || !runic_records.is_empty()
+            || text_forms.is_some_and(|t| !t.records.is_empty());
         let compress = |raw: &[u8]| -> Result<Vec<u8>, PackError> {
             if has_extensions {
                 compress_block_section_with(raw, wurda_lexicon::blocks::MAX_BLOCK_SIZE, 19)
@@ -974,6 +1013,16 @@ impl PackWriter {
                 SectionKind::RunicSpellings,
                 SECTION_FLAG_BLOCK_COMPRESSED,
                 compress(&encode_runic_spellings_section(&section)?)?,
+            ));
+            minor = minor.max(4);
+        }
+        if let Some(texts) = text_forms
+            && !texts.records.is_empty()
+        {
+            sections.push((
+                SectionKind::TextForms,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_text_forms_section(texts)?)?,
             ));
             minor = minor.max(4);
         }

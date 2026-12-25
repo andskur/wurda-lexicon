@@ -75,6 +75,8 @@ pub enum SectionKind {
     /// Optional Wiktionary runic spellings folded onto their target headwords
     /// (`RUNIC_SPELLINGS`, format minor 4).
     RunicSpellings = 21,
+    /// Optional word forms with their places in texts (`TEXT_FORMS`, format minor 4).
+    TextForms = 22,
 }
 
 impl SectionKind {
@@ -99,7 +101,7 @@ impl SectionKind {
     ];
 
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -121,6 +123,7 @@ impl SectionKind {
         Self::EntryMeta,
         Self::CrossLinks,
         Self::RunicSpellings,
+        Self::TextForms,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -147,6 +150,7 @@ impl SectionKind {
             19 => Some(Self::EntryMeta),
             20 => Some(Self::CrossLinks),
             21 => Some(Self::RunicSpellings),
+            22 => Some(Self::TextForms),
             _ => None,
         }
     }
@@ -170,6 +174,7 @@ impl SectionKind {
                 | Self::EntryMeta
                 | Self::CrossLinks
                 | Self::RunicSpellings
+                | Self::TextForms
         )
     }
 
