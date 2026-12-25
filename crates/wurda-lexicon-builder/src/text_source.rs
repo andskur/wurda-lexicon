@@ -64,7 +64,7 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
     loop {
         match reader.read_event().map_err(|e| wrap(&reader, e))? {
             Event::Start(tag) => match tag.local_name().as_ref() {
-                b"div" => match attribute(&tag, "type").as_deref() {
+                "div" => match attribute(&tag, "type").as_deref() {
                     Some("book") => {
                         book = number::<u8>(&tag)
                             .and_then(|n| n.checked_sub(1))
@@ -78,31 +78,31 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
                     }
                     _ => {}
                 },
-                b"ab" => {
+                "a" => {
                     verse = (attribute(&tag, "type").as_deref() == Some("verse"))
                         .then(|| number(&tag))
                         .flatten();
                 }
-                b"add" | b"del" | b"unclear" => {
+                "add" | "del" | "unclear" => {
                     marks += 1;
                     if let Some((_, marked)) = &mut word {
                         *marked = true;
                     }
                 }
-                b"num" => numerals += 1,
-                b"w" => word = Some((String::new(), marks > 0)),
+                "num" => numerals += 1,
+                "w" => word = Some((String::new(), marks > 0)),
                 _ => {}
             },
             Event::Text(text) => {
                 if let Some((letters, _)) = &mut word {
-                    letters.push_str(&text.decode().map_err(|e| wrap(&reader, e.into()))?);
+                    letters.push_str(&text);
                 }
             }
             Event::End(tag) => match tag.local_name().as_ref() {
-                b"add" | b"del" | b"unclear" => marks -= 1,
-                b"num" => numerals -= 1,
-                b"ab" => verse = None,
-                b"w" => {
+                "add" | "del" | "unclear" => marks -= 1,
+                "num" => numerals -= 1,
+                "a" => verse = None,
+                "w" => {
                     let (Some((letters, marked)), Some(book), Some(chapter), Some(verse)) =
                         (word.take(), book, chapter, verse)
                     else {
@@ -139,7 +139,7 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
 
 fn attribute(tag: &BytesStart<'_>, name: &str) -> Option<String> {
     let value = tag.try_get_attribute(name).ok()??.value;
-    String::from_utf8(value.into_owned()).ok()
+    Some(value.into_owned())
 }
 
 fn number<T: std::str::FromStr>(tag: &BytesStart<'_>) -> Option<T> {

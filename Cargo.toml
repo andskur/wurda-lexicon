@@ -23,7 +23,7 @@ granit-parser = "3.1"
 jsonschema = { version = "0.66", default-features = false }
 minisign-verify = "0.3"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
-quick-xml = { version = "0.38", default-features = false }
+quick-xml = { version = "0.43", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 serde = { version = "1.0", features = ["derive"] }
