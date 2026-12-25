@@ -255,3 +255,25 @@ fn a_prefixed_verb_takes_the_table_of_the_simple_one() {
     let forms: Vec<&str> = rows.iter().map(|r| r.form.as_str()).collect();
     assert_eq!(forms, ["ābacan", "ābacen"]);
 }
+
+/// Pages in runes and pages that only write `ð` for `þ` are spellings of the word, not words.
+#[test]
+fn rune_and_eth_pages_become_spellings() {
+    let report = old_english();
+    let spellings = |lemma: &str| -> Vec<String> {
+        let idx = report
+            .imported
+            .iter()
+            .position(|e| e.entry.lemma == lemma)
+            .unwrap_or_else(|| panic!("no entry {lemma}"));
+        report.search_spellings[&idx].iter().cloned().collect()
+    };
+    assert!(spellings("wylf").contains(&"ᚹᚣᛚᛁᚠ".to_owned()));
+    assert!(spellings("þeġn").contains(&"ðeġn".to_owned()));
+    assert!(
+        report
+            .imported
+            .iter()
+            .all(|e| e.entry.lemma != "ᚹᚣᛚᛁᚠ" && e.entry.lemma != "ðeġn")
+    );
+}

@@ -575,11 +575,35 @@ fn is_romanization_record(rec: &RawRecord) -> bool {
                 .all(|s| s.tags.iter().any(|t| t == "romanization")))
 }
 
+/// Returns the word that a page in runes spells ("Runic spelling of wylf (“she-wolf”)").
+fn runic_spelling_target(rec: &RawRecord) -> Option<String> {
+    if rec.senses.is_empty() {
+        return None;
+    }
+    let mut target = None;
+    for sense in &rec.senses {
+        let rest = sense.glosses.first()?.strip_prefix("Runic spelling of ")?;
+        let word = rest.split(" (").next()?.trim().trim_start_matches('*');
+        target.get_or_insert_with(|| word.to_owned());
+    }
+    target.filter(|w| !w.is_empty())
+}
+
+/// Returns `true` when `spelling` writes `ð` where `word` has `þ`, and is otherwise the same.
+fn only_writes_eth(spelling: &str, word: &str) -> bool {
+    spelling.contains(['ð', 'Ð'])
+        && wurda_lexicon::fold_term(&spelling.replace('ð', "þ").replace('Ð', "Þ"))
+            == wurda_lexicon::fold_term(word)
+}
+
 /// Returns the page a record points to when it is nothing but an alternative spelling. A record
-/// with its own inflection table stays an entry, because its forms are spelled differently too.
+/// with its own inflection table stays an entry, because its forms are spelled differently too,
+/// unless it only writes `ð` for `þ`.
 fn alternative_spelling_target(rec: &RawRecord) -> Option<String> {
+    if let Some(word) = runic_spelling_target(rec) {
+        return Some(word);
+    }
     let only_alternative = !rec.senses.is_empty()
-        && rec.inflection_templates.is_empty()
         && rec.senses.iter().all(|s| {
             s.tags.iter().any(|t| t == "alt-of")
                 && s.tags
@@ -589,7 +613,10 @@ fn alternative_spelling_target(rec: &RawRecord) -> Option<String> {
     if !only_alternative {
         return None;
     }
-    first_word(&rec.senses.first()?.alt_of)
+    let target = first_word(&rec.senses.first()?.alt_of)?;
+    // A few links name two pronunciations of one spelling: "þing /þinġ".
+    let target = target.split(" /").next().unwrap_or(&target).to_owned();
+    (rec.inflection_templates.is_empty() || only_writes_eth(&rec.word, &target)).then_some(target)
 }
 
 /// Spellings listed on the word's own page, without those the search folds together anyway.

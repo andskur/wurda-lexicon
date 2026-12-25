@@ -375,6 +375,7 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
   - Clark Hall writes `ð` for `þ` and has no dots on `c` and `g`. A word that Wiktionary has takes its spelling from there. Other words are respelled from known parts and endings (`-līċ`, `-iġ`, `sċ-`, `ġe-`); where nothing says that a `c` or `g` is soft it stays plain.
   - A word joins a Wiktionary entry when spelling, part of speech and gender agree. If several entries fit, the meanings decide, and if they don't, the word stays apart and is counted in the report.
   - Its 10,934 cross references become search spellings (section `21`), not entries.
+  - A Wiktionary page in runes ("Runic spelling of wylf") and a page that only writes `ð` for `þ` are search spellings too, also when the page has its own table.
   - A Clark Hall word gets a table in two cases: its last part is a word with a Wiktionary table and the same part of speech and gender (`ābacan` like `bacan`), or its ending fixes the class (`-nes`, `-ung`, `-a`, `-end`, `-ian`). Both kinds are marked in the source of the entry and labelled reconstructed. All other words have no table.
   - `max_pack_bytes` sets the limit per language: 7,000,000 for Old English, 5,000,000 without the setting.
 - **Reason:** The rule for last parts was tested on 4,229 compounds that have their own Wiktionary table: 4,056 have the class of their last part, and 74,271 of 75,256 cells in those tables are the same (98.7%).
