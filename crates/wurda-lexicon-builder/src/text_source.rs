@@ -78,7 +78,7 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
                     }
                     _ => {}
                 },
-                "a" => {
+                "ab" => {
                     verse = (attribute(&tag, "type").as_deref() == Some("verse"))
                         .then(|| number(&tag))
                         .flatten();
@@ -101,7 +101,7 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
             Event::End(tag) => match tag.local_name().as_ref() {
                 "add" | "del" | "unclear" => marks -= 1,
                 "num" => numerals -= 1,
-                "a" => verse = None,
+                "ab" => verse = None,
                 "w" => {
                     let (Some((letters, marked)), Some(book), Some(chapter), Some(verse)) =
                         (word.take(), book, chapter, verse)
@@ -138,8 +138,8 @@ pub fn read_tei_words(xml: &str, books: usize) -> Result<TextWords, TextSourceEr
 }
 
 fn attribute(tag: &BytesStart<'_>, name: &str) -> Option<String> {
-    let value = tag.try_get_attribute(name).ok()??.value;
-    Some(value.into_owned())
+    let found = tag.try_get_attribute(name).ok()??;
+    Some(found.value.into_owned())
 }
 
 fn number<T: std::str::FromStr>(tag: &BytesStart<'_>) -> Option<T> {
