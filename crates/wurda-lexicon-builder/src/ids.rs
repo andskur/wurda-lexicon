@@ -271,6 +271,53 @@ impl IdMap {
         );
     }
 
+    /// Reserves a redirect ID (such as a Zoëga form cross-reference pointer) in the map so its
+    /// permanent identifier is never reused for another entry. Existing matching redirects are
+    /// accepted idempotently; active/retired collisions or conflicting targets return an error.
+    pub fn reserve_redirect(
+        &mut self,
+        old_id: &str,
+        lemma: &str,
+        pos: &str,
+        target_id: &str,
+        date: &str,
+    ) -> Result<bool, IdError> {
+        parse_entry_id(old_id)?;
+        parse_entry_id(target_id)?;
+        validate_iso_date(date)?;
+        check_tsv_field("lemma", lemma)?;
+        check_tsv_field("pos", pos)?;
+        if old_id == target_id {
+            return Err(IdError::SelfRedirect(old_id.to_owned()));
+        }
+        if let Some(existing) = self.entries.get(old_id) {
+            return match &existing.state {
+                IdState::Redirect(cur) if cur == target_id => Ok(false),
+                IdState::Redirect(cur) => Err(IdError::InvalidTsv {
+                    line: 0,
+                    reason: format!(
+                        "redirect '{old_id}' already targets '{cur}', cannot change to '{target_id}'"
+                    ),
+                }),
+                IdState::Active => Ok(false),
+                IdState::Retired => Err(IdError::RetiredIdReused(old_id.to_owned())),
+            };
+        }
+        self.entries.insert(
+            old_id.to_owned(),
+            IdMapEntry {
+                id: old_id.to_owned(),
+                lemma: lemma.to_owned(),
+                pos: pos.to_owned(),
+                page: String::new(),
+                etymology_number: String::new(),
+                state: IdState::Redirect(target_id.to_owned()),
+                date: date.to_owned(),
+            },
+        );
+        Ok(true)
+    }
+
     /// Configures per-language character-to-ASCII slug replacements used when minting new IDs.
     pub fn set_slug_replacements(&mut self, lang: &str, replacements: BTreeMap<String, String>) {
         if replacements.is_empty() {

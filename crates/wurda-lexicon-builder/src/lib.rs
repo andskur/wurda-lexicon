@@ -13,6 +13,7 @@ pub mod import;
 pub mod name_elements;
 pub mod pack_writer;
 pub mod report;
+pub mod resolutions;
 pub mod runic_spellings;
 #[cfg(feature = "test-signing")]
 pub mod signing;
@@ -30,6 +31,11 @@ pub use export::{
 pub use report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, DiffCounts, EntryFieldChange,
     EntrySpellingInfo, FormDiffItem, SpellingChangeItem,
+};
+pub use resolutions::{
+    AppliedResolutions, ClearClassResolution, GenderResolution, LinkAction, LinkKind,
+    LinkResolution, OmitEntryResolution, ResolutionError, ResolutionsFile, RunicSpellingAction,
+    RunicSpellingOverrides, RunicSpellingResolution,
 };
 
 pub use curated::{
