@@ -352,11 +352,6 @@ pub fn run_build_with_options(
     extra: &BuildExtraOptions<'_>,
 ) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
-    if req.mode == BuildMode::Release && extra.zoega.is_some() {
-        return Err(BuildError::InvalidRequest(
-            "release builds with --zoega are gated until the digital text provenance of old-icelandic-zoega 1.2.5 is confirmed by the maintainer".to_owned(),
-        ));
-    }
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
@@ -941,12 +936,12 @@ pub fn run_build_with_options(
     let pack_attribution = if zoega_stats.is_some() {
         pack_sources.push(PackSource {
             id: "zoega-1910".to_owned(),
-            name: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain)".to_owned(),
-            licence: "Public Domain (text)".to_owned(),
+            name: "Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain)".to_owned(),
+            licence: "Public domain (1910 book); digital text licence not stated".to_owned(),
             url: "https://germanic-lexicon-project.org/texts/oi_zoega_about.html".to_owned(),
-            attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain). Page scans by Sean Crist for the Germanic Lexicon Project (https://germanic-lexicon-project.org/texts/oi_zoega_about.html); digital text via Northvegr, Tim Stridmann (https://norroen.info/dct/zoega/), and old-icelandic-zoega 1.2.5 (https://github.com/stscoundrel/old-icelandic-zoega).".to_owned(),
+            attribution: "Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain). Page scans by Sean Crist for the Germanic Lexicon Project (https://germanic-lexicon-project.org/texts/oi_zoega_about.html); digital text via Northvegr, Tim Stridmann (https://norroen.info/dct/zoega/), and old-icelandic-zoega 1.2.5 (https://github.com/stscoundrel/old-icelandic-zoega). No licence is stated for the digital text.".to_owned(),
         });
-        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain; scans by Sean Crist for the Germanic Lexicon Project; digital text via Northvegr, Tim Stridmann, and old-icelandic-zoega 1.2.5); Wurda contributors"
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain; scans by Sean Crist for the Germanic Lexicon Project; digital text via Northvegr, Tim Stridmann, and old-icelandic-zoega 1.2.5; no licence stated for the digital text); Wurda contributors"
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };

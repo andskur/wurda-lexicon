@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Updated `wurda-alphabet` dependency to `0.2.0` and `wurda-morphology` dependency to `0.3.0`.
 - Format `2.3` and newer packs block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`). Proto-Germanic packs omit sections `19..=22` and stay readable by `wurda-lexicon` `0.3.0`.
-- Kept `--zoega` release mode gated pending confirmation of Northvegr digital text reuse terms; preview builds work identically for verification.
+- Enabled `--zoega` in release builds following the maintainer's decision of 2026-12-25 to publish with full credit; all other release checks remain enforced.
 
 ## [0.3.0] - 2026-12-24
 
