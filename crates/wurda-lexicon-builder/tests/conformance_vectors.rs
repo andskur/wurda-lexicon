@@ -344,6 +344,7 @@ struct CanonicalSearchHit {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CanonicalMatchKind {
     Headword,
+    HeadwordVariant,
     HeadwordPrefix,
     HeadwordTypo { edits: u8 },
     Gloss { sense: String },
@@ -1167,6 +1168,7 @@ fn canonical_search_results(res: &SearchResults) -> CanonicalSearchResults {
                     entry: canonical_entry_ref(entry),
                     matched: match matched {
                         MatchKind::Headword => CanonicalMatchKind::Headword,
+                        MatchKind::HeadwordVariant => CanonicalMatchKind::HeadwordVariant,
                         MatchKind::HeadwordPrefix => CanonicalMatchKind::HeadwordPrefix,
                         MatchKind::HeadwordTypo(n) => {
                             CanonicalMatchKind::HeadwordTypo { edits: *n }

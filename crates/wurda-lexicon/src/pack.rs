@@ -1030,6 +1030,52 @@ impl Pack {
         out
     }
 
+    /// Finds entries whose folded lemma matches an Old Norse spelling variant of `lemma`
+    /// (excluding exact folded matches). Returns empty for other languages.
+    pub fn by_lemma_variants(&self, lemma: &str) -> Vec<EntryRef> {
+        if !crate::search::uses_old_norse_spelling_variants(self) {
+            return Vec::new();
+        }
+        let folded = fold_term(lemma);
+        let variants = crate::search::old_norse_spelling_variants(lemma);
+        if variants.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (variant, req_initial) in variants {
+            let Some(offset) = self.inner.fst_lemma.get(&variant) else {
+                continue;
+            };
+            let Ok(postings) = self.read_postings_result(offset) else {
+                continue;
+            };
+            for p in postings {
+                if !seen.insert(p.entry_idx) {
+                    continue;
+                }
+                let Some(view) = self.entry_by_index(p.entry_idx) else {
+                    continue;
+                };
+                if fold_term(view.lemma()) == folded {
+                    continue;
+                }
+                if !crate::search::matches_required_initial(view.lemma(), req_initial) {
+                    continue;
+                }
+                out.push(view.to_ref());
+            }
+        }
+        out.sort_by(|a, b| {
+            a.lemma
+                .chars()
+                .count()
+                .cmp(&b.lemma.chars().count())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
     /// Finds entries that inflect to `form` (matched after folding).
     pub fn by_form(&self, form: &str) -> Vec<FormHit> {
         let folded = fold_term(form);
@@ -1040,6 +1086,54 @@ impl Pack {
             return Vec::new();
         };
         self.resolve_form_postings(&postings)
+    }
+
+    /// Finds entries that inflect to an Old Norse spelling variant of `form`
+    /// (excluding exact folded matches). Returns empty for other languages.
+    pub fn by_form_variants(&self, form: &str) -> Vec<FormHit> {
+        if !crate::search::uses_old_norse_spelling_variants(self) {
+            return Vec::new();
+        }
+        let folded = fold_term(form);
+        let variants = crate::search::old_norse_spelling_variants(form);
+        if variants.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (variant, req_initial) in variants {
+            let Some(offset) = self.inner.fst_form.get(&variant) else {
+                continue;
+            };
+            let Ok(postings) = self.read_postings_result(offset) else {
+                continue;
+            };
+            for hit in self.resolve_form_postings(&postings) {
+                if fold_term(&hit.form) == folded {
+                    continue;
+                }
+                if !crate::search::matches_required_initial(&hit.form, req_initial) {
+                    continue;
+                }
+                let key = (
+                    hit.entry.id.clone(),
+                    hit_kind_key(&hit.kind).0,
+                    hit_kind_key(&hit.kind).1.to_owned(),
+                    hit.form.clone(),
+                );
+                if seen.insert(key) {
+                    out.push(hit);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.entry
+                .id
+                .cmp(&b.entry.id)
+                .then_with(|| hit_kind_key(&a.kind).cmp(&hit_kind_key(&b.kind)))
+                .then_with(|| a.form.cmp(&b.form))
+        });
+        out
     }
 
     /// Finds compound entries whose linked base table inflects to `form` (matched after folding).
@@ -1284,6 +1378,21 @@ impl Pack {
 
     pub(crate) fn fst_gloss(&self) -> &fst::Map<ArcSpan> {
         &self.inner.fst_gloss
+    }
+
+    /// O(1) encoded entry size signal from already-loaded section offset tables
+    /// (`ENTRIES` + `FORMS` + `ETYM` byte lengths). Requires no decompression or I/O.
+    pub(crate) fn entry_size_signal(&self, entry_idx: u32) -> u32 {
+        fn span_len(offsets: &[u32], idx: usize) -> u32 {
+            match (offsets.get(idx), offsets.get(idx + 1)) {
+                (Some(&start), Some(&end)) => end.saturating_sub(start),
+                _ => 0,
+            }
+        }
+        let i = entry_idx as usize;
+        span_len(&self.inner.entries.offsets, i)
+            .saturating_add(span_len(&self.inner.forms.offsets, i))
+            .saturating_add(span_len(&self.inner.etym.offsets, i))
     }
 
     fn resolve_form_postings(&self, postings: &[Posting]) -> Vec<FormHit> {
