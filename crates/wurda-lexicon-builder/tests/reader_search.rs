@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use wurda_lexicon::{
-    AffixKind, EntryRef, EtymologyRelation, FormOrigin, Gender, HitKind, MAX_DESCENDANT_TREE_DEPTH,
-    MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MAX_STEP_DESCENDANTS,
-    MatchKind, Pack, PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget,
-    Resolution, ResolvedDescendant, ResolvedSource, ReviewStatus, SearchMode, SearchQuery,
-    fold_term,
+    AffixKind, EntryMetaRecord, EntryMetaSection, EntryRef, EtymologyRelation, FormOrigin, Gender,
+    HitKind, MAX_DESCENDANT_TREE_DEPTH, MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_QUERY_CHARS,
+    MAX_SEARCH_LIMIT, MAX_STEP_DESCENDANTS, MatchKind, Pack, PackError, PackSource, Pos, Position,
+    RedirectRecord, RedirectTarget, Resolution, ResolvedDescendant, ResolvedSource, ReviewStatus,
+    SearchMode, SearchQuery, fold_term,
 };
 use wurda_lexicon_builder::{
     BuildMode, BuildRequest, DataRepoLayout, DescendantInput, EntryInput, EtymologyInput,
@@ -1354,4 +1354,69 @@ fn real_gem_pro_pack_reader_and_speed_budgets() {
         fanja.cycle_detected,
         funhtijaz.cycle_detected,
     );
+}
+
+/// Published packs of a language keep their order: only the listed languages rank forms first, also
+/// when another pack has the same optional sections.
+#[test]
+fn only_listed_languages_rank_forms_above_glosses() {
+    for (lang, score) in [
+        ("non", 920),
+        ("got", 920),
+        ("gmq-ogt", 550),
+        ("gem-pro", 550),
+    ] {
+        let mut entry = make_entry(
+            &format!("{lang}/fasta-1"),
+            "fastr",
+            Pos::Adj,
+            vec![("s1", vec!["firm"])],
+            vec![(
+                "Case=Acc|Number=Sing",
+                "fastan",
+                FormOrigin::Generated,
+                vec![],
+            )],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        entry.lang = lang.to_owned();
+        let input = PackInput {
+            meta: PackMetaInput {
+                data_version: "2026.12.25-4".to_owned(),
+                languages: vec![lang.to_owned()],
+                sources: vec![],
+                licence: "CC BY-SA 4.0".to_owned(),
+                attribution: "fixture".to_owned(),
+                builder_version: "0.4.0".to_owned(),
+                alphabet_rule_pack: None,
+                morphology_table_pack: None,
+                orthography_majors: BTreeMap::new(),
+            },
+            entries: vec![entry],
+            redirects: vec![],
+        };
+        let meta = EntryMetaSection {
+            records: vec![EntryMetaRecord {
+                entry_idx: 0,
+                dictionary_attested: true,
+                no_table_reason: None,
+                reconstructed_senses: vec![],
+            }],
+        };
+        let bytes = PackWriter::write_extended(&input, None, Some(&meta), None).expect("write");
+        let found = Pack::open(Arc::from(bytes))
+            .expect("open")
+            .search(&SearchQuery {
+                text: "fastan",
+                language: None,
+                mode: SearchMode::Auto,
+                limit: 5,
+                typos: false,
+            })
+            .expect("search");
+        assert_eq!(found.hits[0].score, score, "{lang}");
+    }
 }

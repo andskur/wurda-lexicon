@@ -45,6 +45,9 @@ pub struct ResolutionsFile {
     /// Class clearing rules for mismatched Wiktionary inflection templates.
     #[serde(default)]
     pub clear_class: Vec<ClearClassResolution>,
+    /// Single wrong cells of a Wiktionary table that are left out.
+    #[serde(default)]
+    pub drop_form: Vec<DropFormResolution>,
     /// Entries omitted from the compiled pack while keeping their ID reserved.
     #[serde(default)]
     pub omit_entry: Vec<OmitEntryResolution>,
@@ -81,6 +84,22 @@ pub struct ClearClassResolution {
     /// When `true`, also removes stored Wiktionary forms generated from the wrong template.
     #[serde(default)]
     pub drop_wiktionary_forms: bool,
+    /// Work catalog key in `sources/works.yaml`.
+    pub source_work: String,
+    /// Non-empty source locator.
+    pub locator: String,
+    /// Non-empty explanation.
+    pub reason: String,
+}
+
+/// Leaves out one wrong cell of a Wiktionary table. Morphology can then fill the slot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropFormResolution {
+    /// Target entry ID (`<lang>/<slug>-<n>`).
+    pub entry_id: String,
+    /// The form as Wiktionary has it. Every cell of the table with this form is left out.
+    pub form: String,
     /// Work catalog key in `sources/works.yaml`.
     pub source_work: String,
     /// Non-empty source locator.
@@ -262,6 +281,15 @@ impl ResolutionsFile {
                 &r.reason,
             )?;
         }
+        for r in &self.drop_form {
+            check_meta(
+                "drop_form",
+                &r.entry_id,
+                &r.source_work,
+                &r.locator,
+                &r.reason,
+            )?;
+        }
         for r in &self.omit_entry {
             check_meta(
                 "omit_entry",
@@ -337,7 +365,7 @@ impl ResolutionsFile {
         Ok(())
     }
 
-    /// Applies `omit_entry`, `gender`, and `clear_class` rules before morphology generation.
+    /// Applies `omit_entry`, `gender`, `clear_class` and `drop_form` rules before morphology generation.
     /// Fails if any rule does not match an existing entry.
     pub fn apply_pre_morphology(
         &self,
@@ -404,6 +432,20 @@ impl ResolutionsFile {
             *applied.counts.entry("clear_class".to_owned()).or_insert(0) += 1;
         }
 
+        for r in &self.drop_form {
+            let forms = idx_by_id
+                .get(&r.entry_id)
+                .map(|&idx| &mut entries[idx].wiktionary_forms);
+            let Some(forms) = forms.filter(|f| f.iter().any(|row| row.form == r.form)) else {
+                return Err(ResolutionError::Invalid(format!(
+                    "drop_form rule did not match any form: '{}' {}",
+                    r.entry_id, r.form
+                )));
+            };
+            forms.retain(|row| row.form != r.form);
+            *applied.counts.entry("drop_form".to_owned()).or_insert(0) += 1;
+        }
+
         Ok(applied)
     }
 
@@ -449,7 +491,7 @@ impl ResolutionsFile {
         }
 
         let mut applied_count = 0usize;
-        for r in &self.link_resolution {
+        for r in self.link_resolution.iter().filter(|r| !r.is_cross_pack()) {
             let Some(&idx) = idx_by_id.get(&r.entry_id) else {
                 return Err(ResolutionError::Invalid(format!(
                     "link_resolution rule did not match owner entry: '{}'",
@@ -485,11 +527,50 @@ impl ResolutionsFile {
         }
         Ok(applied_count)
     }
+
+    /// Sets the targets of `link_resolution` rules that lead to an entry of another language.
+    /// Runs before the links to the related pack are resolved, which checks that the targets exist.
+    pub fn apply_cross_pack_links(
+        &self,
+        entries: &mut [EntryInput],
+    ) -> Result<usize, ResolutionError> {
+        let mut applied_count = 0usize;
+        for r in self.link_resolution.iter().filter(|r| r.is_cross_pack()) {
+            let target_lang = r.target_id.as_deref().map_or("", id_lang);
+            let matched = entries
+                .iter_mut()
+                .find(|e| e.id == r.entry_id)
+                .map_or(0, |entry| apply_etymology_link_rule(entry, target_lang, r));
+            if matched == 0 {
+                return Err(ResolutionError::Invalid(format!(
+                    "link_resolution rule did not match any link for '{}' term '{}'",
+                    r.entry_id, r.term
+                )));
+            }
+            applied_count += matched;
+        }
+        Ok(applied_count)
+    }
+}
+
+/// Language code of an entry ID (`<lang>/<slug>-<n>`).
+fn id_lang(id: &str) -> &str {
+    id.split_once('/').map_or("", |(lang, _)| lang)
+}
+
+impl LinkResolution {
+    fn is_cross_pack(&self) -> bool {
+        self.kind == LinkKind::Etymology
+            && self
+                .target_id
+                .as_deref()
+                .is_some_and(|target| id_lang(target) != id_lang(&self.entry_id))
+    }
 }
 
 fn apply_etymology_link_rule(
     entry: &mut EntryInput,
-    entry_lang: &str,
+    target_lang: &str,
     r: &LinkResolution,
 ) -> usize {
     let gloss_filter = r
@@ -499,7 +580,7 @@ fn apply_etymology_link_rule(
     let mut matched = 0usize;
     let mut kept = Vec::with_capacity(entry.etymology.links.len());
     for mut link in std::mem::take(&mut entry.etymology.links) {
-        let lang_ok = link.lang == entry_lang;
+        let lang_ok = link.lang == target_lang;
         let term_ok = link.term.as_deref() == Some(r.term.as_str());
         let gloss_ok = match &gloss_filter {
             None => true,
@@ -596,6 +677,23 @@ locator = "s.v. arfkaup"
 reason = "test"
 "#;
         assert!(ResolutionsFile::from_toml_str(unknown_work, &works).is_err());
+    }
+
+    #[test]
+    fn drop_form_must_match_a_form() {
+        let raw = r#"
+[[drop_form]]
+entry_id = "non/none-1"
+form = "none"
+source_work = "zoega-1910"
+locator = "s.v. none"
+reason = "test"
+"#;
+        let res = ResolutionsFile::from_toml_str(raw, &sample_works()).expect("valid");
+        let err = res
+            .apply_pre_morphology(&mut Vec::new(), &mut BTreeSet::new())
+            .expect_err("no such form");
+        assert!(err.to_string().contains("drop_form"));
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use wurda_lexicon::{EtymologyRelation, Pack, Pos, ReviewStatus};
 use wurda_lexicon_builder::pack_writer::{
-    EntryInput, EtymologyInput, EtymologyLinkInput, GlossInput, PackInput, PackMetaInput,
-    PackWriter, ReviewInput, SenseInput, SourceInput,
+    DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, GlossInput, PackInput,
+    PackMetaInput, PackWriter, ReviewInput, SenseInput, SourceInput,
 };
-use wurda_lexicon_builder::resolve_cross_pack_links;
+use wurda_lexicon_builder::{resolve_cross_pack_links, resolve_cross_pack_links_with_homographs};
 
 fn mk_entry_with_pos(
     id: &str,
@@ -350,4 +350,84 @@ fn real_packs_bidirectional_cross_links() {
         non_entries_with_link >= 1500,
         "expected >= 1500 non entries linking to gem-pro, got {non_entries_with_link}"
     );
+}
+
+#[test]
+fn homographs_are_told_apart_by_their_descendants_and_then_by_meaning() {
+    let word = |id: &str, lemma: &str, gloss: &str, descendant: Option<&str>| {
+        let mut entry = mk_entry(id, "gem-pro", lemma, vec![]);
+        entry.senses[0].glosses[0].text = gloss.to_owned();
+        entry.etymology.descendants = descendant
+            .map(|term| DescendantInput {
+                lang: "got".to_owned(),
+                term: term.to_owned(),
+                roman: None,
+                target_id: None,
+                uncertain: false,
+                source: entry.sources[0].clone(),
+                review: entry.review.clone(),
+                children: vec![],
+            })
+            .into_iter()
+            .collect();
+        entry
+    };
+    let input = PackInput {
+        meta: PackMetaInput {
+            data_version: "2026.10.01-3".to_owned(),
+            languages: vec!["gem-pro".to_owned()],
+            sources: vec![],
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "fixture".to_owned(),
+            builder_version: "0.3.0".to_owned(),
+            alphabet_rule_pack: None,
+            morphology_table_pack: None,
+            orthography_majors: BTreeMap::new(),
+        },
+        entries: vec![
+            word("gem-pro/buriz-1", "buriz", "son", Some("𐌱𐌰𐌿𐍂")),
+            word("gem-pro/buriz-2", "buriz", "hill", None),
+            word("gem-pro/wesana-1", "wesaną", "to be", Some("𐍅𐌹𐍃𐌰𐌽")),
+            word(
+                "gem-pro/wesana-2",
+                "wesaną",
+                "to consume, feast",
+                Some("𐍅𐌹𐍃𐌰𐌽"),
+            ),
+        ],
+        redirects: vec![],
+    };
+    let bytes = PackWriter::write(&input).expect("write");
+    let target = Pack::open(Arc::from(bytes)).expect("open");
+    let gothic = |id: &str, page: &str, term: &str, gloss: Option<&str>| {
+        let mut link = mk_link(EtymologyRelation::Inherited, term, None);
+        link.gloss = gloss.map(str::to_owned);
+        mk_entry(id, "got", page, vec![link])
+    };
+    let entries = vec![
+        gothic("got/baur-1", "𐌱𐌰𐌿𐍂", "*buriz", None),
+        gothic("got/other-1", "𐌰", "*buriz", None),
+        gothic("got/wisan-1", "𐍅𐌹𐍃𐌰𐌽", "*wesaną", Some("to be")),
+        gothic("got/wisan-2", "𐍅𐌹𐍃𐌰𐌽", "*wesaną", Some("to feast")),
+        gothic("got/wisan-3", "𐍅𐌹𐍃𐌰𐌽", "*wesaną", None),
+    ];
+    let targets = |entries: &[EntryInput]| -> Vec<Option<String>> {
+        entries
+            .iter()
+            .map(|e| e.etymology.links[0].target_id.clone())
+            .collect()
+    };
+
+    let mut linked = entries.clone();
+    let cross = resolve_cross_pack_links_with_homographs(&mut linked, &target).expect("resolve");
+    let id = |id: &str| Some(format!("gem-pro/{id}"));
+    assert_eq!(
+        targets(&linked),
+        [id("buriz-1"), None, id("wesana-1"), id("wesana-2"), None]
+    );
+    assert_eq!(cross.buckets.len(), 3);
+
+    let mut plain = entries;
+    resolve_cross_pack_links(&mut plain, &target).expect("resolve");
+    assert_eq!(targets(&plain), [None, None, None, None, None]);
 }

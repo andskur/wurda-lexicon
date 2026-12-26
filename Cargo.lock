@@ -1186,7 +1186,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wurda-alphabet"
 version = "0.3.0"
-source = "git+https://github.com/andskur/wurda-alphabet?rev=0c20cb0864dac741625446f04a2ff536bf7d16f7#0c20cb0864dac741625446f04a2ff536bf7d16f7"
+source = "git+https://github.com/andskur/wurda-alphabet?rev=e0d4bc387eabd4d6f27e628144e3a3838df42c23#e0d4bc387eabd4d6f27e628144e3a3838df42c23"
 dependencies = [
  "jsonschema",
  "postcard",
@@ -1243,7 +1243,7 @@ dependencies = [
 [[package]]
 name = "wurda-morphology"
 version = "0.4.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=4db44e5569de625f89fcada0bc1b7c3e349f9ea9#4db44e5569de625f89fcada0bc1b7c3e349f9ea9"
+source = "git+https://github.com/andskur/wurda-morphology?rev=d7a639c1feed564cf7265fa6e40ba8587118fc79#d7a639c1feed564cf7265fa6e40ba8587118fc79"
 dependencies = [
  "postcard",
  "serde",
