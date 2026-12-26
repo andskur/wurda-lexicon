@@ -15,7 +15,7 @@ println!("{} -> {}", results.hits[0].entry.id, results.hits[0].entry.lemma);
 
 ## Status and Licence
 
-Status: `0.5.0` published on crates.io and GitHub Releases (`WURDAPK\0` format `2.5` reader and builder, supporting Proto-Germanic `gem-pro`, Old Norse `non` with Wiktionary and Zoëga 1910, Gothic `got` with an optional index of verses, and Old Gutnish `gmq-ogt` word-list packs).
+Status: `0.7.0`, not released yet; the last published version is `0.5.0` (`WURDAPK\0` format `2.5` reader and builder, supporting Proto-Germanic `gem-pro`, Old Norse `non` with Wiktionary and Zoëga 1910, Gothic `got` with an optional index of verses, Old English `ang` with Wiktionary and Clark Hall 1916, and Old Gutnish `gmq-ogt` word-list packs).
 
 - **Code:** Licensed under the Mozilla Public License, version 2.0 (see [LICENSE](LICENSE)).
 - **Wiktionary-derived test fixtures and vectors (`tests/vectors/`):** Licensed under the Creative Commons Attribution-ShareAlike 4.0 International Licence (`CC BY-SA 4.0`), attributed to English Wiktionary contributors via `kaikki.org` (Wiktextract). See [tests/vectors/fixture/ATTRIBUTION.md](tests/vectors/fixture/ATTRIBUTION.md) and [tests/vectors/fixture/LICENSE](tests/vectors/fixture/LICENSE).
