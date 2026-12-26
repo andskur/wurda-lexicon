@@ -15,7 +15,7 @@ use wurda_lexicon::{
     CrossLinkBucket, CrossLinksSection, DataVersion, EntryExtrasSection, EntryMetaRecord,
     EntryMetaSection, EntrySpellings, EtymologyRelation, FormOrigin, Gender, ManifestError,
     NameElementsData, NameKind, NameSource, OverrideKind, Pack, PackError, PackSource, Pos,
-    Position, RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
+    Position, RedirectRecord, RedirectTarget, ReleaseManifest, ResolvedDescendant, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -926,7 +926,11 @@ pub fn run_build_with_options(
         let bytes = fs::read(cross_path)?;
         let target_pack = Pack::open(Arc::from(bytes))?;
         target_pack.verify()?;
-        let section = resolve_cross_pack_links(&mut entries, &target_pack)?;
+        if let Some(res) = &resolutions {
+            res.apply_cross_pack_links(&mut entries)
+                .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        }
+        let section = link_to_pack(&mut entries, &target_pack, lang_cfg.link_homographs)?;
         let id_set: BTreeSet<String> = section
             .buckets
             .iter()
@@ -1042,7 +1046,7 @@ pub fn run_build_with_options(
         pack_sources.push(PackSource {
             id: "text".to_owned(),
             name: format!("{}: {}", config.name, config.edition),
-            licence: "Public domain text; verse references only".to_owned(),
+            licence: config.licence.clone(),
             url: config.url.clone(),
             attribution: config.attribution.clone(),
         });
@@ -1059,13 +1063,17 @@ pub fn run_build_with_options(
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
+    let pack_attribution = match &text {
+        Some((_, config)) => format!("{pack_attribution}; {}", config.attribution),
+        None => pack_attribution.to_owned(),
+    };
     let pack_input = PackInput {
         meta: PackMetaInput {
             data_version: req.data_version.to_owned(),
             languages: vec![req.language.to_owned()],
             sources: pack_sources,
             licence: "CC BY-SA 4.0".to_owned(),
-            attribution: pack_attribution.to_owned(),
+            attribution: pack_attribution,
             builder_version: env!("CARGO_PKG_VERSION").to_owned(),
             alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
             morphology_table_pack: Some(morphology.table_pack_version().to_owned()),
@@ -3006,6 +3014,23 @@ pub fn resolve_cross_pack_links(
     entries: &mut [EntryInput],
     target_pack: &Pack,
 ) -> Result<CrossLinksSection, BuildError> {
+    link_to_pack(entries, target_pack, false)
+}
+
+/// Like [`resolve_cross_pack_links`], and links that are still ambiguous go to the homograph that lists the entry's Wiktionary page among its descendants. When that leaves
+/// several, or none lists it, the meaning given in the link decides.
+pub fn resolve_cross_pack_links_with_homographs(
+    entries: &mut [EntryInput],
+    target_pack: &Pack,
+) -> Result<CrossLinksSection, BuildError> {
+    link_to_pack(entries, target_pack, true)
+}
+
+fn link_to_pack(
+    entries: &mut [EntryInput],
+    target_pack: &Pack,
+    link_homographs: bool,
+) -> Result<CrossLinksSection, BuildError> {
     let target_langs: BTreeSet<String> = target_pack.meta().languages.iter().cloned().collect();
     let id_entries = target_pack.id_index_entries()?;
     let mut target_id_set = BTreeSet::new();
@@ -3028,6 +3053,11 @@ pub fn resolve_cross_pack_links(
         let entry = &mut entries[orig_idx];
         let self_id = entry.id.clone();
         let entry_pos = entry.pos;
+        let entry_lang = entry.lang.clone();
+        let page = entry.sources.iter().find_map(|source| match source {
+            SourceInput::Wiktionary { page, .. } => Some(normalize_exact_lemma(page)),
+            _ => None,
+        });
         for link in &mut entry.etymology.links {
             if let Some(explicit_id) = link.target_id.clone() {
                 let targets_pack = target_langs.contains(&link.lang)
@@ -3060,6 +3090,16 @@ pub fn resolve_cross_pack_links(
                             link.target_id = Some(pos_matches[0].to_owned());
                         }
                     }
+                    if link_homographs && link.target_id.is_none() {
+                        let ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
+                        link.target_id = choose_homograph(
+                            target_pack,
+                            &ids,
+                            &entry_lang,
+                            page.as_deref(),
+                            link.gloss.as_deref(),
+                        )?;
+                    }
                 }
             }
             if let Some(target_id) = &link.target_id
@@ -3081,6 +3121,66 @@ pub fn resolve_cross_pack_links(
         })
         .collect();
     Ok(CrossLinksSection { buckets })
+}
+
+/// Picks the homograph a link means, or none when the pack does not tell.
+fn choose_homograph(
+    pack: &Pack,
+    ids: &[&str],
+    lang: &str,
+    page: Option<&str>,
+    gloss: Option<&str>,
+) -> Result<Option<String>, BuildError> {
+    let mut listing: Vec<&str> = Vec::new();
+    for id in ids {
+        if let (Some(page), Some(etymology)) = (page, pack.etymology(id))
+            && lists_descendant(&etymology.descendants_tree()?, lang, page)
+        {
+            listing.push(id);
+        }
+    }
+    if let [only] = listing[..] {
+        return Ok(Some(only.to_owned()));
+    }
+    let candidates = if listing.is_empty() { ids } else { &listing };
+    let Some(wanted) = gloss.map(gloss_parts).filter(|parts| !parts.is_empty()) else {
+        return Ok(None);
+    };
+    let mut same_meaning = candidates.iter().filter(|id| {
+        let Some(entry) = pack.entry(id) else {
+            return false;
+        };
+        let meanings: BTreeSet<String> = entry
+            .record()
+            .senses
+            .iter()
+            .flat_map(|sense| &sense.glosses)
+            .filter_map(|g| pack.string(g.text))
+            .flat_map(|text| gloss_parts(&text))
+            .collect();
+        wanted.is_subset(&meanings)
+    });
+    Ok(match (same_meaning.next(), same_meaning.next()) {
+        (Some(only), None) => Some((*only).to_owned()),
+        _ => None,
+    })
+}
+
+fn lists_descendant(nodes: &[ResolvedDescendant], lang: &str, page: &str) -> bool {
+    nodes.iter().any(|node| {
+        (node.lang == lang && normalize_exact_lemma(&node.term) == page)
+            || lists_descendant(&node.children, lang, page)
+    })
+}
+
+/// The single meanings in a gloss: "to be, remain" gives "be" and "remain".
+fn gloss_parts(gloss: &str) -> BTreeSet<String> {
+    gloss
+        .split([',', ';'])
+        .map(|part| part.trim().to_lowercase())
+        .map(|part| part.strip_prefix("to ").unwrap_or(&part).to_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn resolve_and_validate_targets(

@@ -654,7 +654,7 @@ fn clean_headword(raw: &str) -> String {
 /// Returns `true` for an inflected form without a headword page: Wiktionary has *sik* only as a form
 /// "of the reflexive pronoun".
 fn points_to_no_page(rec: &RawRecord, options: &ImportOptions) -> bool {
-    options.headword == HeadwordSource::Romanization
+    options.table_reader == TableReader::Gothic
         && rec
             .senses
             .iter()
@@ -714,7 +714,7 @@ fn attach_waiting_spellings(
         let title = imp.key.page.rsplit('/').next().unwrap_or(&imp.key.page);
         by_page.entry(title.to_owned()).or_default().push(idx);
     }
-    if options.headword == HeadwordSource::Romanization {
+    if options.table_reader == TableReader::Gothic {
         attach_listed_forms(report, &pending.form_of, &by_page);
     }
     let alternatives: BTreeMap<String, String> = pending
@@ -877,7 +877,7 @@ fn map_record(
         }
     };
 
-    let (stem_vals, stem_warning) = extract_stems(rec);
+    let (stem_vals, stem_warning) = extract_stems(rec, options.table_reader);
     let stems = stem_vals.map(|s| FactInput {
         value: s,
         source: source.clone(),
@@ -1731,7 +1731,10 @@ fn class_candidates(rec: &RawRecord, options: &ImportOptions) -> Vec<String> {
     out
 }
 
-fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
+fn extract_stems(
+    rec: &RawRecord,
+    table_reader: TableReader,
+) -> (Option<Vec<String>>, Option<String>) {
     for tpl in &rec.inflection_templates {
         if matches!(
             tpl.name.as_str(),
@@ -1759,7 +1762,7 @@ fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
         let mut present = 0usize;
         for idx in 1..=expected_count {
             let val = template_arg(tpl, &idx.to_string()).map(|s| {
-                if tpl.name.starts_with("got-") {
+                if table_reader == TableReader::Gothic {
                     gothic::transliterate(s.trim_start_matches('*'))
                 } else {
                     s.to_owned()

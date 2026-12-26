@@ -4,12 +4,12 @@
 //! kaikki.org extract of 2026-10-30.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use wurda_lexicon::{
     EntryExtrasSection, EntrySpellings, EtymologyRelation, FormVerses, Pack, Pos, ReviewStatus,
-    SearchMode, SearchQuery, TextAttestation, VerseRef, text_form_key,
+    SearchMode, SearchQuery, TextAttestation, VerseRef, sha256_hex, text_form_key,
 };
 use wurda_lexicon_builder::extract::HeadwordSource;
 use wurda_lexicon_builder::import::{ImportReport, ImportedEntry};
@@ -18,7 +18,9 @@ use wurda_lexicon_builder::pack_writer::{
     ReviewInput, SenseInput, SourceInput,
 };
 use wurda_lexicon_builder::{
-    ImportConfig, ImportOptions, PackWriter, TableReader, import_jsonl_with_options,
+    BuildError, BuildExtraOptions, BuildMode, BuildRequest, DataRepoLayout, ImportConfig,
+    ImportOptions, MAX_PACK_BYTES, PackWriter, TableReader, import_jsonl_with_options,
+    run_build_with_options,
 };
 
 fn gothic() -> ImportReport {
@@ -322,4 +324,137 @@ fn section_23_with_bad_references_is_rejected() {
 fn text_key_drops_length_and_capitals_only() {
     assert_eq!(text_form_key("*Iēsus"), "iesus");
     assert_eq!(text_form_key("ƕaþar"), "ƕaþar");
+}
+
+const TEI: &str = r#"<TEI><text><body><div type="book" n="1"><div type="chapter" n="7">
+<ab type="verse" n="15"><w>wulfos</w></ab></div></div></body></text></TEI>"#;
+
+/// Builds the fixture as a data repository would, with or without the text.
+fn build(name: &str, mode: BuildMode, with_text: bool) -> Result<Pack, BuildError> {
+    let root = std::env::temp_dir().join(format!("wurda_gothic_{name}_{}", std::process::id()));
+    for dir in ["config", "ids", "sources"] {
+        std::fs::create_dir_all(root.join(dir)).expect("directories");
+    }
+    let write = |path: &str, bytes: &[u8]| {
+        std::fs::write(root.join(path), bytes).expect("write");
+        root.join(path)
+    };
+    let raw = include_str!("fixtures/got.jsonl").as_bytes();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(raw).expect("compress");
+    let gz = gz.finish().expect("compress");
+    let extract = write("got.jsonl.gz", &gz);
+    let text = write("text.xml", TEI.as_bytes());
+    write("sources/works.yaml", b"works: {}\n");
+    write("reviewers.yaml", b"reviewers: {}\n");
+    let config = format!(
+        r#"
+[source]
+name = "test"
+dump_date = "2026-10-01"
+extracted = "2026-10-30"
+wiktextract_commit = "abc"
+extract = "got.jsonl.gz"
+extract_sha256 = "{}"
+extract_content_sha256 = "{}"
+
+[language.got]
+pairings = ["got.gothic"]
+disambiguate_duplicate_keys = true
+disambiguate_shared_numbers = true
+skip_form_of = true
+dictionary_attested = true
+headword = "romanization"
+search_spellings = true
+table_reader = "gothic"
+link_homographs = true
+
+[language.got.text]
+name = "Gothic Bible"
+edition = "test edition"
+url = "https://example.org/"
+licence = "test terms"
+attribution = "Text of the test edition"
+sha256 = "{}"
+books = ["Matthew"]
+max_verses = 1
+cleared_for_release = false
+
+[release]
+min_sdk = "0.9.0"
+fail_on_unexplained_form_differences = false
+"#,
+        sha256_hex(&gz),
+        sha256_hex(raw),
+        sha256_hex(TEI.as_bytes()),
+    );
+    write("config/got.toml", config.as_bytes());
+
+    let mut parent = pack_input(&["wulfaz"]);
+    parent.meta.languages = vec!["gem-pro".to_owned()];
+    parent.entries[0].id = "gem-pro/wulfaz-1".to_owned();
+    parent.entries[0].lang = "gem-pro".to_owned();
+    let cross_pack = write(
+        "gem-pro.wpk",
+        &PackWriter::write(&parent).expect("write gem-pro"),
+    );
+
+    let repo = DataRepoLayout::from_root(&root, "got");
+    let result = run_build_with_options(
+        &BuildRequest {
+            language: "got",
+            data_version: "2026.12.26-1",
+            build_date: "2026-12-26",
+            mode,
+            repo: &repo,
+            extract_path: &extract,
+            output_dir: &root.join("out"),
+            previous_pack_bytes: None,
+            download_base_url: None,
+            alphabet: None,
+            morphology: None,
+        },
+        MAX_PACK_BYTES,
+        &BuildExtraOptions {
+            zoega: None,
+            cross_pack: Some(&cross_pack),
+            text: with_text.then_some(text.as_path()),
+        },
+    );
+    let pack = result.map(|out| {
+        let bytes = std::fs::read(out.pack_path).expect("read pack");
+        Pack::open(Arc::from(bytes)).expect("open pack")
+    });
+    let _ = std::fs::remove_dir_all(&root);
+    pack
+}
+
+#[test]
+fn a_pack_names_the_text_and_its_terms_only_when_it_has_verses() {
+    let plain = build("plain", BuildMode::Preview, false).expect("build");
+    assert!(plain.text_attestation().is_none());
+    assert_eq!(plain.meta().sources.len(), 1);
+    assert!(!plain.meta().attribution.contains("test edition"));
+    // The Gothic word and its Proto-Germanic parent show each other.
+    let back = plain.cross_links_to("gem-pro/wulfaz-1");
+    assert_eq!(back[0].id, "got/wulfs-1");
+
+    let with_text = build("text", BuildMode::Preview, true).expect("build");
+    assert!(with_text.verses_of_form("wulfōs").is_some());
+    assert_eq!(with_text.meta().sources[1].licence, "test terms");
+    let credit = "; Text of the test edition";
+    assert!(with_text.meta().attribution.ends_with(credit));
+}
+
+#[test]
+fn a_text_without_permission_stops_a_release() {
+    let blocked = |with_text| match build("release", BuildMode::Release, with_text) {
+        Err(BuildError::ReleaseBlocked(report)) => {
+            report.errors.iter().any(|e| e.code == "text_not_cleared")
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => false,
+    };
+    assert!(blocked(true));
+    assert!(!blocked(false));
 }

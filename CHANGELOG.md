@@ -13,9 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional pack format `2.5` section `23` (`ENTRY_EXTRAS`) with search spellings and verses that attest forms.
 - Setting `etymon_templates`: `{{etymon}}` creates etymology links to the word that a page is inherited, derived or borrowed from, and its drawn tree is left out of the etymology text.
 - Settings `table_classes` and `text`, and the option `--text`, which adds the verses of a TEI edition.
+- Setting `licence` in `text`: the terms of a text and its credit line are written into a pack that has its verses.
+- Settings `headword`, `search_spellings`, `disambiguate_shared_numbers`, `table_reader`, `head_gender`, `plus_etymology_templates` and `spelling_replacements`.
+- Setting `link_homographs` and `resolve_cross_pack_links_with_homographs`: a link to a word with homographs in the related pack goes to the one that lists this word among its descendants, or else to the one with the meaning of the link.
+- Resolution rule `drop_form` for one wrong cell of a table. A `link_resolution` rule can lead to an entry of the related pack.
+- Public module `text_source`, which reads the words and verses of a TEI edition.
 - `PackWriter::write_with_sections` with `OptionalSections`.
 
 ### Changed
+
+- Breaking: `lemma_slug_for_lang` is removed. Use `lemma_slug_with_replacements` with the `slug_replacements` of the language.
+- Breaking: a build with this version needs the settings above in the language's file, so `wurda-lexicon-data` must be updated together with it. Version `0.4.0` can't read the new files.
+- The languages whose inflected forms rank above meanings in a search are a list in the reader (`non` and `got`). Results for published packs stay the same.
 
 - Updated `wurda-alphabet` dependency to `0.3.0` and `wurda-morphology` dependency to `0.4.0`.
 - The checks for Old Norse by language code are settings in `config/<lang>.toml`.

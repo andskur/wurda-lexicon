@@ -1,5 +1,5 @@
 //! Optional format 2.3 extension sections: `ENTRY_META` (19), `CROSS_LINKS` (20), and
-//! `ENTRY_EXTRAS` (21).
+//! `ENTRY_EXTRAS` (23).
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -113,7 +113,7 @@ pub fn text_form_key(form: &str) -> String {
         .collect()
 }
 
-/// Encodes [`EntryExtrasSection`] into raw bytes for `SectionKind::EntryExtras` (21).
+/// Encodes [`EntryExtrasSection`] into raw bytes for `SectionKind::EntryExtras` (23).
 pub fn encode_entry_extras_section(section: &EntryExtrasSection) -> Result<Vec<u8>, PackError> {
     postcard::to_stdvec(section)
         .map_err(|err| PackError::Archive(format!("failed to encode ENTRY_EXTRAS: {err}")))

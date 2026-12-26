@@ -6,7 +6,7 @@ use fst::{IntoStreamer, Streamer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::PackError;
-use crate::format::{MAX_QUERY_CHARS, SectionKind, fold_term};
+use crate::format::{MAX_QUERY_CHARS, fold_term};
 use crate::model::EntryRef;
 use crate::pack::Pack;
 
@@ -473,12 +473,15 @@ fn search_headwords(
     Ok(prefix_truncated || typo_truncated)
 }
 
-/// Returns `true` when the pack carries `ENTRY_META`, which the builder writes for languages whose
-/// words are attested by a dictionary. Their inflected forms rank above gloss matches.
+/// Languages whose inflected forms rank above gloss matches. The list decides, not a property of the
+/// pack, so that published packs of other languages keep their order.
+const FORMS_RANK_FIRST: &[&str] = &["non", "got"];
+
 fn forms_rank_first(pack: &Pack) -> bool {
-    pack.sections()
+    pack.meta()
+        .languages
         .iter()
-        .any(|s| s.kind == Some(SectionKind::EntryMeta))
+        .any(|lang| FORMS_RANK_FIRST.contains(&lang.as_str()))
 }
 
 fn search_forms(
