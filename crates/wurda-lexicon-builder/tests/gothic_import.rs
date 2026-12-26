@@ -1,4 +1,4 @@
-//! Tests for the Gothic (`got`) Wiktionary import and the optional section 21.
+//! Tests for the Gothic (`got`) Wiktionary import and the optional section 23.
 //!
 //! `fixtures/got.jsonl` holds shortened records of the English Wiktionary (CC BY-SA 4.0) from the
 //! kaikki.org extract of 2026-10-30.
@@ -283,10 +283,10 @@ fn sample() -> EntryExtrasSection {
 }
 
 #[test]
-fn section_21_round_trips_and_other_spellings_are_searchable() {
+fn section_23_round_trips_and_other_spellings_are_searchable() {
     let extras = sample();
     let pack = write(&extras).expect("write and open");
-    assert_eq!(pack.header().minor, 3);
+    assert_eq!(pack.header().minor, 5);
     assert_eq!(pack.other_spellings(0), ["judaius"]);
     assert_eq!(pack.listed_forms(0), ["iudaiau"]);
     assert!(pack.other_spellings(1).is_empty());
@@ -308,7 +308,7 @@ fn section_21_round_trips_and_other_spellings_are_searchable() {
 }
 
 #[test]
-fn section_21_with_bad_references_is_rejected() {
+fn section_23_with_bad_references_is_rejected() {
     let mut extras = sample();
     extras.spellings[0].entry_idx = 9;
     assert!(write(&extras).is_err());

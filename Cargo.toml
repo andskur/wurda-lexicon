@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MPL-2.0"
@@ -33,8 +33,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.1.0", git = "https://github.com/andskur/wurda-alphabet", rev = "1eb976e14d35043f9989e3ad144bead23c80a707" } # GOTHIC-STAGE-DEP
-wurda-morphology = { version = "0.2.0", git = "https://github.com/andskur/wurda-morphology", rev = "28dd919a43efe87dd47e70a1288b85f9009abac2" } # GOTHIC-STAGE-DEP
+wurda-alphabet = { version = "0.3.0", git = "https://github.com/andskur/wurda-alphabet", rev = "c2ff7ddefaca8c61d18aa5a02be3cf247be75ed0" } # GOTHIC-STAGE-DEP
+wurda-morphology = { version = "0.4.0", git = "https://github.com/andskur/wurda-morphology", rev = "573fceb5bc7d82c7d4494531795c4cf5adec4693" } # GOTHIC-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]

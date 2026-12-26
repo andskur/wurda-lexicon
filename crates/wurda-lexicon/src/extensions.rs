@@ -6,6 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::error::PackError;
+use crate::model::SourceId;
 
 /// Sparse additive metadata for one entry, stored in `SectionKind::EntryMeta` (19).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +95,7 @@ pub struct TextAttestation {
     pub forms: Vec<FormVerses>,
 }
 
-/// Optional section `21` (`ENTRY_EXTRAS`).
+/// Optional section `23` (`ENTRY_EXTRAS`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryExtrasSection {
     /// Other spellings, sorted strictly by `entry_idx`.
@@ -118,7 +119,7 @@ pub fn encode_entry_extras_section(section: &EntryExtrasSection) -> Result<Vec<u
         .map_err(|err| PackError::Archive(format!("failed to encode ENTRY_EXTRAS: {err}")))
 }
 
-/// Decodes and validates [`EntryExtrasSection`] from raw bytes of section `21`.
+/// Decodes and validates [`EntryExtrasSection`] from raw bytes of section `23`.
 pub fn decode_entry_extras_section(
     bytes: &[u8],
     entry_count: u32,
@@ -308,6 +309,134 @@ pub fn decode_entry_meta_section(
         sparse
     };
     Ok(EntryMetaSection { records })
+}
+
+/// Single attested runic spelling attached to a headword entry in `RUNIC_SPELLINGS` (21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunicSpellingEntry {
+    /// Runic headword text as printed in the source dictionary (for example `"ᛋᛏᛅᛁᚾ"`).
+    pub runes: String,
+    /// Source citation ID indexing into `SOURCES`.
+    pub source: SourceId,
+}
+
+/// Per-entry runic spellings stored in `SectionKind::RunicSpellings` (21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunicSpellingRecord {
+    /// Zero-based entry index in `ENTRIES`.
+    pub entry_idx: u32,
+    /// Runic spellings attached to this entry.
+    pub spellings: Vec<RunicSpellingEntry>,
+}
+
+/// Optional section `21` (`RUNIC_SPELLINGS`), sorted strictly by `entry_idx`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunicSpellingsSection {
+    /// Records sorted by strictly increasing `entry_idx`.
+    pub records: Vec<RunicSpellingRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactRunicSpellingEntry {
+    runes: String,
+    source_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactRunicSpellingRecord {
+    entry_idx: u32,
+    spellings: Vec<CompactRunicSpellingEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactRunicSpellingsSection {
+    records: Vec<CompactRunicSpellingRecord>,
+}
+
+/// Encodes [`RunicSpellingsSection`] into raw bytes for `SectionKind::RunicSpellings` (21).
+pub fn encode_runic_spellings_section(
+    section: &RunicSpellingsSection,
+) -> Result<Vec<u8>, PackError> {
+    let compact = CompactRunicSpellingsSection {
+        records: section
+            .records
+            .iter()
+            .map(|r| CompactRunicSpellingRecord {
+                entry_idx: r.entry_idx,
+                spellings: r
+                    .spellings
+                    .iter()
+                    .map(|sp| CompactRunicSpellingEntry {
+                        runes: sp.runes.clone(),
+                        source_id: sp.source.0,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    postcard::to_stdvec(&compact)
+        .map_err(|err| PackError::Archive(format!("failed to encode RUNIC_SPELLINGS: {err}")))
+}
+
+/// Decodes and validates [`RunicSpellingsSection`] from raw bytes of section `21`.
+pub fn decode_runic_spellings_section(
+    bytes: &[u8],
+    entry_count: u32,
+    source_count: u32,
+) -> Result<RunicSpellingsSection, PackError> {
+    let (compact, rem) = postcard::take_from_bytes::<CompactRunicSpellingsSection>(bytes)
+        .map_err(|err| PackError::Archive(format!("invalid RUNIC_SPELLINGS section: {err}")))?;
+    if !rem.is_empty() {
+        return Err(PackError::Archive(
+            "trailing bytes in RUNIC_SPELLINGS section".to_owned(),
+        ));
+    }
+    let mut prev_idx: Option<u32> = None;
+    let mut records = Vec::with_capacity(compact.records.len());
+    for rec in compact.records {
+        if rec.entry_idx >= entry_count {
+            return Err(PackError::Bounds(format!(
+                "RUNIC_SPELLINGS entry_idx {} out of bounds (count={entry_count})",
+                rec.entry_idx
+            )));
+        }
+        if let Some(p) = prev_idx
+            && rec.entry_idx <= p
+        {
+            return Err(PackError::Archive(
+                "RUNIC_SPELLINGS records must be sorted strictly by entry_idx".to_owned(),
+            ));
+        }
+        prev_idx = Some(rec.entry_idx);
+        if rec.spellings.is_empty() {
+            return Err(PackError::Archive(
+                "RUNIC_SPELLINGS record must contain at least one spelling".to_owned(),
+            ));
+        }
+        let mut spellings = Vec::with_capacity(rec.spellings.len());
+        for sp in rec.spellings {
+            if sp.runes.is_empty() {
+                return Err(PackError::Archive(
+                    "RUNIC_SPELLINGS runes must not be empty".to_owned(),
+                ));
+            }
+            if sp.source_id >= source_count {
+                return Err(PackError::Bounds(format!(
+                    "RUNIC_SPELLINGS source id {} out of bounds (count={source_count})",
+                    sp.source_id
+                )));
+            }
+            spellings.push(RunicSpellingEntry {
+                runes: sp.runes,
+                source: SourceId(sp.source_id),
+            });
+        }
+        records.push(RunicSpellingRecord {
+            entry_idx: rec.entry_idx,
+            spellings,
+        });
+    }
+    Ok(RunicSpellingsSection { records })
 }
 
 /// Encodes [`CrossLinksSection`] into raw bytes for `SectionKind::CrossLinks` (20).

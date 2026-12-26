@@ -109,6 +109,15 @@ pub struct AdjFormOfRecord {
     pub tags: Vec<String>,
 }
 
+/// Runic `form-of` record harvested before `skip_form_of` filtering (used by `non`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunicFormOfRecord {
+    /// Inflected runic surface form text (NFC).
+    pub form: String,
+    /// Target lemma or runic headword cited by `form_of[0].word` (NFC).
+    pub target: String,
+}
+
 /// Structured result of importing a pinned Wiktextract JSONL extract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportReport {
@@ -150,6 +159,8 @@ pub struct ImportReport {
     pub extra_wiktionary_forms: BTreeMap<usize, Vec<WiktionaryFormInput>>,
     /// Adjective `form-of` records harvested for `non` before `skip_form_of` drops them.
     pub adj_form_of_records: Vec<AdjFormOfRecord>,
+    /// Runic `form-of` records harvested for `non` before `skip_form_of` drops them.
+    pub runic_form_of_records: Vec<RunicFormOfRecord>,
     /// Slots explicitly marked defective (`-`/`U+2014`/`U+2013`) in Wiktionary tables,
     /// keyed by index into `imported`.
     pub defective_wiktionary_slots: BTreeMap<usize, Vec<String>>,
@@ -305,6 +316,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
         class_candidates: BTreeMap::new(),
         extra_wiktionary_forms: BTreeMap::new(),
         adj_form_of_records: Vec::new(),
+        runic_form_of_records: Vec::new(),
         defective_wiktionary_slots: BTreeMap::new(),
         defective_table_indices: BTreeSet::new(),
         skipped_wiktionary_cells: Vec::new(),
@@ -404,7 +416,26 @@ pub fn import_jsonl_with_options<R: BufRead>(
             }
             if options.table_reader == TableReader::OldNorse && rec.pos == "adj" {
                 let form_nfc: String = rec.word.trim().nfc().collect();
-                if !form_nfc.is_empty() {
+                if !form_nfc.is_empty() && crate::runic_spellings::contains_runic(&form_nfc) {
+                    for s in &rec.senses {
+                        if !s.tags.iter().any(|t| t == "form-of") {
+                            continue;
+                        }
+                        if let Some(target) = s
+                            .form_of
+                            .first()
+                            .and_then(|r| r.word.as_deref())
+                            .map(|w| w.trim().trim_start_matches('*').nfc().collect::<String>())
+                            .filter(|w| !w.is_empty())
+                        {
+                            report.runic_form_of_records.push(RunicFormOfRecord {
+                                form: form_nfc.clone(),
+                                target,
+                            });
+                        }
+                    }
+                }
+                if rec.pos == "adj" && !form_nfc.is_empty() {
                     for s in &rec.senses {
                         if !s.tags.iter().any(|t| t == "form-of") {
                             continue;
@@ -942,7 +973,7 @@ fn map_record(
     })
 }
 
-fn percent_encode_wiki_path(page: &str) -> String {
+pub(crate) fn percent_encode_wiki_path(page: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(page.len());
     for byte in page.bytes() {
