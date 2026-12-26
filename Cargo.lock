@@ -1243,7 +1243,7 @@ dependencies = [
 [[package]]
 name = "wurda-morphology"
 version = "0.4.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=7f11fb9aab04ff24898b7eb5fee14346d6482beb#7f11fb9aab04ff24898b7eb5fee14346d6482beb"
+source = "git+https://github.com/andskur/wurda-morphology?rev=75ae3139639ff507acf0e0105f36955e0620916b#75ae3139639ff507acf0e0105f36955e0620916b"
 dependencies = [
  "postcard",
  "serde",
