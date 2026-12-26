@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Breaking: `lemma_slug_for_lang` is removed. Use `lemma_slug_with_replacements` with the `slug_replacements` of the language.
 - Breaking: a build with this version needs the settings above in the language's file, so `wurda-lexicon-data` must be updated together with it. Version `0.4.0` can't read the new files.
-- The languages whose inflected forms rank above meanings in a search are a list in the reader (`non`, `got` and `ang`). Results for published packs stay the same.
+- The languages whose inflected forms rank above meanings in a search are a list in the reader (`non`, `got`, `ang` and `ofs`). Results for published packs stay the same.
 
 - Updated `wurda-alphabet` dependency to `0.3.0` and `wurda-morphology` dependency to `0.4.0`.
 - The checks for Old Norse by language code are settings in `config/<lang>.toml`.

@@ -1363,6 +1363,7 @@ fn only_listed_languages_rank_forms_above_glosses() {
     for (lang, score) in [
         ("non", 920),
         ("got", 920),
+        ("ofs", 920),
         ("gmq-ogt", 550),
         ("gem-pro", 550),
     ] {

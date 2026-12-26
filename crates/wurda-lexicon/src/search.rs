@@ -465,7 +465,7 @@ fn search_headwords(
 
 /// Languages whose inflected forms rank above gloss matches. The list decides, not a property of the
 /// pack, so that published packs of other languages keep their order.
-const FORMS_RANK_FIRST: &[&str] = &["non", "got", "ang"];
+const FORMS_RANK_FIRST: &[&str] = &["non", "got", "ang", "ofs"];
 
 fn forms_rank_first(pack: &Pack) -> bool {
     pack.meta()
