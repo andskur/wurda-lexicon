@@ -92,6 +92,8 @@ pub struct TextConfig {
     pub edition: String,
     /// Address of the digital text.
     pub url: String,
+    /// Terms of the digital text, written into the pack as they stand here.
+    pub licence: String,
     /// Credit line for the digital text.
     pub attribution: String,
     /// Expected lowercase hex SHA-256 digest of the TEI file.
@@ -179,6 +181,11 @@ pub struct LanguageConfig {
     /// or borrowed from.
     #[serde(default)]
     pub etymon_templates: bool,
+    /// When `true`, a link to a word of the related pack that has homographs goes to the homograph
+    /// that names this word among its descendants, or else to the one with the meaning that the
+    /// link gives.
+    #[serde(default)]
+    pub link_homographs: bool,
     /// Single-character replacements applied before a lemma or form is spelled by Alphabet
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]
