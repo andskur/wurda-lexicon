@@ -33,8 +33,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.3.0", git = "https://github.com/andskur/wurda-alphabet", rev = "9d1de192c6822584cc87e1ef4f98332bb9689b7d" } # GOTHIC-STAGE-DEP
-wurda-morphology = { version = "0.4.0", git = "https://github.com/andskur/wurda-morphology", rev = "33ac28de34b4820cd73124ce9e2b3eaa599f46d9" } # GOTHIC-STAGE-DEP
+wurda-alphabet = "0.3.0"
+wurda-morphology = "0.4.0"
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]
