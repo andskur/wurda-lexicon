@@ -190,6 +190,9 @@ pub struct LanguageConfig {
     /// alternative spelling and has no inflection table is then no entry of its own.
     #[serde(default)]
     pub search_spellings: bool,
+    /// Optional repo-root-relative path to a source-cited resolutions TOML file.
+    #[serde(default)]
+    pub resolutions_file: Option<String>,
 }
 
 /// Source of the headword selected by `headword` in `config/<lang>.toml`.

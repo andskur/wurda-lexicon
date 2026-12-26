@@ -349,7 +349,15 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 
 Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) also block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`, matching the existing `MAX_ZSTD_WINDOW_SIZE`). Released `wurda-lexicon` `0.3.0` readers reject those packs cleanly because they require raw FSTs and exact `32 KiB` blocks. Format 2.3 packs therefore require `wurda-lexicon` `0.4` or later. Proto-Germanic packs omit sections 19 and 20, stay at format `2.0..=2.2` with raw FSTs and `32 KiB` blocks, and remain readable by `0.3.0`.
 
-## 2026-12-25: Gothic import and section 21
+## Format 2.4 text forms, and packs from a word list
+
+- **Decision:** Languages known only from a few edited texts get their own small pack, built from a checked word list instead of a Wiktionary extract. Optional section `TEXT_FORMS` (`22`) stores where each form stands. Section `21` holds `RUNIC_SPELLINGS`.
+- **Reason:** Such words need their places (page and line of the edition) shown with them, and they must never look like generated forms. The pack of the related language has no room left under its size limit, and a separate pack lets an app load the words only when they are wanted.
+- **Runes:** `ʀ` is placed from the rune key of the related word. Where that word has `r` and `ʀ` together and the headword is spelled with a single `r` (*hamar* beside *hamarr*), one `r` is written.
+- **Validation:** `Pack::verify` refuses a form row index that points outside the forms of its entry.
+- **Compatibility:** Readers that do not know section `22` ignore it. Packs without text forms are written exactly as before.
+
+## 2026-12-25: Gothic import and section 23
 
 - **Question:** How the Gothic Wiktionary extract is read, and where alternative spellings and text references are stored.
 - **Options:** Rules tied to the language code vs settings in the language's config file; page titles vs transliterations as headwords; dropping alternative-spelling pages vs making them entries vs making them searchable.
@@ -360,7 +368,7 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
   - `table_reader = "gothic"` reads the tables by the position of a cell. Wiktextract tags the passive `error-unrecognized-form`, does not separate the indicative from the subjunctive, and leaves out a cell that repeats an earlier one. Cells that do not fit the layout are reported, never guessed.
   - `table_classes` lists the Morphology classes a template can have. An entry gets the first class that generates its whole table and fills the same cells. Strong and preterite-present verbs may differ in two cells. Entries that no class fits keep Wiktionary's forms and are listed in the report.
   - An inflected form with a page of its own that no table has (*qiþandans*) becomes a listed form of its word. A form whose headword has no page (*sik*) is an entry.
-  - Optional section `21` (`ENTRY_EXTRAS`) holds the search spellings, the listed forms, and for a language with an attesting text the first verse of each spelling, the number of verses, and the number of entries with this spelling. Packs without it are unchanged.
+  - Optional section `23` (`ENTRY_EXTRAS`, format `2.5`) holds the search spellings, the listed forms, and for a language with an attesting text the first verse of each spelling, the number of verses, and the number of entries with this spelling. Packs without it are unchanged.
   - The text is read from the TEI edition of Project Wulfila: running words and verse numbers of the Bible books only. A word is left out when any letter of it is inside `<add>`, `<del>` or `<unclear>`. The setting `cleared_for_release = false` stops a release build until the project has agreed.
 - **Reason:** A new language needs a config file, not a new check for its code. The word `iudaius` is found under `judaius` without a second entry that has no meaning of its own.
 - **Spec section:** `docs/spec.md` (Pack format, Builder config)

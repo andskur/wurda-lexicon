@@ -39,9 +39,35 @@ pub const PINNED_ZOEGA_SHA256: &str =
 pub const DOUBTFUL_O_DIAERESIS_HEADWORDS: [&str; 6] =
     ["frörinn", "görsemi", "kör", "röri", "þröngð", "öx"];
 
-/// Curated OCR fixes verified against Cleasby-Vigfússon (1874).
-/// Always emitted with `ReviewStatus::Imported` (never marked human-reviewed).
-const OCR_CORRECTIONS: [(&str, &str, &str, &str); 1] = [("vatn", "vatris", "vatns", "s.v. vatn")];
+/// Curated OCR and scan-verified text fixes (always `ReviewStatus::Imported`).
+/// Each tuple is `(raw_headword, from, to, source_work, locator)`.
+const OCR_CORRECTIONS: [(&str, &str, &str, &str, &str); 2] = [
+    (
+        "vatn",
+        "vatris",
+        "vatns",
+        ZOEGA_WORK_ID,
+        "p. 473 (1910 print scan; cross-checked Cleasby-Vigfusson 1874 s.v. vatn)",
+    ),
+    (
+        "vatn",
+        "fears",
+        "tears",
+        ZOEGA_WORK_ID,
+        "p. 473 (1910 print scan; cross-checked Cleasby-Vigfusson 1874 s.v. vatn)",
+    ),
+];
+
+/// Scan-verified Zoega 1910 headword corrections applied before `normalize_zoega_word`.
+/// Each tuple is `(raw_headword, corrected_headword, locator)`.
+/// Note: `kör -> kǫr` (p. 257) and `öx -> ǫx` (p. 531) already normalize via `ö -> ǫ`.
+const HEADWORD_CORRECTIONS: [(&str, &str, &str); 5] = [
+    ("frörinn", "frørinn", "p. 151 (s.v. frjósa)"),
+    ("görsemi", "gørsemi", "p. 178"),
+    ("röri", "røri", "p. 342 (s.v. róa)"),
+    ("þröngð", "þrøngð", "p. 519"),
+    ("þrywja", "þrymja", "p. 518"),
+];
 
 /// English stop words excluded when checking gloss meaning overlap between spelling variants.
 const GLOSS_STOP_WORDS: &[&str] = &[
@@ -643,7 +669,15 @@ pub fn merge_zoega_with_pointers(
             stats.doubtful_o_diaeresis.push(raw_word.clone());
         }
 
-        let lemma = normalize_zoega_word(&raw_word);
+        let corrected_headword = HEADWORD_CORRECTIONS
+            .iter()
+            .find(|&&(raw, _, _)| raw == raw_word.as_str())
+            .map(|&(_, fixed, loc)| (fixed, loc));
+        let lemma = if let Some((fixed, _)) = corrected_headword {
+            normalize_zoega_word(fixed)
+        } else {
+            normalize_zoega_word(&raw_word)
+        };
         let homographs = split_zoega_homographs(&defs);
         if homographs.len() > 1 {
             stats.split_entries += homographs.len() - 1;
@@ -651,18 +685,50 @@ pub fn merge_zoega_with_pointers(
 
         for part_defs in homographs {
             let joined_raw = part_defs.join(" ");
-            let (joined_fixed, ocr_fix) = apply_ocr_fixes(&raw_word, &joined_raw);
-            let sense_source = if let Some(fix) = &ocr_fix {
+            let (joined_fixed, mut ocr_fixes) = apply_ocr_fixes(&raw_word, &joined_raw);
+            if let Some((fixed, loc)) = corrected_headword {
+                ocr_fixes.push(ZoegaOcrFix {
+                    headword: lemma.clone(),
+                    from: raw_word.clone(),
+                    to: fixed.to_owned(),
+                    source_work: ZOEGA_WORK_ID.to_owned(),
+                    locator: loc.to_owned(),
+                });
+            }
+            for fix in &ocr_fixes {
                 stats.ocr_fixes.push(fix.clone());
-                SourceInput::Work {
-                    work: fix.source_work.clone(),
-                    locator: fix.locator.clone(),
+            }
+            let sense_sources: Vec<SourceInput> = if !ocr_fixes.is_empty() {
+                let mut seen_src = Vec::new();
+                for fix in &ocr_fixes {
+                    let src = SourceInput::Work {
+                        work: fix.source_work.clone(),
+                        locator: fix.locator.clone(),
+                    };
+                    if !seen_src.contains(&src) {
+                        seen_src.push(src);
+                    }
                 }
+                seen_src
             } else {
-                SourceInput::Work {
+                vec![SourceInput::Work {
                     work: ZOEGA_WORK_ID.to_owned(),
                     locator: format!("s.v. {raw_word}"),
-                }
+                }]
+            };
+            let ocr_note = if ocr_fixes.is_empty() {
+                None
+            } else {
+                let parts: Vec<String> = ocr_fixes
+                    .iter()
+                    .map(|fix| {
+                        format!(
+                            "OCR fix: {} -> {}, cf. {} {}",
+                            fix.from, fix.to, fix.source_work, fix.locator
+                        )
+                    })
+                    .collect();
+                Some(format!(" [{}]", parts.join("; ")))
             };
             let entry_source = SourceInput::Work {
                 work: ZOEGA_WORK_ID.to_owned(),
@@ -755,12 +821,6 @@ pub fn merge_zoega_with_pointers(
 
             if let Some((target_idx, via_variant)) = matched_idx {
                 let target = &mut wiktionary_entries[target_idx];
-                let ocr_note = ocr_fix.as_ref().map(|fix| {
-                    format!(
-                        " [OCR fix: {} -> {}, cf. {} {}]",
-                        fix.from, fix.to, fix.source_work, fix.locator
-                    )
-                });
                 for (si, stext) in sense_texts.into_iter().enumerate() {
                     let mut text = stext;
                     if si == 0
@@ -783,8 +843,12 @@ pub fn merge_zoega_with_pointers(
                 if !target.sources.iter().any(|s| s == &entry_source) {
                     target.sources.push(entry_source);
                 }
-                if ocr_fix.is_some() && !target.sources.iter().any(|s| s == &sense_source) {
-                    target.sources.push(sense_source);
+                if !ocr_fixes.is_empty() {
+                    for src in &sense_sources {
+                        if !target.sources.iter().any(|s| s == src) {
+                            target.sources.push(src.clone());
+                        }
+                    }
                 }
                 stats.merged_into_wiktionary += 1;
                 if via_variant {
@@ -885,16 +949,14 @@ pub fn merge_zoega_with_pointers(
             };
 
             let mut sources = vec![entry_source.clone()];
-            if ocr_fix.is_some() {
-                sources.push(sense_source);
+            if !ocr_fixes.is_empty() {
+                for src in &sense_sources {
+                    if !sources.contains(src) {
+                        sources.push(src.clone());
+                    }
+                }
             }
 
-            let ocr_note = ocr_fix.as_ref().map(|fix| {
-                format!(
-                    " [OCR fix: {} -> {}, cf. {} {}]",
-                    fix.from, fix.to, fix.source_work, fix.locator
-                )
-            });
             let senses: Vec<SenseInput> = sense_texts
                 .into_iter()
                 .enumerate()
@@ -1095,24 +1157,22 @@ fn inflection_compatible(hdr: &ParsedZoegaHeader, target: &EntryInput) -> bool {
     !(z_strong && target_class.is_some_and(|c| c.starts_with("verb.wk.")))
 }
 
-fn apply_ocr_fixes(raw_word: &str, text: &str) -> (String, Option<ZoegaOcrFix>) {
+fn apply_ocr_fixes(raw_word: &str, text: &str) -> (String, Vec<ZoegaOcrFix>) {
     let mut out = text.to_owned();
-    for &(headword, from, to, locator) in &OCR_CORRECTIONS {
+    let mut fixes = Vec::new();
+    for &(headword, from, to, source_work, locator) in &OCR_CORRECTIONS {
         if raw_word == headword && out.contains(from) {
             out = out.replace(from, to);
-            return (
-                out,
-                Some(ZoegaOcrFix {
-                    headword: normalize_zoega_word(raw_word),
-                    from: from.to_owned(),
-                    to: to.to_owned(),
-                    source_work: CLEASBY_WORK_ID.to_owned(),
-                    locator: locator.to_owned(),
-                }),
-            );
+            fixes.push(ZoegaOcrFix {
+                headword: normalize_zoega_word(raw_word),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                source_work: source_work.to_owned(),
+                locator: locator.to_owned(),
+            });
         }
     }
-    (out, None)
+    (out, fixes)
 }
 
 fn match_roman_marker(s: &str) -> Option<(usize, usize)> {

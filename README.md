@@ -15,7 +15,7 @@ println!("{} -> {}", results.hits[0].entry.id, results.hits[0].entry.lemma);
 
 ## Status and Licence
 
-Status: v0.1, pre-release (`WURDAPK\0` format `2.0` reader and builder implemented with deduplicated tables, shared descendant DAG, and 32 KiB zstd block compression).
+Status: `0.5.0` published on crates.io and GitHub Releases (`WURDAPK\0` format `2.5` reader and builder, supporting Proto-Germanic `gem-pro`, Old Norse `non` with Wiktionary and Zoëga 1910, Gothic `got` with verses of the Gothic Bible, and Old Gutnish `gmq-ogt` word-list packs).
 
 - **Code:** Licensed under the Mozilla Public License, version 2.0 (see [LICENSE](LICENSE)).
 - **Wiktionary-derived test fixtures and vectors (`tests/vectors/`):** Licensed under the Creative Commons Attribution-ShareAlike 4.0 International Licence (`CC BY-SA 4.0`), attributed to English Wiktionary contributors via `kaikki.org` (Wiktextract). See [tests/vectors/fixture/ATTRIBUTION.md](tests/vectors/fixture/ATTRIBUTION.md) and [tests/vectors/fixture/LICENSE](tests/vectors/fixture/LICENSE).
@@ -27,7 +27,7 @@ Status: v0.1, pre-release (`WURDAPK\0` format `2.0` reader and builder implement
 
 ## Building and Testing
 
-Sibling repositories `wurda-alphabet` and `wurda-morphology` are expected beside this checkout (as configured in `Cargo.toml` and [.github/workflows/ci.yml](.github/workflows/ci.yml)):
+Dependencies resolve from `crates.io` (`wurda-alphabet 0.3.0` and `wurda-morphology 0.4.0`). Run checks locally:
 
 ```sh
 cargo fmt --all -- --check
