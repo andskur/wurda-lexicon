@@ -1177,7 +1177,8 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wurda-alphabet"
 version = "0.2.0"
-source = "git+https://github.com/andskur/wurda-alphabet?rev=1c2b5b11547f69220c354a7f3719cd583832b61f#1c2b5b11547f69220c354a7f3719cd583832b61f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66b0f325a76b28e6eec76da84470221c2241798fdb43db2657acaa3e5b9737d9"
 dependencies = [
  "jsonschema",
  "postcard",
@@ -1233,7 +1234,8 @@ dependencies = [
 [[package]]
 name = "wurda-morphology"
 version = "0.3.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=12d99181c9574ae8cc0e94cfa52629d062d31e62#12d99181c9574ae8cc0e94cfa52629d062d31e62"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e360648a7895e2104d96e41f969ba70455a8462259178a6190bb026a2b5c718a"
 dependencies = [
  "postcard",
  "serde",
