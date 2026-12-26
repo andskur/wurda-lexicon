@@ -473,6 +473,10 @@ fn search_headwords(
     Ok(prefix_truncated || typo_truncated)
 }
 
+fn is_non_pack(pack: &Pack) -> bool {
+    pack.meta().languages.iter().any(|l| l == "non")
+}
+
 fn search_forms(
     pack: &Pack,
     raw_query: &str,
@@ -482,26 +486,46 @@ fn search_forms(
     if folded.is_empty() {
         return Ok(());
     }
-    let Some(offset) = pack.fst_form().get(&folded) else {
-        return Ok(());
-    };
-    for p in pack.read_postings_result(offset)? {
-        let forms_view = pack.forms_by_index_result(p.entry_idx)?;
-        let Some(row) = forms_view.forms().rows.get(p.secondary as usize) else {
-            continue;
-        };
-        let slot = pack.string_result(row.slot)?;
-        record_candidate(
-            best_by_entry,
-            p.entry_idx,
-            CandidateMatch {
-                score: 550,
-                kind_rank: 5,
-                matched: MatchKind::Form { slot },
-                gloss_preview: None,
-                entry_summary: None,
-            },
-        );
+    let non_pack = is_non_pack(pack);
+    let (form_score, form_rank) = if non_pack { (920, 1) } else { (550, 5) };
+    if let Some(offset) = pack.fst_form().get(&folded) {
+        for p in pack.read_postings_result(offset)? {
+            let forms_view = pack.forms_by_index_result(p.entry_idx)?;
+            let Some(row) = forms_view.forms().rows.get(p.secondary as usize) else {
+                continue;
+            };
+            let slot = pack.string_result(row.slot)?;
+            record_candidate(
+                best_by_entry,
+                p.entry_idx,
+                CandidateMatch {
+                    score: form_score,
+                    kind_rank: form_rank,
+                    matched: MatchKind::Form { slot },
+                    gloss_preview: None,
+                    entry_summary: None,
+                },
+            );
+        }
+    }
+    if non_pack {
+        for hit in pack.by_compound_form(raw_query) {
+            if let crate::model::HitKind::Form { slot, .. } = hit.kind
+                && let Ok(entry_idx) = pack.resolve_lookup_index(&hit.entry.id)
+            {
+                record_candidate(
+                    best_by_entry,
+                    entry_idx,
+                    CandidateMatch {
+                        score: form_score,
+                        kind_rank: form_rank,
+                        matched: MatchKind::Form { slot },
+                        gloss_preview: None,
+                        entry_summary: None,
+                    },
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -580,10 +604,19 @@ fn search_glosses(
             continue;
         };
 
+        let non_pack = is_non_pack(pack);
         let mut best_for_sense: Option<(u32, u8, String)> = None;
         for gloss in &sense.glosses {
             let full_gloss = pack.string_result(gloss.text)?;
             let trimmed_gloss = full_gloss.trim();
+            let is_zoega_gloss = non_pack
+                && pack.source(gloss.source).ok().is_some_and(|s| {
+                    matches!(
+                        s,
+                        crate::model::SourceRef::Work(w)
+                            if pack.string(w.work).as_deref() == Some("zoega-1910")
+                    )
+                });
             if trimmed_gloss.to_lowercase() == lowered_query
                 || is_stemmed_exact_gloss(trimmed_gloss, &raw_query_stem_sets)
             {
@@ -598,8 +631,20 @@ fn search_glosses(
             let all_match = query_word_stem_sets
                 .iter()
                 .all(|req| !req.is_disjoint(&gloss_word_stems));
-            if all_match && best_for_sense.is_none() {
-                best_for_sense = Some((600, 4, trimmed_gloss.to_owned()));
+            if all_match {
+                let (score, rank) = if is_zoega_gloss
+                    && !zoega_english_part_matches(trimmed_gloss, &query_word_stem_sets)
+                {
+                    (200, 9)
+                } else {
+                    (600, 4)
+                };
+                if best_for_sense
+                    .as_ref()
+                    .is_none_or(|(prev_score, _, _)| score > *prev_score)
+                {
+                    best_for_sense = Some((score, rank, trimmed_gloss.to_owned()));
+                }
             }
         }
 
@@ -620,6 +665,113 @@ fn search_glosses(
     }
 
     Ok(gloss_truncated)
+}
+
+/// Returns `true` only when every query term matches outside Zoëga parenthetical quotations
+/// and Old Norse example phrases (marked with `~`, Old Norse diacritics, or `e-m`/`e-n`/`e-s`/
+/// `e-t`/`e-u` abbreviations). When English meaning and Norse example cannot be safely told
+/// apart, returns `false` so the match ranks last.
+fn zoega_english_part_matches(gloss: &str, query_word_stem_sets: &[BTreeSet<String>]) -> bool {
+    let mut outside_parens = String::with_capacity(gloss.len());
+    let mut depth = 0usize;
+    for ch in gloss.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                outside_parens.push(' ');
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                outside_parens.push(' ');
+            }
+            _ if depth == 0 => outside_parens.push(ch),
+            _ => {}
+        }
+    }
+
+    let mut english_stems: BTreeSet<String> = BTreeSet::new();
+    for semi_clause in outside_parens.split(';') {
+        for sub in semi_clause.split(',') {
+            let t = sub.trim();
+            if t.is_empty() || looks_like_norse_example(t) {
+                continue;
+            }
+            for w in tokenize_gloss_words(t) {
+                english_stems.extend(english_singular_candidates(&w));
+            }
+        }
+    }
+    query_word_stem_sets
+        .iter()
+        .all(|req| !req.is_disjoint(&english_stems))
+}
+
+fn looks_like_norse_example(clause: &str) -> bool {
+    if clause.contains('~') {
+        return true;
+    }
+    if clause.chars().any(|c| {
+        matches!(
+            c,
+            'þ' | 'Þ'
+                | 'ð'
+                | 'Ð'
+                | 'á'
+                | 'Á'
+                | 'é'
+                | 'É'
+                | 'í'
+                | 'Í'
+                | 'ó'
+                | 'Ó'
+                | 'ú'
+                | 'Ú'
+                | 'ý'
+                | 'Ý'
+                | 'æ'
+                | 'Æ'
+                | 'œ'
+                | 'Œ'
+                | 'ø'
+                | 'Ø'
+                | 'ǫ'
+                | 'Ǫ'
+                | 'ö'
+                | 'Ö'
+                | 'ǿ'
+                | 'Ǿ'
+        )
+    }) {
+        return true;
+    }
+    clause.split_whitespace().any(|tok| {
+        let low = tok
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+            .to_lowercase();
+        matches!(
+            low.as_str(),
+            "e-m"
+                | "e-n"
+                | "e-s"
+                | "e-t"
+                | "e-u"
+                | "e-a"
+                | "e-ar"
+                | "e-i"
+                | "ok"
+                | "er"
+                | "ek"
+                | "hann"
+                | "eru"
+                | "eigi"
+                | "vera"
+                | "til"
+                | "af"
+                | "um"
+                | "fyrir"
+                | "eptir"
+        )
+    })
 }
 
 fn is_stemmed_exact_gloss(gloss_text: &str, raw_query_stem_sets: &[BTreeSet<String>]) -> bool {

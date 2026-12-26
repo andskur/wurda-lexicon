@@ -17,9 +17,18 @@ pub const PACK_ZSTD_LEVEL: i32 = 15;
 /// Each block is encoded single-threaded at [`PACK_ZSTD_LEVEL`] with
 /// `content_size_flag = true` and `checksum_flag = false` for deterministic output.
 pub fn compress_block_section(uncompressed: &[u8]) -> Result<Vec<u8>, PackError> {
+    compress_block_section_with(uncompressed, BLOCK_SIZE, PACK_ZSTD_LEVEL)
+}
+
+/// Compresses `uncompressed` using an explicit supported block size (`32768`, `65536`, or
+/// `131072`) and zstd compression level.
+pub fn compress_block_section_with(
+    uncompressed: &[u8],
+    block_size: u32,
+    level: i32,
+) -> Result<Vec<u8>, PackError> {
     let uncompressed_len = u32::try_from(uncompressed.len())
         .map_err(|_| PackError::Bounds("section uncompressed length exceeds u32".to_owned()))?;
-    let block_size = BLOCK_SIZE;
     let block_count = uncompressed_len.div_ceil(block_size);
 
     let mut offsets: Vec<u32> = Vec::with_capacity(block_count as usize + 1);
@@ -27,7 +36,7 @@ pub fn compress_block_section(uncompressed: &[u8]) -> Result<Vec<u8>, PackError>
     let mut frames = Vec::new();
 
     for chunk in uncompressed.chunks(block_size as usize) {
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), PACK_ZSTD_LEVEL)
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)
             .map_err(|err| PackError::Archive(format!("failed to create zstd encoder: {err}")))?;
         encoder
             .include_checksum(false)

@@ -6,7 +6,7 @@ use std::io::BufRead;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
-use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, Pos, ReviewStatus};
+use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, OverrideKind, Pos, ReviewStatus};
 
 use crate::extract::{LineReadError, MAX_JSONL_LINE_BYTES, read_bounded_line};
 use crate::pack_writer::{
@@ -29,6 +29,17 @@ pub struct ImportConfig {
     pub dump_date: String,
     /// Target language code to import (for example `"gem-pro"`).
     pub lang_code: String,
+}
+
+/// Optional per-language import rules sourced from `config/<lang>.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// When `true`, skip records whose senses are all tagged `"form-of"`.
+    pub skip_form_of: bool,
+    /// Additional Wiktionary head template names carrying noun gender in arg `1`.
+    pub head_templates: Vec<String>,
+    /// Explicit mapping from Wiktionary inflection template name to Morphology class ID.
+    pub template_classes: BTreeMap<String, String>,
 }
 
 /// Composite key used to match Wiktextract records to stable IDs.
@@ -70,6 +81,26 @@ pub struct UnmappedRecord {
     pub reason: String,
 }
 
+/// Adjective `form-of` record harvested before `skip_form_of` filtering (used by `non`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjFormOfRecord {
+    /// Inflected surface form text (NFC).
+    pub form: String,
+    /// Base adjective lemma cited by `form_of[0].word` (NFC).
+    pub base_lemma: String,
+    /// Raw Wiktextract sense tags (excluding `"form-of"`).
+    pub tags: Vec<String>,
+}
+
+/// Runic `form-of` record harvested before `skip_form_of` filtering (used by `non`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunicFormOfRecord {
+    /// Inflected runic surface form text (NFC).
+    pub form: String,
+    /// Target lemma or runic headword cited by `form_of[0].word` (NFC).
+    pub target: String,
+}
+
 /// Structured result of importing a pinned Wiktextract JSONL extract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportReport {
@@ -93,6 +124,32 @@ pub struct ImportReport {
     pub multi_template_entries: Vec<(ImportKey, String)>,
     /// Count of `ncog`/`noncog` templates intentionally skipped (no non-cognate relation in v1).
     pub skipped_non_cognates: usize,
+    /// Count of Wiktionary `"form-of"` records skipped as standalone entries (for example `non`).
+    pub skipped_form_of: usize,
+    /// Keys of headwords written in runes (kept out of Latin spelling rules).
+    pub runic_headwords: Vec<ImportKey>,
+    /// Alternative spellings listed on Wiktionary entries, keyed by `ImportKey`.
+    pub alt_spellings: BTreeMap<ImportKey, Vec<String>>,
+    /// Builder-side Wiktionary table forms not duplicated into `EntryRecord.wiktionary_forms`
+    /// (such as `non-decl-cell` positive adjective paradigms), keyed by index into `imported`.
+    pub extra_wiktionary_forms: BTreeMap<usize, Vec<WiktionaryFormInput>>,
+    /// Adjective `form-of` records harvested for `non` before `skip_form_of` drops them.
+    pub adj_form_of_records: Vec<AdjFormOfRecord>,
+    /// Runic `form-of` records harvested for `non` before `skip_form_of` drops them.
+    pub runic_form_of_records: Vec<RunicFormOfRecord>,
+    /// Slots explicitly marked defective (`-`/`U+2014`/`U+2013`) in Wiktionary tables,
+    /// keyed by index into `imported`.
+    pub defective_wiktionary_slots: BTreeMap<usize, Vec<String>>,
+    /// Indices into `imported` whose Wiktionary table is intentionally defective
+    /// (singular-only, plural-only, active-only).
+    pub defective_table_indices: BTreeSet<usize>,
+    /// Skipped Wiktionary cells or secondary tables: `(imported_idx, form_or_label, reason)`.
+    pub skipped_wiktionary_cells: Vec<(usize, String, String)>,
+}
+
+/// Returns `true` when `lemma` contains any Unicode Runic character (`U+16A0..=U+16FF`).
+pub fn is_runic_headword(lemma: &str) -> bool {
+    lemma.chars().any(|c| matches!(c, '\u{16A0}'..='\u{16FF}'))
 }
 
 #[derive(Deserialize)]
@@ -126,6 +183,11 @@ struct RawTemplate {
 }
 
 #[derive(Deserialize)]
+struct RawFormOfRef {
+    word: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RawSense {
     #[serde(default)]
     glosses: Vec<String>,
@@ -133,6 +195,8 @@ struct RawSense {
     raw_glosses: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    form_of: Vec<RawFormOfRef>,
 }
 
 #[derive(Deserialize)]
@@ -180,6 +244,10 @@ struct MapOutcome {
     stem_warning: Option<String>,
     multi_template: Option<String>,
     skipped_non_cognates: usize,
+    extra_wiktionary_forms: Vec<WiktionaryFormInput>,
+    defective_slots: Vec<String>,
+    is_defective_table: bool,
+    skipped_cells: Vec<(String, String)>,
 }
 
 /// Imports every JSONL line from `reader` according to `config`.
@@ -188,8 +256,17 @@ struct MapOutcome {
 /// recorded in `ImportReport::unmapped` with a reason (including malformed JSON,
 /// invalid UTF-8, and oversized lines), so `imported.len() + unmapped.len() == total_records`.
 pub fn import_jsonl<R: BufRead>(
+    reader: R,
+    config: &ImportConfig,
+) -> Result<ImportReport, ImportError> {
+    import_jsonl_with_options(reader, config, &ImportOptions::default())
+}
+
+/// Imports every JSONL line from `reader` using `config` and per-language `options`.
+pub fn import_jsonl_with_options<R: BufRead>(
     mut reader: R,
     config: &ImportConfig,
+    options: &ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let mut report = ImportReport {
         dump_date: config.dump_date.clone(),
@@ -202,6 +279,15 @@ pub fn import_jsonl<R: BufRead>(
         stem_warnings: Vec::new(),
         multi_template_entries: Vec::new(),
         skipped_non_cognates: 0,
+        skipped_form_of: 0,
+        runic_headwords: Vec::new(),
+        alt_spellings: BTreeMap::new(),
+        extra_wiktionary_forms: BTreeMap::new(),
+        adj_form_of_records: Vec::new(),
+        runic_form_of_records: Vec::new(),
+        defective_wiktionary_slots: BTreeMap::new(),
+        defective_table_indices: BTreeSet::new(),
+        skipped_wiktionary_cells: Vec::new(),
     };
 
     let mut line_no = 0usize;
@@ -284,8 +370,74 @@ pub fn import_jsonl<R: BufRead>(
             continue;
         }
 
-        match map_record(&rec, &key, config) {
+        if options.skip_form_of && is_form_of_record(&rec) {
+            if config.lang_code == "non" {
+                let form_nfc: String = rec.word.trim().nfc().collect();
+                if !form_nfc.is_empty() && crate::runic_spellings::contains_runic(&form_nfc) {
+                    for s in &rec.senses {
+                        if !s.tags.iter().any(|t| t == "form-of") {
+                            continue;
+                        }
+                        if let Some(target) = s
+                            .form_of
+                            .first()
+                            .and_then(|r| r.word.as_deref())
+                            .map(|w| w.trim().trim_start_matches('*').nfc().collect::<String>())
+                            .filter(|w| !w.is_empty())
+                        {
+                            report.runic_form_of_records.push(RunicFormOfRecord {
+                                form: form_nfc.clone(),
+                                target,
+                            });
+                        }
+                    }
+                }
+                if rec.pos == "adj" && !form_nfc.is_empty() {
+                    for s in &rec.senses {
+                        if !s.tags.iter().any(|t| t == "form-of") {
+                            continue;
+                        }
+                        if let Some(base) = s
+                            .form_of
+                            .first()
+                            .and_then(|r| r.word.as_deref())
+                            .map(|w| w.trim().nfc().collect::<String>())
+                            .filter(|w| !w.is_empty())
+                        {
+                            let tags: Vec<String> = s
+                                .tags
+                                .iter()
+                                .filter(|t| t.as_str() != "form-of")
+                                .cloned()
+                                .collect();
+                            report.adj_form_of_records.push(AdjFormOfRecord {
+                                form: form_nfc.clone(),
+                                base_lemma: base,
+                                tags,
+                            });
+                        }
+                    }
+                }
+            }
+            report.skipped_form_of += 1;
+            continue;
+        }
+
+        match map_record(&rec, &key, config, options) {
             Ok(outcome) => {
+                if is_runic_headword(&outcome.entry.lemma) {
+                    report.runic_headwords.push(key.clone());
+                }
+                let alts: Vec<String> = rec
+                    .forms
+                    .iter()
+                    .filter(|fm| fm.tags.iter().any(|t| t == "alternative"))
+                    .map(|fm| fm.form.trim().nfc().collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !alts.is_empty() {
+                    report.alt_spellings.insert(key.clone(), alts);
+                }
                 if outcome.entry.class.is_none() {
                     report.without_class.push(key.clone());
                 }
@@ -302,6 +454,25 @@ pub fn import_jsonl<R: BufRead>(
                     report.multi_template_entries.push((key.clone(), multi));
                 }
                 report.skipped_non_cognates += outcome.skipped_non_cognates;
+                let imp_idx = report.imported.len();
+                if !outcome.extra_wiktionary_forms.is_empty() {
+                    report
+                        .extra_wiktionary_forms
+                        .insert(imp_idx, outcome.extra_wiktionary_forms);
+                }
+                if !outcome.defective_slots.is_empty() {
+                    report
+                        .defective_wiktionary_slots
+                        .insert(imp_idx, outcome.defective_slots);
+                }
+                if outcome.is_defective_table {
+                    report.defective_table_indices.insert(imp_idx);
+                }
+                for (form_or_label, reason) in outcome.skipped_cells {
+                    report
+                        .skipped_wiktionary_cells
+                        .push((imp_idx, form_or_label, reason));
+                }
                 let attribution_id = format!("enwiktionary:{}:{}", config.dump_date, key.page);
                 report.imported.push(ImportedEntry {
                     key,
@@ -329,6 +500,7 @@ fn map_record(
     rec: &RawRecord,
     key: &ImportKey,
     config: &ImportConfig,
+    options: &ImportOptions,
 ) -> Result<MapOutcome, String> {
     let lemma_raw = rec.word.trim();
     let lemma_stripped = lemma_raw.strip_prefix('*').unwrap_or(lemma_raw);
@@ -354,19 +526,22 @@ fn map_record(
         date: None,
     };
 
-    let gender_val = extract_gender(rec, pos);
+    let gender_val = extract_gender(rec, pos, options);
     let gender = gender_val.map(|g| FactInput {
         value: g,
         source: source.clone(),
         review: review.clone(),
     });
 
-    let class_info = map_class(rec, pos, gender_val);
-    let class = class_info.class_id.map(|c| FactInput {
-        value: c,
+    let class_info = map_class(rec, pos, gender_val, options);
+    let class = class_info.class_id.as_ref().map(|c| FactInput {
+        value: c.clone(),
         source: source.clone(),
         review: review.clone(),
     });
+
+    let overrides =
+        extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review);
 
     let (stem_vals, stem_warning) = extract_stems(rec);
     let stems = stem_vals.map(|s| FactInput {
@@ -394,7 +569,23 @@ fn map_record(
         return Err("no English glosses in senses".to_owned());
     }
 
-    let wiktionary_forms = map_wiktionary_forms(rec, pos);
+    let NonWiktionaryForms {
+        primary: wiktionary_forms,
+        extra: extra_wiktionary_forms,
+        defective_slots,
+        is_defective_table,
+        skipped_cells,
+    } = if rec.lang_code == "non" {
+        map_non_wiktionary_forms(rec, &lemma, pos)
+    } else {
+        NonWiktionaryForms {
+            primary: map_wiktionary_forms(rec, pos),
+            extra: Vec::new(),
+            defective_slots: Vec::new(),
+            is_defective_table: false,
+            skipped_cells: Vec::new(),
+        }
+    };
     let (etymology, skipped_non_cognates) = map_etymology(rec, &config.lang_code, &source, &review);
 
     let entry = EntryInput {
@@ -406,7 +597,7 @@ fn map_record(
         gender,
         class,
         stems,
-        overrides: Vec::<FormOverrideInput>::new(),
+        overrides,
         senses,
         name: None,
         wiktionary_forms,
@@ -424,10 +615,14 @@ fn map_record(
         stem_warning,
         multi_template,
         skipped_non_cognates,
+        extra_wiktionary_forms,
+        defective_slots,
+        is_defective_table,
+        skipped_cells,
     })
 }
 
-fn percent_encode_wiki_path(page: &str) -> String {
+pub(crate) fn percent_encode_wiki_path(page: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(page.len());
     for byte in page.bytes() {
@@ -482,14 +677,32 @@ fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_gender(rec: &RawRecord, pos: Pos) -> Option<Gender> {
+fn is_form_of_record(rec: &RawRecord) -> bool {
+    !rec.senses.is_empty()
+        && rec
+            .senses
+            .iter()
+            .all(|s| s.tags.iter().any(|t| t == "form-of"))
+}
+
+fn extract_gender(rec: &RawRecord, pos: Pos, options: &ImportOptions) -> Option<Gender> {
     if !matches!(pos, Pos::Noun | Pos::Propn) {
         return None;
     }
     for tpl in &rec.head_templates {
-        if matches!(tpl.name.as_str(), "gem-noun" | "gem-proper noun")
-            && let Some(arg) = template_arg(tpl, "1")
-        {
+        let arg = if options.head_templates.iter().any(|name| name == &tpl.name)
+            || (options.head_templates.is_empty()
+                && matches!(
+                    tpl.name.as_str(),
+                    "gem-noun" | "gem-proper noun" | "non-noun" | "non-proper noun" | "non-prop"
+                )) {
+            template_arg(tpl, "1")
+        } else if tpl.name == "head" && rec.lang_code != "gem-pro" {
+            template_arg(tpl, "g")
+        } else {
+            None
+        };
+        if let Some(arg) = arg {
             return match arg {
                 "m" | "m-p" => Some(Gender::Masc),
                 "f" | "f-p" => Some(Gender::Fem),
@@ -507,7 +720,12 @@ struct ClassInfo {
     needs_override_review: bool,
 }
 
-fn map_class(rec: &RawRecord, pos: Pos, gender: Option<Gender>) -> ClassInfo {
+fn map_class(
+    rec: &RawRecord,
+    pos: Pos,
+    gender: Option<Gender>,
+    options: &ImportOptions,
+) -> ClassInfo {
     let mut templates: BTreeSet<&str> = BTreeSet::new();
     for tpl in &rec.inflection_templates {
         templates.insert(tpl.name.as_str());
@@ -522,7 +740,27 @@ fn map_class(rec: &RawRecord, pos: Pos, gender: Option<Gender>) -> ClassInfo {
         }
     }
 
+    if !options.template_classes.is_empty() {
+        let matched: Vec<&str> = templates
+            .iter()
+            .filter_map(|tpl| options.template_classes.get(*tpl).map(String::as_str))
+            .collect();
+        if matched.len() == 1 {
+            return ClassInfo {
+                class_id: Some(matched[0].to_owned()),
+                unmapped: None,
+                needs_override_review: false,
+            };
+        }
+    }
+
     if templates.is_empty() && class_tags.is_empty() {
+        if pos == Pos::Adj && rec.lang_code == "non" {
+            let has_non_adj = rec.head_templates.iter().any(|t| t.name == "non-adj");
+            if has_non_adj {
+                return map_non_adj_class(&rec.word);
+            }
+        }
         return ClassInfo {
             class_id: None,
             unmapped: None,
@@ -531,9 +769,26 @@ fn map_class(rec: &RawRecord, pos: Pos, gender: Option<Gender>) -> ClassInfo {
     }
 
     match pos {
-        Pos::Noun | Pos::Propn => map_noun_class(&templates, &class_tags, gender),
+        Pos::Noun | Pos::Propn => {
+            if rec.lang_code == "non" {
+                map_non_noun_class(&rec.word, &templates)
+            } else {
+                map_noun_class(&templates, &class_tags, gender)
+            }
+        }
         Pos::Adj | Pos::Det | Pos::Num => {
-            let (class_id, unmapped) = map_adj_class(&templates, &class_tags);
+            let (class_id, unmapped) = if rec.lang_code == "non" {
+                if pos == Pos::Adj
+                    && (rec.head_templates.iter().any(|t| t.name == "non-adj")
+                        || templates.contains("non-decl-cell"))
+                {
+                    (map_non_adj_class(&rec.word).class_id, None)
+                } else {
+                    (None, None)
+                }
+            } else {
+                map_adj_class(&templates, &class_tags)
+            };
             ClassInfo {
                 class_id,
                 unmapped,
@@ -541,7 +796,11 @@ fn map_class(rec: &RawRecord, pos: Pos, gender: Option<Gender>) -> ClassInfo {
             }
         }
         Pos::Verb => {
-            let (class_id, unmapped) = map_verb_class(rec, &templates);
+            let (class_id, unmapped) = if rec.lang_code == "non" {
+                map_non_verb_class(rec, &templates)
+            } else {
+                map_verb_class(rec, &templates)
+            };
             ClassInfo {
                 class_id,
                 unmapped,
@@ -709,10 +968,425 @@ fn map_verb_class(rec: &RawRecord, templates: &BTreeSet<&str>) -> (Option<String
     )
 }
 
+fn has_non_vowel(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            'a' | 'á'
+                | 'e'
+                | 'é'
+                | 'i'
+                | 'í'
+                | 'o'
+                | 'ó'
+                | 'u'
+                | 'ú'
+                | 'y'
+                | 'ý'
+                | 'æ'
+                | 'ǽ'
+                | 'ø'
+                | 'ǿ'
+                | 'œ'
+                | 'ǫ'
+        )
+    })
+}
+
+/// Maps Old Norse adjectives without a full Wiktionary table only when the subclass meets the
+/// 98% cell accuracy threshold against Wiktionary (`adj.a` for `-ligr` and `adj.al` for
+/// disyllabic `-all`). Adjectives with Wiktionary `non-decl-cell` or `table-tags` tables still
+/// receive their exact Wiktionary forms directly with `FormOrigin::Wiktionary`.
+fn map_non_adj_class(word: &str) -> ClassInfo {
+    let lemma: String = word.trim().nfc().collect();
+    let class_id = if lemma.ends_with("ligr") {
+        Some("adj.a".to_owned())
+    } else if let Some(stem) = lemma.strip_suffix("all")
+        && has_non_vowel(stem)
+    {
+        Some("adj.al".to_owned())
+    } else {
+        None
+    };
+    ClassInfo {
+        class_id,
+        unmapped: None,
+        needs_override_review: false,
+    }
+}
+
+fn map_non_noun_class(word: &str, templates: &BTreeSet<&str>) -> ClassInfo {
+    let lemma: String = word.trim().nfc().collect();
+    let decl_tpls: Vec<&str> = templates
+        .iter()
+        .copied()
+        .filter(|t| {
+            t.starts_with("non-decl-m-")
+                || t.starts_with("non-decl-n-")
+                || t.starts_with("non-decl-f-")
+        })
+        .collect();
+    if decl_tpls.len() == 1 {
+        let mapped = match decl_tpls[0] {
+            "non-decl-m-a" => {
+                if lemma.ends_with("nn") {
+                    Some("noun.a-nn.m")
+                } else if lemma.ends_with("ll") {
+                    Some("noun.a-ll.m")
+                } else if lemma.ends_with("ss") {
+                    Some("noun.a-ss.m")
+                } else {
+                    Some("noun.a.m")
+                }
+            }
+            "non-decl-n-a" => Some("noun.a.n"),
+            "non-decl-m-ja" => Some("noun.ja.m"),
+            "non-decl-n-ja" => {
+                if lemma.ends_with('i') {
+                    Some("noun.ja.n")
+                } else {
+                    Some("noun.ja-short.n")
+                }
+            }
+            "non-decl-m-wa" => Some("noun.wa.m"),
+            "non-decl-n-wa" => Some("noun.wa.n"),
+            "non-decl-f-o" => {
+                if lemma.ends_with("ing") || lemma.ends_with("ung") {
+                    Some("noun.o-ing.f")
+                } else {
+                    Some("noun.o.f")
+                }
+            }
+            "non-decl-f-o2" => Some("noun.o2.f"),
+            "non-decl-f-jo" => {
+                if lemma.ends_with('r') {
+                    Some("noun.jo.f")
+                } else {
+                    Some("noun.jo-short.f")
+                }
+            }
+            "non-decl-f-wo" => Some("noun.wo.f"),
+            "non-decl-m-i1" => Some("noun.i1.m"),
+            "non-decl-m-i2" => Some("noun.i2.m"),
+            "non-decl-m-i3" => Some("noun.i3.m"),
+            "non-decl-f-i" => {
+                if lemma.ends_with("an") {
+                    Some("noun.i-an.f")
+                } else {
+                    Some("noun.i.f")
+                }
+            }
+            "non-decl-m-u" => Some("noun.u.m"),
+            "non-decl-m-an" => Some("noun.an.m"),
+            "non-decl-n-an" => Some("noun.an.n"),
+            "non-decl-f-on" => Some("noun.on.f"),
+            "non-decl-f-jon" => Some("noun.jon.f"),
+            "non-decl-f-won" => Some("noun.won.f"),
+            "non-decl-f-in" => Some("noun.in.f"),
+            "non-decl-f-c" => Some("noun.c.f"),
+            "non-decl-m-c1" => Some("noun.c1.m"),
+            "non-decl-m-c2" => Some("noun.c2.m"),
+            "non-decl-m-nd" => Some("noun.nd.m"),
+            "non-decl-m-r" => Some("noun.r.m"),
+            "non-decl-f-r" => Some("noun.r.f"),
+            _ => None,
+        };
+        if let Some(id) = mapped {
+            return ClassInfo {
+                class_id: Some(id.to_owned()),
+                unmapped: None,
+                needs_override_review: false,
+            };
+        }
+    }
+    ClassInfo {
+        class_id: None,
+        unmapped: if decl_tpls.is_empty() {
+            None
+        } else {
+            Some(format!("non-noun:templates={decl_tpls:?}"))
+        },
+        needs_override_review: false,
+    }
+}
+
+fn map_non_verb_class(
+    rec: &RawRecord,
+    templates: &BTreeSet<&str>,
+) -> (Option<String>, Option<String>) {
+    let lemma: String = rec.word.trim().nfc().collect();
+    let conj_tpls: Vec<&str> = templates
+        .iter()
+        .copied()
+        .filter(|t| t.starts_with("non-conj-weak") || t.starts_with("non-conj-strong"))
+        .collect();
+    if conj_tpls.len() == 1 {
+        let mapped = match conj_tpls[0] {
+            "non-conj-weak2" => Some("verb.wk.2"),
+            "non-conj-weak2-j" => Some("verb.wk.2.j"),
+            "non-conj-weak1-long" => {
+                let tpl = rec
+                    .inflection_templates
+                    .iter()
+                    .find(|t| t.name == "non-conj-weak1-long");
+                if tpl.is_some_and(|t| template_arg(t, "1j").is_some()) && lemma.ends_with("ja") {
+                    Some("verb.wk.1.long.j")
+                } else if tpl.is_some_and(|t| template_arg(t, "1v").is_some())
+                    && lemma.ends_with("va")
+                {
+                    Some("verb.wk.1.long.v")
+                } else {
+                    Some("verb.wk.1.long")
+                }
+            }
+            "non-conj-weak1-short" => Some("verb.wk.1.short"),
+            "non-conj-strong" => Some("verb.st"),
+            _ => None,
+        };
+        if let Some(id) = mapped {
+            return (Some(id.to_owned()), None);
+        }
+    }
+    if conj_tpls.is_empty() {
+        (None, None)
+    } else {
+        (None, Some(format!("non-verb:templates={conj_tpls:?}")))
+    }
+}
+
+fn split_non_override_forms(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !matches!(*s, "" | "-" | "\u{2014}" | "\u{2013}" | "?"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn extract_non_overrides(
+    rec: &RawRecord,
+    pos: Pos,
+    class_id: Option<&str>,
+    source: &SourceInput,
+    review: &ReviewInput,
+) -> Vec<FormOverrideInput> {
+    if rec.lang_code != "non" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match (pos, class_id) {
+        (Pos::Noun | Pos::Propn, Some("noun.c1.m" | "noun.c2.m" | "noun.r.m" | "noun.r.f")) => {
+            const NOUN_SLOTS: [(&str, &str); 16] = [
+                ("nsi", "Case=Nom|Definite=Ind|Number=Sing"),
+                ("nsd", "Case=Nom|Definite=Def|Number=Sing"),
+                ("asi", "Case=Acc|Definite=Ind|Number=Sing"),
+                ("asd", "Case=Acc|Definite=Def|Number=Sing"),
+                ("dsi", "Case=Dat|Definite=Ind|Number=Sing"),
+                ("dsd", "Case=Dat|Definite=Def|Number=Sing"),
+                ("gsi", "Case=Gen|Definite=Ind|Number=Sing"),
+                ("gsd", "Case=Gen|Definite=Def|Number=Sing"),
+                ("npi", "Case=Nom|Definite=Ind|Number=Plur"),
+                ("npd", "Case=Nom|Definite=Def|Number=Plur"),
+                ("api", "Case=Acc|Definite=Ind|Number=Plur"),
+                ("apd", "Case=Acc|Definite=Def|Number=Plur"),
+                ("dpi", "Case=Dat|Definite=Ind|Number=Plur"),
+                ("dpd", "Case=Dat|Definite=Def|Number=Plur"),
+                ("gpi", "Case=Gen|Definite=Ind|Number=Plur"),
+                ("gpd", "Case=Gen|Definite=Def|Number=Plur"),
+            ];
+            if let Some(tpl) = rec
+                .inflection_templates
+                .iter()
+                .find(|t| t.name == "non-decl-blank-full")
+            {
+                for (arg_key, slot) in NOUN_SLOTS {
+                    if let Some(raw) = template_arg(tpl, arg_key) {
+                        for form in split_non_override_forms(raw) {
+                            out.push(FormOverrideInput {
+                                slot: slot.to_owned(),
+                                kind: OverrideKind::FullTable,
+                                form: Some(form),
+                                source: source.clone(),
+                                review: review.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        (Pos::Adj, Some("adj.a")) => {
+            let mut seen: BTreeSet<(&'static str, String)> = BTreeSet::new();
+            for tpl in &rec.head_templates {
+                if tpl.name != "non-adj" {
+                    continue;
+                }
+                for (arg_key, slot) in [("1", "Degree=Cmp"), ("2", "Degree=Sup")] {
+                    if let Some(raw) = template_arg(tpl, arg_key) {
+                        for form in split_non_override_forms(raw) {
+                            if seen.insert((slot, form.clone())) {
+                                out.push(FormOverrideInput {
+                                    slot: slot.to_owned(),
+                                    kind: OverrideKind::Form,
+                                    form: Some(form),
+                                    source: source.clone(),
+                                    review: review.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if seen.is_empty() {
+                for fm in &rec.forms {
+                    let slot = if fm.tags.iter().any(|t| t == "comparative") {
+                        Some("Degree=Cmp")
+                    } else if fm.tags.iter().any(|t| t == "superlative") {
+                        Some("Degree=Sup")
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = slot {
+                        for form in split_non_override_forms(&fm.form) {
+                            if seen.insert((slot, form.clone())) {
+                                out.push(FormOverrideInput {
+                                    slot: slot.to_owned(),
+                                    kind: OverrideKind::Form,
+                                    form: Some(form),
+                                    source: source.clone(),
+                                    review: review.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Pos::Verb, Some("verb.st" | "verb.wk.1.short")) => {
+            let tpl = rec
+                .inflection_templates
+                .iter()
+                .find(|t| matches!(t.name.as_str(), "non-conj-strong" | "non-conj-weak1-short"));
+            let Some(tpl) = tpl else {
+                return out;
+            };
+            let is_strong = tpl.name == "non-conj-strong";
+            let has_1i = template_arg(tpl, "1i").is_some();
+            let has_3i = is_strong && template_arg(tpl, "3i").is_some();
+            let has_2ts = template_arg(tpl, "2t").is_some() || template_arg(tpl, "2s").is_some();
+            if !has_1i && !has_3i && !has_2ts {
+                return out;
+            }
+            let mut slot_keys: Vec<(&str, &str, &str)> = Vec::new();
+            if has_1i {
+                slot_keys.push((
+                    "pres_ind_1sg",
+                    "Mood=Ind|Number=Sing|Person=1|Tense=Pres|VerbForm=Fin|Voice=Act",
+                    "Mood=Ind|Number=Sing|Person=1|Tense=Pres|VerbForm=Fin|Voice=Mid",
+                ));
+                slot_keys.push((
+                    "pres_ind_2sg",
+                    "Mood=Ind|Number=Sing|Person=2|Tense=Pres|VerbForm=Fin|Voice=Act",
+                    "Mood=Ind|Number=Sing|Person=2|Tense=Pres|VerbForm=Fin|Voice=Mid",
+                ));
+                slot_keys.push((
+                    "pres_ind_3sg",
+                    "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin|Voice=Act",
+                    "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin|Voice=Mid",
+                ));
+            }
+            if has_3i {
+                slot_keys.extend_from_slice(&[
+                    (
+                        "past_sub_1sg",
+                        "Mood=Sub|Number=Sing|Person=1|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Sing|Person=1|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                    (
+                        "past_sub_2sg",
+                        "Mood=Sub|Number=Sing|Person=2|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Sing|Person=2|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                    (
+                        "past_sub_3sg",
+                        "Mood=Sub|Number=Sing|Person=3|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Sing|Person=3|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                    (
+                        "past_sub_1pl",
+                        "Mood=Sub|Number=Plur|Person=1|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Plur|Person=1|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                    (
+                        "past_sub_2pl",
+                        "Mood=Sub|Number=Plur|Person=2|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Plur|Person=2|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                    (
+                        "past_sub_3pl",
+                        "Mood=Sub|Number=Plur|Person=3|Tense=Past|VerbForm=Fin|Voice=Act",
+                        "Mood=Sub|Number=Plur|Person=3|Tense=Past|VerbForm=Fin|Voice=Mid",
+                    ),
+                ]);
+            }
+            if has_2ts {
+                slot_keys.push((
+                    "past_ind_2sg",
+                    "Mood=Ind|Number=Sing|Person=2|Tense=Past|VerbForm=Fin|Voice=Act",
+                    "Mood=Ind|Number=Sing|Person=2|Tense=Past|VerbForm=Fin|Voice=Mid",
+                ));
+            }
+            for table in rec
+                .inflection_templates
+                .iter()
+                .filter(|t| t.name == "non-conj-table")
+            {
+                let mode = template_arg(table, "mode").unwrap_or("");
+                let is_mid = match mode {
+                    "act" => false,
+                    "mpass" => true,
+                    _ => continue,
+                };
+                for &(arg_key, act_slot, mid_slot) in &slot_keys {
+                    let slot = if is_mid { mid_slot } else { act_slot };
+                    if let Some(raw) = template_arg(table, arg_key) {
+                        for form in split_non_override_forms(raw) {
+                            out.push(FormOverrideInput {
+                                slot: slot.to_owned(),
+                                kind: OverrideKind::Form,
+                                form: Some(form),
+                                source: source.clone(),
+                                review: review.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
     for tpl in &rec.inflection_templates {
+        if matches!(
+            tpl.name.as_str(),
+            "non-conj-weak1-long" | "non-conj-weak1-short"
+        ) {
+            if let (Some(s1), Some(s2)) = (template_arg(tpl, "1"), template_arg(tpl, "2")) {
+                return (
+                    Some(vec![
+                        s1.to_owned(),
+                        s2.to_owned(),
+                        s2.to_owned(),
+                        s2.to_owned(),
+                    ]),
+                    None,
+                );
+            }
+            continue;
+        }
         let expected_count = match tpl.name.as_str() {
-            "gem-conj-st" | "gem-conj-st-j" => 4,
+            "gem-conj-st" | "gem-conj-st-j" | "non-conj-strong" => 4,
             "gem-conj-pp" => 3,
             _ => continue,
         };
@@ -846,6 +1520,625 @@ fn map_wiktionary_forms(rec: &RawRecord, pos: Pos) -> Vec<WiktionaryFormInput> {
     out
 }
 
+fn is_non_defective_marker(form: &str) -> bool {
+    matches!(form, "-" | "\u{2014}" | "\u{2013}")
+}
+
+fn check_non_cell_validity(lemma: &str, raw_form: &str) -> Option<&'static str> {
+    let trimmed = raw_form.trim();
+    if trimmed.is_empty() || trimmed == "?" || is_non_defective_marker(trimmed) {
+        return None;
+    }
+    if trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains('[')
+        || trimmed.contains(']')
+    {
+        return Some("unexpanded template markup");
+    }
+    if !lemma.starts_with('-') && trimmed.starts_with('-') && trimmed.len() > 1 {
+        return Some("suffix-only cell without full stem");
+    }
+    if !lemma.contains(' ') && trimmed.contains(' ') {
+        return Some("multi-word parse artifact");
+    }
+    None
+}
+
+fn is_non_skipped_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "romanization" | "adverb" | "supine" | "oblique" | "preterite"
+    )
+}
+
+fn expand_non_adj_cell_key(key: &str, strength: &str) -> Vec<&'static str> {
+    match (strength, key) {
+        ("strong", "gp") => vec![
+            "genitive.masculine.plural.strong",
+            "feminine.genitive.plural.strong",
+            "genitive.neuter.plural.strong",
+        ],
+        ("weak", "gp") => vec![
+            "genitive.masculine.plural.weak",
+            "feminine.genitive.plural.weak",
+            "genitive.neuter.plural.weak",
+        ],
+        ("strong", "dp") => vec![
+            "dative.masculine.plural.strong",
+            "dative.feminine.plural.strong",
+            "dative.neuter.plural.strong",
+        ],
+        ("weak", "dp") => vec![
+            "dative.masculine.plural.weak",
+            "dative.feminine.plural.weak",
+            "dative.neuter.plural.weak",
+        ],
+        ("strong", "nsm") => vec!["masculine.nominative.singular.strong"],
+        ("strong", "nsf") => vec!["feminine.nominative.singular.strong"],
+        ("strong", "nsn") => vec!["neuter.nominative.singular.strong"],
+        ("strong", "asm") => vec!["accusative.masculine.singular.strong"],
+        ("strong", "asf") => vec!["accusative.feminine.singular.strong"],
+        ("strong", "asn") => vec!["accusative.neuter.singular.strong"],
+        ("strong", "dsm") => vec!["dative.masculine.singular.strong"],
+        ("strong", "dsf") => vec!["dative.feminine.singular.strong"],
+        ("strong", "dsn") => vec!["dative.neuter.singular.strong"],
+        ("strong", "gsm") => vec!["genitive.masculine.singular.strong"],
+        ("strong", "gsf") => vec!["feminine.genitive.singular.strong"],
+        ("strong", "gsn") => vec!["genitive.neuter.singular.strong"],
+        ("strong", "npm") => vec!["masculine.nominative.plural.strong"],
+        ("strong", "npf") => vec!["feminine.nominative.plural.strong"],
+        ("strong", "npn") => vec!["neuter.nominative.plural.strong"],
+        ("strong", "apm") => vec!["accusative.masculine.plural.strong"],
+        ("strong", "apf") => vec!["accusative.feminine.plural.strong"],
+        ("strong", "apn") => vec!["accusative.neuter.plural.strong"],
+        ("weak", "nsm") => vec!["masculine.nominative.singular.weak"],
+        ("weak", "nsf") => vec!["feminine.nominative.singular.weak"],
+        ("weak", "nsn") => vec!["neuter.nominative.singular.weak"],
+        ("weak", "asm") => vec!["accusative.masculine.singular.weak"],
+        ("weak", "asf") => vec!["accusative.feminine.singular.weak"],
+        ("weak", "asn") => vec!["accusative.neuter.singular.weak"],
+        ("weak", "dsm") => vec!["dative.masculine.singular.weak"],
+        ("weak", "dsf") => vec!["dative.feminine.singular.weak"],
+        ("weak", "dsn") => vec!["dative.neuter.singular.weak"],
+        ("weak", "gsm") => vec!["genitive.masculine.singular.weak"],
+        ("weak", "gsf") => vec!["feminine.genitive.singular.weak"],
+        ("weak", "gsn") => vec!["genitive.neuter.singular.weak"],
+        ("weak", "npm") => vec!["masculine.nominative.plural.weak"],
+        ("weak", "npf") => vec!["feminine.nominative.plural.weak"],
+        ("weak", "npn") => vec!["neuter.nominative.plural.weak"],
+        ("weak", "apm") => vec!["accusative.masculine.plural.weak"],
+        ("weak", "apf") => vec!["accusative.feminine.plural.weak"],
+        ("weak", "apn") => vec!["accusative.neuter.plural.weak"],
+        _ => Vec::new(),
+    }
+}
+
+struct FormBlock<'a> {
+    header: &'a str,
+    tpl_name: Option<&'a str>,
+    rows: &'a [RawForm],
+}
+
+fn split_form_blocks(forms: &[RawForm]) -> (&[RawForm], Vec<FormBlock<'_>>) {
+    let mut tt_indices = Vec::new();
+    for (idx, fm) in forms.iter().enumerate() {
+        if fm.tags.iter().any(|t| t == "table-tags") {
+            tt_indices.push(idx);
+        }
+    }
+    let Some(&first_tt) = tt_indices.first() else {
+        return (forms, Vec::new());
+    };
+    let pre = &forms[..first_tt];
+    let mut blocks = Vec::with_capacity(tt_indices.len());
+    for (bi, &start) in tt_indices.iter().enumerate() {
+        let end = tt_indices.get(bi + 1).copied().unwrap_or(forms.len());
+        let header = forms[start].form.trim();
+        let rows = &forms[start + 1..end];
+        let tpl_name = rows
+            .iter()
+            .find(|r| r.tags.iter().any(|t| t == "inflection-template"))
+            .map(|r| r.form.trim());
+        blocks.push(FormBlock {
+            header,
+            tpl_name,
+            rows,
+        });
+    }
+    (pre, blocks)
+}
+
+fn is_noun_declension_block(block: &FormBlock<'_>) -> bool {
+    if block
+        .tpl_name
+        .is_some_and(|n| n.starts_with("non-decl-") && n != "non-decl-cell")
+    {
+        return true;
+    }
+    block
+        .rows
+        .iter()
+        .any(|r| r.tags.iter().any(|t| t == "definite" || t == "indefinite"))
+}
+
+fn is_mediopassive_verb_block(block: &FormBlock<'_>) -> bool {
+    if let Some(inf) = block.rows.iter().find(|r| {
+        r.tags.iter().any(|t| t == "infinitive")
+            && !r
+                .tags
+                .iter()
+                .any(|t| t == "inflection-template" || t == "class")
+    }) {
+        let f = inf.form.trim();
+        if f.ends_with("sk") || f.ends_with("st") {
+            return true;
+        }
+    }
+    let mut total = 0usize;
+    let mut mp = 0usize;
+    for r in block.rows.iter().take(12) {
+        if r.tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "inflection-template" | "class" | "alternative" | "canonical"
+            )
+        }) {
+            continue;
+        }
+        let f = r.form.trim();
+        if f.is_empty() || f == "?" || is_non_defective_marker(f) {
+            continue;
+        }
+        total += 1;
+        if f.ends_with("sk") || f.ends_with("zk") || f.ends_with("mk") || f.ends_with("st") {
+            mp += 1;
+        }
+    }
+    total > 0 && mp * 2 > total
+}
+
+struct NonWiktionaryForms {
+    primary: Vec<WiktionaryFormInput>,
+    extra: Vec<WiktionaryFormInput>,
+    defective_slots: Vec<String>,
+    is_defective_table: bool,
+    skipped_cells: Vec<(String, String)>,
+}
+
+fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktionaryForms {
+    let mut out = Vec::new();
+    let mut extra = Vec::new();
+    let mut defective_slots = Vec::new();
+    let mut skipped_cells = Vec::new();
+    let is_defective_table = rec.inflection_templates.iter().any(|t| {
+        matches!(
+            t.name.as_str(),
+            "non-decl-blank-sing"
+                | "non-decl-blank-plur"
+                | "non-decl-blank-sing-indef"
+                | "non-decl-blank-plur-indef"
+                | "non-conj-blank-active"
+                | "non-conj-table-impers"
+        ) || template_arg(t, "form")
+            .is_some_and(|v| matches!(v, "sing" | "plur" | "sing-indef" | "plur-indef"))
+            || template_arg(t, "voice").is_some_and(|v| v == "active")
+            || template_arg(t, "personal").is_some_and(|v| v == "no")
+    });
+
+    let (pre_rows, blocks) = split_form_blocks(&rec.forms);
+
+    match pos {
+        Pos::Noun | Pos::Propn => {
+            let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            for block in &blocks {
+                for fm in block.rows {
+                    if fm.tags.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "inflection-template"
+                                | "class"
+                                | "alternative"
+                                | "canonical"
+                                | "error-unrecognized-form"
+                        )
+                    }) {
+                        continue;
+                    }
+                    let mut tags = fm.tags.clone();
+                    tags.retain(|t| !is_non_skipped_tag(t));
+                    if tags.is_empty() {
+                        continue;
+                    }
+                    tags.sort();
+                    tags.dedup();
+                    let slot = tags.join(".");
+                    let form = fm.form.trim();
+                    if is_non_defective_marker(form) {
+                        if !defective_slots.contains(&slot) {
+                            defective_slots.push(slot);
+                        }
+                        continue;
+                    }
+                    if form.is_empty() || form == "?" {
+                        if form == "?" {
+                            skipped_cells
+                                .push((form.to_owned(), format!("uncertain cell at {slot}")));
+                        }
+                        continue;
+                    }
+                    if let Some(reason) = check_non_cell_validity(lemma, form) {
+                        skipped_cells.push((form.to_owned(), reason.to_owned()));
+                        continue;
+                    }
+                    let norm: String = form.nfc().collect();
+                    if seen_pairs.insert((slot.clone(), norm.clone())) {
+                        out.push(WiktionaryFormInput { slot, form: norm });
+                    }
+                }
+            }
+        }
+        Pos::Verb => {
+            let mut act_blocks: Vec<&FormBlock<'_>> = Vec::new();
+            let mut mid_blocks: Vec<&FormBlock<'_>> = Vec::new();
+            for (bi, block) in blocks.iter().enumerate() {
+                if is_noun_declension_block(block) {
+                    skipped_cells.push((
+                        format!("table#{} ({})", bi + 1, block.tpl_name.unwrap_or("unknown")),
+                        "mismatched noun declension table on verb".to_owned(),
+                    ));
+                    continue;
+                }
+                if is_mediopassive_verb_block(block) {
+                    mid_blocks.push(block);
+                } else {
+                    act_blocks.push(block);
+                }
+            }
+
+            let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut process_verb_block =
+                |block: &FormBlock<'_>,
+                 is_mid: bool,
+                 out: &mut Vec<WiktionaryFormInput>,
+                 defective_slots: &mut Vec<String>,
+                 skipped_cells: &mut Vec<(String, String)>| {
+                    let mut in_past_block = false;
+                    let mut saw_pres_marker = false;
+                    for fm in block.rows {
+                        if fm.tags.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "inflection-template"
+                                    | "class"
+                                    | "alternative"
+                                    | "canonical"
+                                    | "error-unrecognized-form"
+                            )
+                        }) {
+                            continue;
+                        }
+                        let mut tags = fm.tags.clone();
+                        tags.retain(|t| {
+                            !is_non_skipped_tag(t) && t != "active" && t != "mediopassive"
+                        });
+                        if tags.is_empty() {
+                            continue;
+                        }
+                        let has_tense = tags.iter().any(|t| t == "present" || t == "past");
+                        let has_ind = tags.iter().any(|t| t == "indicative");
+                        let has_sub = tags.iter().any(|t| t == "subjunctive");
+                        let has_imp = tags.iter().any(|t| t == "imperative");
+                        let has_part = tags.iter().any(|t| t == "participle");
+                        let has_inf = tags.iter().any(|t| t == "infinitive");
+                        let has_person = tags.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "first-person" | "second-person" | "third-person"
+                            )
+                        });
+                        let has_num = tags.iter().any(|t| t == "singular" || t == "plural");
+
+                        if has_imp
+                            || (has_person
+                                && has_num
+                                && !has_ind
+                                && !has_sub
+                                && !has_tense
+                                && !has_part
+                                && !has_inf)
+                            || (has_person
+                                && has_num
+                                && !has_ind
+                                && !has_sub
+                                && !has_part
+                                && !has_inf
+                                && tags.iter().any(|t| t == "present"))
+                        {
+                            saw_pres_marker = true;
+                            if !has_imp {
+                                tags.push("imperative".to_owned());
+                            }
+                            if !has_tense {
+                                tags.push("present".to_owned());
+                            }
+                        } else if !has_part && !has_inf && !has_tense && (has_ind || has_sub) {
+                            let is_first_sg_ind = tags.iter().any(|t| t == "first-person")
+                                && has_ind
+                                && tags.iter().any(|t| t == "singular");
+                            if !in_past_block && saw_pres_marker && is_first_sg_ind {
+                                in_past_block = true;
+                            }
+                            tags.push(if in_past_block { "past" } else { "present" }.to_owned());
+                        } else if has_part && tags.iter().any(|t| t == "present") {
+                            saw_pres_marker = true;
+                        }
+
+                        if is_mid {
+                            tags.push("mediopassive".to_owned());
+                        } else if !has_part
+                            && !has_inf
+                            && (has_ind || has_sub || tags.iter().any(|t| t == "imperative"))
+                        {
+                            tags.push("active".to_owned());
+                        }
+
+                        tags.sort();
+                        tags.dedup();
+                        let slot = tags.join(".");
+                        let form = fm.form.trim();
+                        if is_non_defective_marker(form) {
+                            if !defective_slots.contains(&slot) {
+                                defective_slots.push(slot);
+                            }
+                            continue;
+                        }
+                        if form.is_empty() || form == "?" {
+                            if form == "?" {
+                                skipped_cells
+                                    .push((form.to_owned(), format!("uncertain cell at {slot}")));
+                            }
+                            continue;
+                        }
+                        if let Some(reason) = check_non_cell_validity(lemma, form) {
+                            skipped_cells.push((form.to_owned(), reason.to_owned()));
+                            continue;
+                        }
+                        let norm: String = form.nfc().collect();
+                        if seen_pairs.insert((slot.clone(), norm.clone())) {
+                            out.push(WiktionaryFormInput { slot, form: norm });
+                        }
+                    }
+                };
+
+            for act in act_blocks {
+                process_verb_block(
+                    act,
+                    false,
+                    &mut out,
+                    &mut defective_slots,
+                    &mut skipped_cells,
+                );
+            }
+            for mid in mid_blocks {
+                process_verb_block(
+                    mid,
+                    true,
+                    &mut out,
+                    &mut defective_slots,
+                    &mut skipped_cells,
+                );
+            }
+        }
+        Pos::Adj => {
+            // 1. Merge all positive strong/weak blocks from `rec.forms` (e.g. blár, ungr, ǫflugr).
+            let mut saw_strong = false;
+            let mut saw_weak = false;
+            let mut seen_adj_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            for (bi, block) in blocks.iter().enumerate() {
+                if is_noun_declension_block(block) {
+                    skipped_cells.push((
+                        format!("table#{}", bi + 1),
+                        "mismatched noun declension table on adjective".to_owned(),
+                    ));
+                    continue;
+                }
+                let strength_tag = match block.header {
+                    "strong" => {
+                        saw_strong = true;
+                        Some("strong")
+                    }
+                    "weak" => {
+                        saw_weak = true;
+                        Some("weak")
+                    }
+                    _ => continue,
+                };
+                if let Some(st) = strength_tag {
+                    for fm in block.rows {
+                        if fm.tags.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "inflection-template"
+                                    | "class"
+                                    | "alternative"
+                                    | "canonical"
+                                    | "error-unrecognized-form"
+                                    | "comparative"
+                                    | "superlative"
+                            )
+                        }) {
+                            continue;
+                        }
+                        let mut tags = fm.tags.clone();
+                        tags.retain(|t| !is_non_skipped_tag(t) && t != "positive");
+                        if tags.is_empty() {
+                            continue;
+                        }
+                        if !tags.iter().any(|t| t == "strong" || t == "weak") {
+                            tags.push(st.to_owned());
+                        }
+                        tags.sort();
+                        tags.dedup();
+                        let slot = tags.join(".");
+                        let form = fm.form.trim();
+                        if is_non_defective_marker(form) {
+                            if !defective_slots.contains(&slot) {
+                                defective_slots.push(slot);
+                            }
+                            continue;
+                        }
+                        if form.is_empty() || form == "?" {
+                            if form == "?" {
+                                skipped_cells
+                                    .push((form.to_owned(), format!("uncertain cell at {slot}")));
+                            }
+                            continue;
+                        }
+                        if let Some(reason) = check_non_cell_validity(lemma, form) {
+                            skipped_cells.push((form.to_owned(), reason.to_owned()));
+                            continue;
+                        }
+                        let norm: String = form.nfc().collect();
+                        if seen_adj_pairs.insert((slot.clone(), norm.clone())) {
+                            extra.push(WiktionaryFormInput { slot, form: norm });
+                        }
+                    }
+                }
+            }
+
+            // 2. Builder-side `non-decl-cell` positive tables (471 adjectives like kaldr, góðr, harðr, dauðr).
+            let skip_cell_str = saw_strong;
+            let skip_cell_wk = saw_weak;
+            for tpl in &rec.inflection_templates {
+                if tpl.name != "non-decl-cell" {
+                    continue;
+                }
+                let Some(mode) = template_arg(tpl, "3") else {
+                    continue;
+                };
+                let Some(cell_key) = template_arg(tpl, "2") else {
+                    continue;
+                };
+                let strength = match mode {
+                    "str" => {
+                        if skip_cell_str {
+                            continue;
+                        }
+                        "strong"
+                    }
+                    "wk" => {
+                        if skip_cell_wk {
+                            continue;
+                        }
+                        "weak"
+                    }
+                    _ => continue,
+                };
+                let raw_val = tpl
+                    .args
+                    .get("1")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let slots = expand_non_adj_cell_key(cell_key, strength);
+                if slots.is_empty() {
+                    continue;
+                }
+                if raw_val.is_empty() || is_non_defective_marker(raw_val) {
+                    if is_non_defective_marker(raw_val) {
+                        for sl in slots {
+                            let sl_owned = sl.to_owned();
+                            if !defective_slots.contains(&sl_owned) {
+                                defective_slots.push(sl_owned);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for part in raw_val.split(',') {
+                    let form = part.trim();
+                    if form.is_empty() || form == "?" || is_non_defective_marker(form) {
+                        continue;
+                    }
+                    if let Some(reason) = check_non_cell_validity(lemma, form) {
+                        skipped_cells.push((form.to_owned(), reason.to_owned()));
+                        continue;
+                    }
+                    let norm: String = form.nfc().collect();
+                    for sl in &slots {
+                        if seen_adj_pairs.insert(((*sl).to_owned(), norm.clone())) {
+                            extra.push(WiktionaryFormInput {
+                                slot: (*sl).to_owned(),
+                                form: norm.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Headword comparative / superlative forms (`non-adj` args 1/2, else pre-table `forms`).
+            let mut saw_cmp = false;
+            let mut saw_sup = false;
+            for tpl in &rec.head_templates {
+                if tpl.name != "non-adj" {
+                    continue;
+                }
+                for (arg_key, slot, flag) in [
+                    ("1", "comparative", &mut saw_cmp),
+                    ("2", "superlative", &mut saw_sup),
+                ] {
+                    if let Some(raw) = template_arg(tpl, arg_key) {
+                        for form in split_non_override_forms(raw) {
+                            if let Some(reason) = check_non_cell_validity(lemma, &form) {
+                                skipped_cells.push((form, reason.to_owned()));
+                                continue;
+                            }
+                            *flag = true;
+                            extra.push(WiktionaryFormInput {
+                                slot: slot.to_owned(),
+                                form: form.nfc().collect(),
+                            });
+                        }
+                    }
+                }
+            }
+            if !saw_cmp || !saw_sup {
+                for fm in pre_rows {
+                    if fm.tags.iter().any(|t| t == "comparative") && !saw_cmp {
+                        for form in split_non_override_forms(&fm.form) {
+                            if check_non_cell_validity(lemma, &form).is_none() {
+                                extra.push(WiktionaryFormInput {
+                                    slot: "comparative".to_owned(),
+                                    form: form.nfc().collect(),
+                                });
+                            }
+                        }
+                    } else if fm.tags.iter().any(|t| t == "superlative") && !saw_sup {
+                        for form in split_non_override_forms(&fm.form) {
+                            if check_non_cell_validity(lemma, &form).is_none() {
+                                extra.push(WiktionaryFormInput {
+                                    slot: "superlative".to_owned(),
+                                    form: form.nfc().collect(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    NonWiktionaryForms {
+        primary: out,
+        extra,
+        defective_slots,
+        is_defective_table,
+        skipped_cells,
+    }
+}
+
 fn map_etymology(
     rec: &RawRecord,
     entry_lang: &str,
@@ -900,7 +2193,23 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
+            "inh+" if entry_lang != "gem-pro" => (
+                EtymologyRelation::Inherited,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
+            ),
             "der" => (
+                EtymologyRelation::Derived,
+                template_arg(tpl, "2"),
+                template_arg(tpl, "3")
+                    .or_else(|| template_arg(tpl, "4"))
+                    .or_else(|| template_arg(tpl, "tr")),
+                None,
+            ),
+            "der+" if entry_lang != "gem-pro" => (
                 EtymologyRelation::Derived,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")

@@ -9,6 +9,7 @@ pub mod blocks;
 pub mod codec;
 pub mod error;
 pub mod etymology;
+pub mod extensions;
 pub mod format;
 pub mod manifest;
 pub mod model;
@@ -17,6 +18,7 @@ pub mod pack;
 #[doc(hidden)]
 pub mod record_codec;
 pub mod search;
+pub mod text_forms;
 
 pub use blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 pub use error::PackError;
@@ -24,6 +26,13 @@ pub use etymology::{
     EtymologyStep, EtymologyWalk, MAX_DESCENDANT_TREE_DEPTH, MAX_ETYMOLOGY_WALK_DEPTH,
     MAX_ETYMOLOGY_WALK_DESCENDANTS, MAX_ETYMOLOGY_WALK_NODES, MAX_STEP_DESCENDANTS,
     ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
+};
+pub use extensions::{
+    CrossLinkBucket, CrossLinksSection, EntryMetaRecord, EntryMetaSection, RunicSpellingEntry,
+    RunicSpellingRecord, RunicSpellingsSection, decode_cross_links_section,
+    decode_entry_meta_section, decode_runic_spellings_section, encode_cross_links_section,
+    encode_entry_meta_section, encode_runic_spellings_section, madr_compound_lemma_candidates,
+    madr_compound_overrides,
 };
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,
@@ -46,10 +55,17 @@ pub use names::{
     FirstPartRuleMeta, NameElementsData, NameEvidence, NameLemmaAlias, NameReview, NameSource,
     SecondNameElement, decode_name_elements_section, encode_name_elements_section,
 };
-pub use pack::{EntryView, EtymologyView, FormsView, LEMMA_POSTING_SLOT, Pack};
+pub use pack::{
+    COMPOUND_LAST_PART_MARKER, CompoundFormRow, EntryView, EtymologyView, FormsView,
+    LEMMA_POSTING_SLOT, Pack,
+};
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MatchKind, SearchHit, SearchMode, SearchQuery,
     SearchResults,
+};
+pub use text_forms::{
+    TextFormRow, TextFormsRecord, TextFormsSection, TextSource, decode_text_forms_section,
+    encode_text_forms_section,
 };
 
 /// Returns the crate version string.
@@ -74,5 +90,9 @@ mod tests {
         assert_eq!(fold_term("ƕaz"), "hwaz");
         assert_eq!(fold_term("ǣr"), "aer");
         assert_eq!(fold_term("hlewaz-1₂"), "hlewaz1");
+        assert_eq!(fold_term("úlfr"), "ulfr");
+        assert_eq!(fold_term("sverð"), "sverd");
+        assert_eq!(fold_term("lǫnd"), "lond");
+        assert_eq!(fold_term("lönd"), "lond");
     }
 }

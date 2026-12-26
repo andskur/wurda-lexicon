@@ -5,6 +5,23 @@ All notable changes to `wurda-lexicon` and `wurda-lexicon-builder` are documente
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- Optional pack format `2.3` `ENTRY_META` (`19`), `CROSS_LINKS` (`20`), and `RUNIC_SPELLINGS` (`21`) sections with on-demand morphology helpers and compound lookup.
+- Optional pack format `2.4` `TEXT_FORMS` section (`22`): word forms with their places in the texts of an edition, read with `Pack::text_forms()` and `Pack::text_forms_for()`.
+- `wurda-lexicon-build --word-list` and `build_word_list_pack`: builds a small pack from the checked word list of a text edition, linked to the pack of a related language.
+- Old Norse Wiktionary importer, Zoëga (1910) importer with verified 1910-scan OCR fixes, source-cited `resolutions_file` support (`crates/wurda-lexicon-builder/src/resolutions.rs`), and `--write-id-map` with reserved `redirect:` IDs.
+
+### Changed
+
+- Updated `wurda-alphabet` dependency to `0.2.0` and `wurda-morphology` dependency to `0.3.0`.
+- Format `2.3` and newer packs block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`). Proto-Germanic packs omit sections `19..=22` and stay readable by `wurda-lexicon` `0.3.0`.
+- Enabled `--zoega` in release builds following the maintainer's decision of 2026-12-25 to publish with full credit; all other release checks remain enforced.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

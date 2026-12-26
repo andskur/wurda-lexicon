@@ -57,7 +57,7 @@
     ],
     "entry_count": 10,
     "byte_len": 11252,
-    "sha256": "e798557aca81638e108a9738f64b083c958d7967c43e83691c70b2dff0932b44"
+    "sha256": "6b5b66031d3c1700d387258594349e13b407fab85f5dd21a96731234e3db78c5"
   },
   "synthetic_pack": {
     "data_version": "2026.10.01-1",
@@ -10961,10 +10961,10 @@
   ],
   "manifest_signing": {
     "public_key": "RWQRIjNEVWZ3iCFS+NGbeR0kRTJC4V8uq2y3z/p7al7TAJeWDgaYgdsS",
-    "manifest_json": "{\n  \"manifest_format\": 1,\n  \"data_version\": \"2026.10.01-1\",\n  \"min_sdk\": \"0.1.0\",\n  \"packs\": [\n    {\n      \"name\": \"lexicon-gem-pro\",\n      \"kind\": \"lexicon\",\n      \"language\": \"gem-pro\",\n      \"format\": \"2.0\",\n      \"url\": \"https://github.com/andskur/wurda-lexicon-data/releases/download/2026.10.01-1/wurda-lexicon-gem-pro-2026.10.01-1.wpk\",\n      \"size\": 11252,\n      \"sha256\": \"e798557aca81638e108a9738f64b083c958d7967c43e83691c70b2dff0932b44\",\n      \"signature\": \"wurda-lexicon-gem-pro-2026.10.01-1.wpk.minisig\"\n    }\n  ],\n  \"next_key\": null\n}\n",
-    "manifest_sha256": "77bdcaa6c453493a59bdf6612de86f398ed548a872eb0a6cba64746e9037c866",
-    "manifest_signature": "untrusted comment: wurda-test-key-do-not-trust\nRUQRIjNEVWZ3iGerXnFNEPRch8SeV8OKMQfG5TmUBsGdwho2MkCDpr+NOQqTwr1HnnIqx21UIehDV4PnWIUz0Il6YXuzEVcKxw0=\ntrusted comment: conformance-manifest\nmI/RiG1P/LhmcMeihH7Zbd0+8KAJ1/U07Q9nv6+W2Ps5cMwE3f1Ka5znQJYMYakbjSJ4qiCw4SnVe1qnKxEuAA==\n",
-    "pack_signature": "untrusted comment: wurda-test-key-do-not-trust\nRUQRIjNEVWZ3iMzxhbJNz4t5kGSIqFBWaZGn3iBvNf4OSBtRNjOE1PgYA+cjYRn/8oEsgxQ32Yt0ElAnx2cirqS4Szh8602p3QE=\ntrusted comment: conformance-pack\nduKK7Qtqwrj7xevmXvpMbemQg9OwNgRx+9WzuFT6GiF4bOWCpXYko/Tngp9RRfRMcPMuhYrhr/d6Ow8/brj9Dg==\n",
+    "manifest_json": "{\n  \"manifest_format\": 1,\n  \"data_version\": \"2026.10.01-1\",\n  \"min_sdk\": \"0.1.0\",\n  \"packs\": [\n    {\n      \"name\": \"lexicon-gem-pro\",\n      \"kind\": \"lexicon\",\n      \"language\": \"gem-pro\",\n      \"format\": \"2.0\",\n      \"url\": \"https://github.com/andskur/wurda-lexicon-data/releases/download/2026.10.01-1/wurda-lexicon-gem-pro-2026.10.01-1.wpk\",\n      \"size\": 11252,\n      \"sha256\": \"6b5b66031d3c1700d387258594349e13b407fab85f5dd21a96731234e3db78c5\",\n      \"signature\": \"wurda-lexicon-gem-pro-2026.10.01-1.wpk.minisig\"\n    }\n  ],\n  \"next_key\": null\n}\n",
+    "manifest_sha256": "98b1a2c051222f2ce634d5358a818ec2e16ffbf816818b6219d4e135efaa96d7",
+    "manifest_signature": "untrusted comment: wurda-test-key-do-not-trust\nRUQRIjNEVWZ3iOxMX7FzWr2wlX664NPgrvVHqcwTgUdWECk9US6Bnweb7o8f7vzjeJpOUcsAA+7CWjetYDfz4TQM8SiHt+Z/YQE=\ntrusted comment: conformance-manifest\nQzvm+okC2htdqrOwwD5yzCt9nrdUgU23KNUthSU5bJlzETfIIk7SFG+2F+X6o5oxN3GNqpdC+8zx5MvESAjFCg==\n",
+    "pack_signature": "untrusted comment: wurda-test-key-do-not-trust\nRUQRIjNEVWZ3iKK1HlTglN6AjrDOdi1FrgPy5i/7t5AJDEDyrcnpS2ZQ+AHkYTcIaw1E9bUJK0SxVPquBDDwSNbxKD8uxb7u+Ak=\ntrusted comment: conformance-pack\n1QXOxTgGMQPpog3TdzZZaRYMMN5eHneEtu6W137Sy3PnYfnaH9RDFd9St11qDz87xCDALfUA6KEaAw25R0HGDA==\n",
     "verified_data_version": "2026.10.01-1",
     "verified_next_key": null,
     "verified_pack_name": "lexicon-gem-pro",

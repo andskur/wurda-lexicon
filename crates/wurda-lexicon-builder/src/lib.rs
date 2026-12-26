@@ -13,12 +13,16 @@ pub mod import;
 pub mod name_elements;
 pub mod pack_writer;
 pub mod report;
+pub mod resolutions;
+pub mod runic_spellings;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod word_list;
+pub mod zoega;
 
 pub use build::{
-    BuildError, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES, run_build,
-    run_build_with_max_pack_bytes,
+    BuildError, BuildExtraOptions, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
+    resolve_cross_pack_links, run_build, run_build_with_max_pack_bytes, run_build_with_options,
 };
 pub use export::{
     ExportError, compress_asset_zst, reconstruct_pack_input_from_pack, verify_pack_matches_jsonl,
@@ -27,6 +31,11 @@ pub use export::{
 pub use report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, DiffCounts, EntryFieldChange,
     EntrySpellingInfo, FormDiffItem, SpellingChangeItem,
+};
+pub use resolutions::{
+    AppliedResolutions, ClearClassResolution, GenderResolution, LinkAction, LinkKind,
+    LinkResolution, OmitEntryResolution, ResolutionError, ResolutionsFile, RunicSpellingAction,
+    RunicSpellingOverrides, RunicSpellingResolution,
 };
 
 pub use curated::{
@@ -46,19 +55,36 @@ pub use extract::{
 };
 pub use ids::{
     AssignMode, ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId,
-    UnassignedRecord, lemma_slug, parse_entry_id,
+    UnassignedRecord, lemma_slug, lemma_slug_for_lang, lemma_slug_with_replacements,
+    parse_entry_id,
 };
 pub use import::{
-    ImportConfig, ImportError, ImportKey, ImportReport, ImportedEntry, UnmappedRecord, import_jsonl,
+    ImportConfig, ImportError, ImportKey, ImportOptions, ImportReport, ImportedEntry,
+    RunicFormOfRecord, UnmappedRecord, import_jsonl, import_jsonl_with_options,
 };
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
     FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+    RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+};
+pub use runic_spellings::{
+    RunicSpellingAuditEntry, RunicSpellingReport, attach_runic_form_of_records, contains_runic,
+    extract_runic_spelling_targets, fold_runic_spelling_entries, is_rune_or_sign_lemma,
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
+pub use word_list::{
+    WordListConfig, WordListError, WordListOutput, WordListReport, WordListRequest,
+    build_word_list_pack, read_word_list_config,
+};
+pub use zoega::{
+    CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256,
+    ZOEGA_DICT_ENDINGS_LOCATOR, ZOEGA_WORK_ID, ZoegaError, ZoegaFormPointer, ZoegaOcrFix,
+    ZoegaSource, ZoegaStats, ZoegaUnsureMatch, assign_zoega_compound_tables,
+    has_compound_last_part_source, is_zoega_only, madr_compound_overrides, merge_zoega,
+    merge_zoega_with_pointers, normalize_zoega_word,
+};
 
 /// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.
 pub fn build_manifest_pack(

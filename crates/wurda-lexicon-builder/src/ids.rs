@@ -242,12 +242,89 @@ pub struct ParsedId<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IdMap {
     entries: BTreeMap<String, IdMapEntry>,
+    slug_replacements: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl IdMap {
     /// Creates an empty ID map.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserves an already-assigned entry ID in memory so subsequent minting cannot collide
+    /// (used in `Preview` mode when `apply_curated_on_import` does not mutate the caller's map).
+    pub(crate) fn ensure_reserved_id(&mut self, id: &str, lemma: &str, pos: &str, date: &str) {
+        if self.entries.contains_key(id) {
+            return;
+        }
+        self.entries.insert(
+            id.to_owned(),
+            IdMapEntry {
+                id: id.to_owned(),
+                lemma: lemma.to_owned(),
+                pos: pos.to_owned(),
+                page: String::new(),
+                etymology_number: String::new(),
+                state: IdState::Active,
+                date: date.to_owned(),
+            },
+        );
+    }
+
+    /// Reserves a redirect ID (such as a Zoëga form cross-reference pointer) in the map so its
+    /// permanent identifier is never reused for another entry. Existing matching redirects are
+    /// accepted idempotently; active/retired collisions or conflicting targets return an error.
+    pub fn reserve_redirect(
+        &mut self,
+        old_id: &str,
+        lemma: &str,
+        pos: &str,
+        target_id: &str,
+        date: &str,
+    ) -> Result<bool, IdError> {
+        parse_entry_id(old_id)?;
+        parse_entry_id(target_id)?;
+        validate_iso_date(date)?;
+        check_tsv_field("lemma", lemma)?;
+        check_tsv_field("pos", pos)?;
+        if old_id == target_id {
+            return Err(IdError::SelfRedirect(old_id.to_owned()));
+        }
+        if let Some(existing) = self.entries.get(old_id) {
+            return match &existing.state {
+                IdState::Redirect(cur) if cur == target_id => Ok(false),
+                IdState::Redirect(cur) => Err(IdError::InvalidTsv {
+                    line: 0,
+                    reason: format!(
+                        "redirect '{old_id}' already targets '{cur}', cannot change to '{target_id}'"
+                    ),
+                }),
+                IdState::Active => Ok(false),
+                IdState::Retired => Err(IdError::RetiredIdReused(old_id.to_owned())),
+            };
+        }
+        self.entries.insert(
+            old_id.to_owned(),
+            IdMapEntry {
+                id: old_id.to_owned(),
+                lemma: lemma.to_owned(),
+                pos: pos.to_owned(),
+                page: String::new(),
+                etymology_number: String::new(),
+                state: IdState::Redirect(target_id.to_owned()),
+                date: date.to_owned(),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Configures per-language character-to-ASCII slug replacements used when minting new IDs.
+    pub fn set_slug_replacements(&mut self, lang: &str, replacements: BTreeMap<String, String>) {
+        if replacements.is_empty() {
+            self.slug_replacements.remove(lang);
+        } else {
+            self.slug_replacements.insert(lang.to_owned(), replacements);
+        }
     }
 
     /// Parses and validates an ID map from TSV text.
@@ -306,7 +383,10 @@ impl IdMap {
         }
 
         validate_redirects_map(&entries)?;
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            slug_replacements: BTreeMap::new(),
+        })
     }
 
     /// Loads and validates an ID map from disk.
@@ -546,7 +626,11 @@ impl IdMap {
             }
         } else {
             for idx in new_indices {
-                let slug = lemma_slug(&imported[idx].entry.lemma);
+                let slug = if let Some(repls) = self.slug_replacements.get(lang) {
+                    lemma_slug_with_replacements(&imported[idx].entry.lemma, repls)
+                } else {
+                    lemma_slug_for_lang(lang, &imported[idx].entry.lemma)
+                };
                 let prefix = format!("{lang}/{slug}");
                 let next_n = max_n.get(&prefix).copied().unwrap_or(0) + 1;
                 max_n.insert(prefix.clone(), next_n);
@@ -800,6 +884,32 @@ fn validate_redirects_map(entries: &BTreeMap<String, IdMapEntry>) -> Result<(), 
 /// and `æ` to `ae`, lowercases, maps non-`[a-z0-9]` characters to `-`, collapses
 /// consecutive hyphens, and trims leading/trailing hyphens (falling back to `"entry"` if empty).
 pub fn lemma_slug(lemma: &str) -> String {
+    lemma_slug_for_lang("gem-pro", lemma)
+}
+
+/// Normalizes a lemma to its ASCII-safe URL slug using language-specific transliteration.
+///
+/// For `gem-pro`, maps `þ -> th`, `ƕ -> hw`, `æ -> ae`.
+/// For `non`, also maps `ð -> d`, `ø -> oe`, `œ -> oe`, `ǫ -> o` (and strips accents via NFD).
+pub fn lemma_slug_for_lang(lang: &str, lemma: &str) -> String {
+    let mut repls = BTreeMap::new();
+    if lang == "non" {
+        repls.insert("ð".to_owned(), "d".to_owned());
+        repls.insert("ø".to_owned(), "oe".to_owned());
+        repls.insert("œ".to_owned(), "oe".to_owned());
+        repls.insert("ǫ".to_owned(), "o".to_owned());
+    }
+    lemma_slug_with_replacements(lemma, &repls)
+}
+
+/// Normalizes a lemma to its ASCII-safe URL slug using caller-supplied character replacements.
+///
+/// Always applies `þ -> th`, `ƕ -> hw`, and `æ -> ae`, strips combining marks via NFD,
+/// lowercases, and applies `extra_replacements` keyed by lowercased base scalar string.
+pub fn lemma_slug_with_replacements(
+    lemma: &str,
+    extra_replacements: &BTreeMap<String, String>,
+) -> String {
     let mut slug = String::with_capacity(lemma.len());
     let mut pending_hyphen = false;
 
@@ -819,7 +929,10 @@ pub fn lemma_slug(lemma: &str) -> String {
             }
             other => {
                 for lower in other.to_lowercase() {
-                    if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                    let key = lower.to_string();
+                    if let Some(rep) = extra_replacements.get(&key) {
+                        push_segment(&mut slug, &mut pending_hyphen, rep);
+                    } else if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
                         if pending_hyphen && !slug.is_empty() {
                             slug.push('-');
                         }

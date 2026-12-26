@@ -344,3 +344,15 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
     - `walk_etymology("gem-pro/ertho-2", 4)`: `1.742 ms` cold / `0.035 ms` warm
 - **Reason:** Prevents size regressions in every build, proves losslessness directly through the public Format 2.0 reader API, and records reproducible measurements alongside the specification. `MAX_PACK_BYTES = 5_000_000` is a global builder default while Proto-Germanic is the only language; when a second language is added, move it to a per-language setting in `config/build.toml` (defaulting to `5_000_000` for `gem-pro`).
 - **Spec section:** `docs/spec.md` (Non-functional, Pack format, Exports)
+
+## Format 2.3 compressed FSTs and block sizes
+
+Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) also block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`, matching the existing `MAX_ZSTD_WINDOW_SIZE`). Released `wurda-lexicon` `0.3.0` readers reject those packs cleanly because they require raw FSTs and exact `32 KiB` blocks. Format 2.3 packs therefore require `wurda-lexicon` `0.4` or later. Proto-Germanic packs omit sections 19 and 20, stay at format `2.0..=2.2` with raw FSTs and `32 KiB` blocks, and remain readable by `0.3.0`.
+
+## Format 2.4 text forms, and packs from a word list
+
+- **Decision:** Languages known only from a few edited texts get their own small pack, built from a checked word list instead of a Wiktionary extract. Optional section `TEXT_FORMS` (`22`) stores where each form stands. Section `21` holds `RUNIC_SPELLINGS`.
+- **Reason:** Such words need their places (page and line of the edition) shown with them, and they must never look like generated forms. The pack of the related language has no room left under its size limit, and a separate pack lets an app load the words only when they are wanted.
+- **Runes:** `ʀ` is placed from the rune key of the related word. Where that word has `r` and `ʀ` together and the headword is spelled with a single `r` (*hamar* beside *hamarr*), one `r` is written.
+- **Validation:** `Pack::verify` refuses a form row index that points outside the forms of its entry.
+- **Compatibility:** Readers that do not know section `22` ignore it. Packs without text forms are written exactly as before.

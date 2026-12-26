@@ -100,6 +100,34 @@ pub struct LanguageConfig {
     /// sharing the same `(page, pos, "")` key in file order before ID assignment.
     #[serde(default)]
     pub disambiguate_duplicate_keys: bool,
+    /// When `true`, skip Wiktionary records whose senses are all tagged `"form-of"`.
+    #[serde(default)]
+    pub skip_form_of: bool,
+    /// When `true`, treat entries as attested by their dictionary source.
+    #[serde(default)]
+    pub dictionary_attested: bool,
+    /// When `true`, Wiktionary inflection tables lead over generated Morphology forms (stored with
+    /// `FormOrigin::Wiktionary`, with generated forms filling empty slots only when all other
+    /// cells agree). Defaults to `dictionary_attested` when omitted so `gem-pro` stays unchanged.
+    #[serde(default)]
+    pub wiktionary_forms_lead: Option<bool>,
+    /// Optional shared rune key family prefix (for example `"younger-futhark"`).
+    /// When set, one shared rune key is stored per spelling instead of one per variant.
+    #[serde(default)]
+    pub shared_rune_key_family: Option<String>,
+    /// Optional character-to-ASCII replacements for deterministic lemma slugs
+    /// (for example `{ "ð" = "d", "ø" = "oe", "œ" = "oe", "ǫ" = "o" }`).
+    #[serde(default)]
+    pub slug_replacements: BTreeMap<String, String>,
+    /// Optional list of Wiktionary head template names carrying noun gender in arg `1`.
+    #[serde(default)]
+    pub head_templates: Vec<String>,
+    /// Optional map from Wiktionary inflection template name to Morphology class ID.
+    #[serde(default)]
+    pub template_classes: BTreeMap<String, String>,
+    /// Optional repo-root-relative path to a source-cited resolutions TOML file.
+    #[serde(default)]
+    pub resolutions_file: Option<String>,
 }
 
 /// `[release]` section from `config/build.toml`.

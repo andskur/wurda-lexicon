@@ -10,6 +10,9 @@ use wurda_lexicon::codec::{
     encode_descendant_romans_section, encode_names_section, encode_redirects_section,
     encode_reviews_section, encode_source_record, split_rune_key,
 };
+use wurda_lexicon::extensions::{
+    encode_cross_links_section, encode_entry_meta_section, encode_runic_spellings_section,
+};
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
     SectionKind, align_up_16, encode_indexed_blobs, fold_term,
@@ -18,16 +21,18 @@ use wurda_lexicon::names::encode_name_elements_section;
 use wurda_lexicon::record_codec::{
     encode_entry_record, encode_etym_node, encode_etym_record, encode_forms_record,
 };
+use wurda_lexicon::text_forms::encode_text_forms_section;
 use wurda_lexicon::{
-    AffixKind, DescendantNode, EntryEtymology, EntryForms, EntryRecord, EtymNodeId, EtymologyLink,
-    EtymologyRelation, Fact, FormOrigin, FormOverride, FormRow, Gender, Gloss, InscriptionSource,
-    LEMMA_POSTING_SLOT, NameData, NameElementsData, NameKind, NamesSection, OverrideKind,
-    PackCounts, PackError, PackHeader, PackMeta, PackSource, Pos, Position, RedirectRecord,
-    ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef, Sense, SourceId, SourceRef, StringId,
-    WiktionaryForm, WiktionarySource, WorkSource,
+    AffixKind, CrossLinksSection, DescendantNode, EntryEtymology, EntryForms, EntryMetaSection,
+    EntryRecord, EtymNodeId, EtymologyLink, EtymologyRelation, Fact, FormOrigin, FormOverride,
+    FormRow, Gender, Gloss, InscriptionSource, LEMMA_POSTING_SLOT, NameData, NameElementsData,
+    NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta, PackSource,
+    Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef,
+    RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection, Sense, SourceId, SourceRef,
+    StringId, TextFormsSection, WiktionaryForm, WiktionarySource, WorkSource,
 };
 
-use crate::block_writer::compress_block_section;
+use crate::block_writer::{compress_block_section, compress_block_section_with};
 
 /// Errors produced when validating and writing a lexicon pack.
 #[derive(Debug, Error)]
@@ -301,6 +306,17 @@ pub struct PackMetaInput {
     pub orthography_majors: BTreeMap<String, u16>,
 }
 
+/// High-level Wiktionary runic spelling attached to a headword entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunicSpellingInput {
+    /// Target active entry ID receiving this runic spelling.
+    pub entry_id: String,
+    /// Runic headword text as printed in the source dictionary.
+    pub runes: String,
+    /// Source citation justifying this runic spelling.
+    pub source: SourceInput,
+}
+
 /// Complete input needed to build a deterministic `.wpk` lexicon pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackInput {
@@ -527,6 +543,69 @@ impl PackWriter {
         input: &PackInput,
         name_elements: Option<&NameElementsData>,
     ) -> Result<Vec<u8>, WriterError> {
+        Self::write_extended(input, name_elements, None, None)
+    }
+
+    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer with optional
+    /// section 17 (`NAME_ELEMENTS`), section 19 (`ENTRY_META`), and section 20 (`CROSS_LINKS`).
+    /// Omits empty optional sections so packs without them keep format minor `<= 2`.
+    pub fn write_extended(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+    ) -> Result<Vec<u8>, WriterError> {
+        Self::write_extended_with_runic(input, name_elements, entry_meta, cross_links, &[])
+    }
+
+    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer with optional
+    /// section 17 (`NAME_ELEMENTS`), section 19 (`ENTRY_META`), section 20 (`CROSS_LINKS`),
+    /// and section 21 (`RUNIC_SPELLINGS`). Omits empty optional sections so packs without them
+    /// keep format minor `<= 3`.
+    pub fn write_extended_with_runic(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        runic_spellings: &[RunicSpellingInput],
+    ) -> Result<Vec<u8>, WriterError> {
+        Self::write_all(
+            input,
+            name_elements,
+            entry_meta,
+            cross_links,
+            runic_spellings,
+            None,
+        )
+    }
+
+    /// Like [`PackWriter::write_extended`], with optional section 22 (`TEXT_FORMS`, format
+    /// minor `4`). Records refer to entries by their index after sorting by `id`.
+    pub fn write_with_text_forms(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        text_forms: Option<&TextFormsSection>,
+    ) -> Result<Vec<u8>, WriterError> {
+        Self::write_all(
+            input,
+            name_elements,
+            entry_meta,
+            cross_links,
+            &[],
+            text_forms,
+        )
+    }
+
+    fn write_all(
+        input: &PackInput,
+        name_elements: Option<&NameElementsData>,
+        entry_meta: Option<&EntryMetaSection>,
+        cross_links: Option<&CrossLinksSection>,
+        runic_spellings: &[RunicSpellingInput],
+        text_forms: Option<&TextFormsSection>,
+    ) -> Result<Vec<u8>, WriterError> {
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -633,6 +712,17 @@ impl PackWriter {
             ..PackCounts::default()
         };
 
+        let mut runic_by_entry: HashMap<&str, Vec<&RunicSpellingInput>> = HashMap::new();
+        for sp in runic_spellings {
+            if !sp.runes.is_empty() {
+                runic_by_entry
+                    .entry(sp.entry_id.as_str())
+                    .or_default()
+                    .push(sp);
+            }
+        }
+        let mut runic_records: Vec<RunicSpellingRecord> = Vec::new();
+
         // Pass 2: convert records, intern remaining strings/sources/reviews/nodes, build postings.
         for (idx, entry) in sorted_entries.iter().enumerate() {
             let entry_idx = idx as u32;
@@ -648,6 +738,39 @@ impl PackWriter {
                         secondary: 0,
                         flags: 0,
                     });
+            }
+
+            if let Some(attached) = runic_by_entry.get(entry.id.as_str()) {
+                let mut sp_entries: Vec<RunicSpellingEntry> = Vec::new();
+                let mut seen_sp = BTreeSet::new();
+                for sp in attached {
+                    let folded_runes = fold_term(&sp.runes);
+                    if !folded_runes.is_empty() {
+                        lemma_postings
+                            .entry(folded_runes)
+                            .or_default()
+                            .push(Posting {
+                                entry_idx,
+                                secondary: 0,
+                                flags: 0,
+                            });
+                    }
+                    let source = interners.intern_source(&sp.source)?;
+                    if seen_sp.insert((sp.runes.clone(), source.0)) {
+                        sp_entries.push(RunicSpellingEntry {
+                            runes: sp.runes.clone(),
+                            source,
+                        });
+                    }
+                }
+                if !sp_entries.is_empty() {
+                    sp_entries
+                        .sort_by(|a, b| a.runes.cmp(&b.runes).then(a.source.0.cmp(&b.source.0)));
+                    runic_records.push(RunicSpellingRecord {
+                        entry_idx,
+                        spellings: sp_entries,
+                    });
+                }
             }
 
             for rk in &entry.rune_keys {
@@ -740,13 +863,25 @@ impl PackWriter {
         })?;
         let redirects_bytes = encode_redirects_section(&sorted_redirects)?;
 
-        let strings_bytes = compress_block_section(&strings_raw)?;
-        let entries_bytes = compress_block_section(&entries_raw)?;
-        let forms_bytes = compress_block_section(&forms_raw)?;
-        let postings_bytes = compress_block_section(&postings_raw)?;
-        let etym_bytes = compress_block_section(&etym_raw)?;
-        let etym_nodes_bytes = compress_block_section(&etym_nodes_raw)?;
-        let sources_bytes = compress_block_section(&sources_raw)?;
+        let has_extensions = entry_meta.is_some_and(|m| !m.records.is_empty())
+            || cross_links.is_some_and(|l| !l.buckets.is_empty())
+            || !runic_records.is_empty()
+            || text_forms.is_some_and(|t| !t.records.is_empty());
+        let compress = |raw: &[u8]| -> Result<Vec<u8>, PackError> {
+            if has_extensions {
+                compress_block_section_with(raw, wurda_lexicon::blocks::MAX_BLOCK_SIZE, 19)
+            } else {
+                compress_block_section(raw)
+            }
+        };
+
+        let strings_bytes = compress(&strings_raw)?;
+        let entries_bytes = compress(&entries_raw)?;
+        let forms_bytes = compress(&forms_raw)?;
+        let postings_bytes = compress(&postings_raw)?;
+        let etym_bytes = compress(&etym_raw)?;
+        let etym_nodes_bytes = compress(&etym_nodes_raw)?;
+        let sources_bytes = compress(&sources_raw)?;
 
         let meta = PackMeta {
             data_version: input.meta.data_version.clone(),
@@ -762,6 +897,33 @@ impl PackWriter {
         };
         let meta_bytes =
             postcard::to_stdvec(&meta).map_err(|err| WriterError::Postcard(err.to_string()))?;
+
+        let (
+            fst_flags,
+            fst_id_bytes,
+            fst_lemma_bytes,
+            fst_form_bytes,
+            fst_gloss_bytes,
+            fst_runekey_bytes,
+        ) = if has_extensions {
+            (
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&fst_id_bytes)?,
+                compress(&fst_lemma_bytes)?,
+                compress(&fst_form_bytes)?,
+                compress(&fst_gloss_bytes)?,
+                compress(&fst_runekey_bytes)?,
+            )
+        } else {
+            (
+                0,
+                fst_id_bytes,
+                fst_lemma_bytes,
+                fst_form_bytes,
+                fst_gloss_bytes,
+                fst_runekey_bytes,
+            )
+        };
 
         let mut sections = vec![
             (SectionKind::Meta, 0u32, meta_bytes),
@@ -785,11 +947,11 @@ impl PackWriter {
                 SECTION_FLAG_BLOCK_COMPRESSED,
                 postings_bytes,
             ),
-            (SectionKind::FstId, 0, fst_id_bytes),
-            (SectionKind::FstLemma, 0, fst_lemma_bytes),
-            (SectionKind::FstForm, 0, fst_form_bytes),
-            (SectionKind::FstGloss, 0, fst_gloss_bytes),
-            (SectionKind::FstRunekey, 0, fst_runekey_bytes),
+            (SectionKind::FstId, fst_flags, fst_id_bytes),
+            (SectionKind::FstLemma, fst_flags, fst_lemma_bytes),
+            (SectionKind::FstForm, fst_flags, fst_form_bytes),
+            (SectionKind::FstGloss, fst_flags, fst_gloss_bytes),
+            (SectionKind::FstRunekey, fst_flags, fst_runekey_bytes),
             (SectionKind::Names, 0, names_bytes),
             (SectionKind::Etym, SECTION_FLAG_BLOCK_COMPRESSED, etym_bytes),
             (SectionKind::Redirects, 0, redirects_bytes),
@@ -822,6 +984,47 @@ impl PackWriter {
                 encode_descendant_romans_section(&interners.node_romans)?,
             ));
             minor = minor.max(2);
+        }
+        if let Some(meta) = entry_meta
+            && !meta.records.is_empty()
+        {
+            sections.push((
+                SectionKind::EntryMeta,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_entry_meta_section(meta)?)?,
+            ));
+            minor = minor.max(3);
+        }
+        if let Some(links) = cross_links
+            && !links.buckets.is_empty()
+        {
+            sections.push((
+                SectionKind::CrossLinks,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_cross_links_section(links)?)?,
+            ));
+            minor = minor.max(3);
+        }
+        if !runic_records.is_empty() {
+            let section = RunicSpellingsSection {
+                records: runic_records,
+            };
+            sections.push((
+                SectionKind::RunicSpellings,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_runic_spellings_section(&section)?)?,
+            ));
+            minor = minor.max(4);
+        }
+        if let Some(texts) = text_forms
+            && !texts.records.is_empty()
+        {
+            sections.push((
+                SectionKind::TextForms,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_text_forms_section(texts)?)?,
+            ));
+            minor = minor.max(4);
         }
 
         assemble_container(&sections, minor)

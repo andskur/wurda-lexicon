@@ -19,6 +19,11 @@ use crate::codec::{
     validate_chunked_section, validate_delta_postings_section, validate_indexed_section,
 };
 use crate::error::PackError;
+use crate::extensions::{
+    CrossLinksSection, EntryMetaRecord, EntryMetaSection, RunicSpellingEntry,
+    RunicSpellingsSection, decode_cross_links_section, decode_entry_meta_section,
+    decode_runic_spellings_section,
+};
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
 };
@@ -31,9 +36,26 @@ use crate::names::{NameElementsData, decode_name_elements_section};
 use crate::record_codec::{
     decode_entry_record, decode_etym_node, decode_etym_record, decode_forms_record,
 };
+use crate::text_forms::{TextFormsRecord, TextFormsSection, decode_text_forms_section};
 
 /// Sentinel `secondary` posting value indicating a lemma-level rune key.
 pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
+
+/// Marker embedded in a `Work` source locator when an entry inherits its table from a compound head.
+pub const COMPOUND_LAST_PART_MARKER: &str = "compound last part: ";
+
+/// Inflected form resolved on demand by prefixing the stored table of a compound's last part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompoundFormRow {
+    /// Universal Dependencies morphological slot string.
+    pub slot: String,
+    /// Full prefixed compound form string.
+    pub form: String,
+    /// Origin of this inferred compound form (`FormOrigin::Generated`).
+    pub origin: crate::model::FormOrigin,
+    /// Resolved rune keys from the base entry's form row (used to preserve final `ʀ` vs `r`).
+    pub base_rune_keys: Vec<String>,
+}
 
 const MAX_REDIRECT_HOPS: usize = 8;
 
@@ -95,6 +117,10 @@ struct PackInner {
     names_second: Vec<u32>,
     name_elements_data: Option<NameElementsData>,
     descendant_romans: Vec<(u32, StringId)>,
+    entry_meta: EntryMetaSection,
+    cross_links: CrossLinksSection,
+    runic_spellings: RunicSpellingsSection,
+    text_forms: TextFormsSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -225,9 +251,63 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
+        let read_section_span =
+            |range: Range<usize>, flags: u32, kind: u32| -> Result<ArcSpan, PackError> {
+                if flags & SECTION_FLAG_BLOCK_COMPRESSED == 0 {
+                    return Ok(ArcSpan::from_range(Arc::clone(&bytes), range));
+                }
+                let index = BlockIndex::parse(&bytes[range.clone()])?;
+                let backing = SectionBacking::Compressed { range, index };
+                let reader = SectionReader::new(&bytes, kind, &backing, &cache);
+                let buf = reader.read_range(0, reader.uncompressed_len())?;
+                let len = buf.len();
+                Ok(ArcSpan::from_range(Arc::from(buf), 0..len))
+            };
+
+        let entry_meta = known[(SectionKind::EntryMeta.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::EntryMeta.as_u32())?;
+                decode_entry_meta_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let cross_links = known[(SectionKind::CrossLinks.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::CrossLinks.as_u32())?;
+                decode_cross_links_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let runic_spellings = known[(SectionKind::RunicSpellings.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::RunicSpellings.as_u32())?;
+                decode_runic_spellings_section(span.as_ref(), entries.count, sources.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let text_forms = known[(SectionKind::TextForms.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::TextForms.as_u32())?;
+                decode_text_forms_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let open_fst = |kind: SectionKind| -> Result<fst::Map<ArcSpan>, PackError> {
-            let (range, _) = take(kind)?;
-            let map = fst::Map::new(ArcSpan::from_range(Arc::clone(&bytes), range))
+            let (range, flags) = take(kind)?;
+            let span = read_section_span(range, flags, kind.as_u32())?;
+            let map = fst::Map::new(span)
                 .map_err(|_| PackError::Archive("invalid FST header or footer".to_owned()))?;
             map.as_fst()
                 .verify()
@@ -259,6 +339,10 @@ impl Pack {
                 names_second: names.second_position,
                 name_elements_data,
                 descendant_romans,
+                entry_meta,
+                cross_links,
+                runic_spellings,
+                text_forms,
                 redirects,
                 reviews,
                 fst_id,
@@ -385,9 +469,10 @@ impl Pack {
         })?;
 
         with_flat(&inner.forms.backing, inner.forms.kind, &mut |reader| {
-            let forms_count = validate_indexed_section(reader, |_id, slice| {
+            let forms_count = validate_indexed_section(reader, |id, slice| {
                 let forms = decode_forms_record(slice)?;
-                validate_forms_bounds(&forms, string_count)
+                validate_forms_bounds(&forms, string_count)?;
+                inner.text_forms.check_form_rows(id, forms.rows.len())
             })?;
             if forms_count != entry_count {
                 return Err(PackError::Archive(
@@ -659,6 +744,88 @@ impl Pack {
         self.entry_by_index_result(index).ok()
     }
 
+    /// Returns the base entry ID when `entry` inherits its inflection table from a compound head.
+    ///
+    /// Checks the `class` fact's source locator first and then entry-level `Work` sources for
+    /// [`COMPOUND_LAST_PART_MARKER`].
+    pub fn compound_base_id(&self, entry: &EntryView) -> Option<String> {
+        let extract = |source_id: SourceId| -> Option<String> {
+            let src = self.source(source_id).ok()?;
+            let SourceRef::Work(w) = src else {
+                return None;
+            };
+            let locator = self.string(w.locator)?;
+            let start = locator.find(COMPOUND_LAST_PART_MARKER)?;
+            let after = &locator[start + COMPOUND_LAST_PART_MARKER.len()..];
+            let trimmed = after.trim_end_matches(')').trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+
+        if let Some(cls) = entry.record().class.as_ref()
+            && let Some(id) = extract(cls.source)
+        {
+            return Some(id);
+        }
+        for &src_id in &entry.record().sources {
+            if let Some(id) = extract(src_id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Resolves inflected forms for a compound entry by prefixing the stored table of its last
+    /// part in exact row order, returning `Ok(None)` when `entry` is not linked to a base table
+    /// or the base entry has no stored forms.
+    pub fn resolve_compound_forms(
+        &self,
+        entry: &EntryView,
+    ) -> Result<Option<Vec<CompoundFormRow>>, PackError> {
+        let Some(base_id) = self.compound_base_id(entry) else {
+            return Ok(None);
+        };
+        let Some(base) = self.entry(&base_id) else {
+            return Ok(None);
+        };
+        let Some(prefix) = entry.lemma().strip_suffix(base.lemma()) else {
+            return Ok(None);
+        };
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        let Some(base_forms) = self.forms(base.id()) else {
+            return Ok(None);
+        };
+        if base_forms.forms().rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut rows = Vec::with_capacity(base_forms.forms().rows.len());
+        for row in &base_forms.forms().rows {
+            let slot = self.string_result(row.slot)?;
+            let base_form = self.string_result(row.form)?;
+            let mut form = String::with_capacity(prefix.len() + base_form.len());
+            form.push_str(prefix);
+            form.push_str(&base_form);
+            let base_rune_keys = row
+                .rune_keys
+                .iter()
+                .map(|&rk| self.resolve_rune_key(rk))
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(CompoundFormRow {
+                slot,
+                form,
+                origin: crate::model::FormOrigin::Generated,
+                base_rune_keys,
+            });
+        }
+        Ok(Some(rows))
+    }
+
     /// Looks up the packed forms for an entry ID (following redirects).
     pub fn forms(&self, id: &str) -> Option<FormsView> {
         let index = self.resolve_lookup_index(id).ok()?;
@@ -737,6 +904,61 @@ impl Pack {
             .map(|idx| self.inner.descendant_romans[idx].1)
     }
 
+    /// Returns the optional sparse entry metadata record for `entry_idx` from section `19`.
+    pub fn entry_meta(&self, entry_idx: u32) -> Option<&EntryMetaRecord> {
+        let recs = &self.inner.entry_meta.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| &recs[i])
+    }
+
+    /// Returns local entry indices linking to external `target_id` from section `20`.
+    pub fn cross_links_to(&self, target_id: &str) -> Vec<EntryRef> {
+        let buckets = &self.inner.cross_links.buckets;
+        let Ok(idx) = buckets.binary_search_by(|b| b.target_id.as_str().cmp(target_id)) else {
+            return Vec::new();
+        };
+        buckets[idx]
+            .entry_indices
+            .iter()
+            .filter_map(|&i| self.entry_by_index(i).map(|v| v.to_ref()))
+            .collect()
+    }
+
+    /// Returns Wiktionary runic spellings attached to `entry_idx` from section `21`.
+    pub fn runic_spellings(&self, entry_idx: u32) -> &[RunicSpellingEntry] {
+        let recs = &self.inner.runic_spellings.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| recs[i].spellings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns Wiktionary runic spellings attached to entry ID `id` (following redirects).
+    pub fn runic_spellings_for_id(&self, id: &str) -> &[RunicSpellingEntry] {
+        match self.resolve_lookup_index(id) {
+            Ok(idx) => self.runic_spellings(idx),
+            Err(_) => &[],
+        }
+    }
+
+    /// Returns the optional word forms with their places in texts from section `22`.
+    pub fn text_forms(&self) -> Option<&TextFormsSection> {
+        (!self.inner.text_forms.records.is_empty()).then_some(&self.inner.text_forms)
+    }
+
+    /// Returns the text evidence of the entry `id` from section `22`, if present.
+    pub fn text_forms_for(&self, id: &str) -> Option<&TextFormsRecord> {
+        let recs = &self.inner.text_forms.records;
+        if recs.is_empty() {
+            return None;
+        }
+        let entry_idx = self.resolve_lookup_index(id).ok()?;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| &recs[i])
+    }
+
     /// Finds entries whose folded lemma matches `lemma` deterministically.
     pub fn by_lemma(&self, lemma: &str) -> Vec<EntryRef> {
         let folded = fold_term(lemma);
@@ -775,6 +997,123 @@ impl Pack {
             return Vec::new();
         };
         self.resolve_form_postings(&postings)
+    }
+
+    /// Finds compound entries whose linked base table inflects to `form` (matched after folding).
+    ///
+    /// Splits the folded query at each char boundary (`prefix >= 2` chars, `suffix >= 2` chars),
+    /// looks up `suffix` in `FST_FORM`, probes `prefix + base.lemma()` in `FST_LEMMA`, and
+    /// verifies `compound_base_id(compound) == Some(base.id())` so every hit matches a real
+    /// generated compound form in O(L) FST lookups.
+    pub fn by_compound_form(&self, form: &str) -> Vec<FormHit> {
+        let folded = fold_term(form);
+        if folded.chars().count() < 4 {
+            return Vec::new();
+        }
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut out = Vec::new();
+        let char_indices: Vec<usize> = folded.char_indices().map(|(i, _)| i).collect();
+        let char_len = char_indices.len();
+        if char_len < 4 {
+            return Vec::new();
+        }
+
+        // Prefix >= 2 chars, suffix >= 2 chars.
+        for &byte_idx in &char_indices[2..=char_len - 2] {
+            let prefix = &folded[..byte_idx];
+            let suffix = &folded[byte_idx..];
+            let Some(offset) = self.inner.fst_form.get(suffix) else {
+                continue;
+            };
+            let Ok(postings) = self.read_postings_result(offset) else {
+                continue;
+            };
+            type CachedBaseForms = Option<(String, String, Vec<(String, String)>)>;
+            let mut base_cache: std::collections::BTreeMap<u32, CachedBaseForms> =
+                std::collections::BTreeMap::new();
+            for p in postings {
+                let entry_ref = if let Some(cached) = base_cache.get(&p.entry_idx) {
+                    cached.as_ref()
+                } else {
+                    let info = (|| {
+                        let base_view = self.entry_by_index(p.entry_idx)?;
+                        let base_forms = self.forms_by_index(p.entry_idx)?;
+                        let rows = base_forms
+                            .forms()
+                            .rows
+                            .iter()
+                            .filter_map(|r| Some((self.string(r.slot)?, self.string(r.form)?)))
+                            .collect::<Vec<_>>();
+                        Some((
+                            base_view.id().to_owned(),
+                            base_view.lemma().to_owned(),
+                            rows,
+                        ))
+                    })();
+                    base_cache.insert(p.entry_idx, info);
+                    base_cache.get(&p.entry_idx).and_then(Option::as_ref)
+                };
+                let Some((base_id, base_lemma, base_rows)) = entry_ref else {
+                    continue;
+                };
+                let Some((slot, base_form)) = base_rows.get(p.secondary as usize) else {
+                    continue;
+                };
+                let mut cand_lemma = String::with_capacity(prefix.len() + base_lemma.len());
+                cand_lemma.push_str(prefix);
+                cand_lemma.push_str(base_lemma);
+                let cand_folded = fold_term(&cand_lemma);
+                let Some(lemma_offset) = self.inner.fst_lemma.get(&cand_folded) else {
+                    continue;
+                };
+                let Ok(lemma_postings) = self.read_postings_result(lemma_offset) else {
+                    continue;
+                };
+                for lp in lemma_postings {
+                    let Some(comp_view) = self.entry_by_index(lp.entry_idx) else {
+                        continue;
+                    };
+                    if self.compound_base_id(&comp_view).as_deref() != Some(base_id.as_str()) {
+                        continue;
+                    }
+                    let Some(comp_prefix) = comp_view.lemma().strip_suffix(base_lemma.as_str())
+                    else {
+                        continue;
+                    };
+                    if comp_prefix.is_empty() {
+                        continue;
+                    }
+                    let mut actual_form =
+                        String::with_capacity(comp_prefix.len() + base_form.len());
+                    actual_form.push_str(comp_prefix);
+                    actual_form.push_str(base_form);
+                    if fold_term(&actual_form) != folded {
+                        continue;
+                    }
+                    let comp_id = comp_view.id().to_owned();
+                    if seen.insert((comp_id, slot.clone())) {
+                        out.push(FormHit {
+                            entry: comp_view.to_ref(),
+                            form: actual_form,
+                            kind: HitKind::Form {
+                                slot: slot.clone(),
+                                origin: crate::model::FormOrigin::Generated,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.entry
+                .lemma
+                .chars()
+                .count()
+                .cmp(&b.entry.lemma.chars().count())
+                .then_with(|| a.entry.id.cmp(&b.entry.id))
+                .then_with(|| hit_kind_key(&a.kind).cmp(&hit_kind_key(&b.kind)))
+        });
+        out
     }
 
     /// Finds entries or inflected forms matching the exact `key` in `FST_RUNEKEY`.
@@ -1068,10 +1407,13 @@ impl EtymologyView {
     }
 }
 
+/// Highest known section kind number, used to index sections by kind.
+const KNOWN_SECTION_SLOTS: usize = SectionKind::TextForms.as_u32() as usize;
+
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; 18],
+    known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1079,7 +1421,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; 18] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
