@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `config.schema.json` covers all language settings that the builder reads.
 - `Pack::resolve_compound_forms` leaves out the participle prefix `ġe-` of the simple verb when the compound has another prefix.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-26
 
 ### Added
 
