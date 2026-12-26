@@ -917,6 +917,7 @@ fn zoega_two_pass_preview_build_reconciles_ids_and_is_byte_identical() {
         },
         MAX_PACK_BYTES,
         &BuildExtraOptions {
+            text: None,
             zoega: Some(ZoegaSource {
                 path: &zoega_path,
                 sha256: &zoega_sha,
@@ -950,6 +951,7 @@ fn zoega_two_pass_preview_build_reconciles_ids_and_is_byte_identical() {
         },
         MAX_PACK_BYTES,
         &BuildExtraOptions {
+            text: None,
             zoega: Some(ZoegaSource {
                 path: &zoega_path,
                 sha256: &zoega_sha,

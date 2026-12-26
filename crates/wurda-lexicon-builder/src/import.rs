@@ -8,7 +8,10 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_lexicon::{AffixKind, EtymologyRelation, Gender, OverrideKind, Pos, ReviewStatus};
 
-use crate::extract::{LineReadError, MAX_JSONL_LINE_BYTES, read_bounded_line};
+use crate::extract::{
+    HeadwordSource, LineReadError, MAX_JSONL_LINE_BYTES, TableReader, read_bounded_line,
+};
+use crate::gothic;
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
     GlossInput, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput,
@@ -40,6 +43,20 @@ pub struct ImportOptions {
     pub head_templates: Vec<String>,
     /// Explicit mapping from Wiktionary inflection template name to Morphology class ID.
     pub template_classes: BTreeMap<String, String>,
+    /// Morphology classes that the tables of an inflection template can have.
+    pub table_classes: BTreeMap<String, Vec<String>>,
+    /// Reader for this language's inflection templates and tables.
+    pub table_reader: TableReader,
+    /// When `true`, the generic `{{head}}` template supplies noun gender in arg `g`.
+    pub head_gender: bool,
+    /// When `true`, `{{inh+}}` and `{{der+}}` create etymology links.
+    pub plus_etymology_templates: bool,
+    /// When `true`, `{{etymon}}` creates etymology links.
+    pub etymon_templates: bool,
+    /// Where the headword of a record comes from.
+    pub headword: HeadwordSource,
+    /// When `true`, alternative spellings are collected for the search.
+    pub search_spellings: bool,
 }
 
 /// Composite key used to match Wiktextract records to stable IDs.
@@ -130,6 +147,13 @@ pub struct ImportReport {
     pub runic_headwords: Vec<ImportKey>,
     /// Alternative spellings listed on Wiktionary entries, keyed by `ImportKey`.
     pub alt_spellings: BTreeMap<ImportKey, Vec<String>>,
+    /// Spellings that find an entry in a search, keyed by index into `imported`.
+    pub search_spellings: BTreeMap<usize, BTreeSet<String>>,
+    /// Inflected forms that have a Wiktionary page but no cell in the table of their word, keyed by
+    /// index into `imported`.
+    pub listed_forms: BTreeMap<usize, BTreeSet<String>>,
+    /// Morphology classes to try for an entry, keyed by index into `imported`.
+    pub class_candidates: BTreeMap<usize, Vec<String>>,
     /// Builder-side Wiktionary table forms not duplicated into `EntryRecord.wiktionary_forms`
     /// (such as `non-decl-cell` positive adjective paradigms), keyed by index into `imported`.
     pub extra_wiktionary_forms: BTreeMap<usize, Vec<WiktionaryFormInput>>,
@@ -153,17 +177,17 @@ pub fn is_runic_headword(lemma: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct RawRecord {
+pub(crate) struct RawRecord {
     word: String,
     lang_code: String,
-    pos: String,
+    pub(crate) pos: String,
     original_title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     etymology_number: Option<String>,
     #[serde(default)]
     head_templates: Vec<RawTemplate>,
     #[serde(default)]
-    inflection_templates: Vec<RawTemplate>,
+    pub(crate) inflection_templates: Vec<RawTemplate>,
     #[serde(default)]
     senses: Vec<RawSense>,
     etymology_text: Option<String>,
@@ -172,23 +196,25 @@ struct RawRecord {
     #[serde(default)]
     descendants: Vec<RawDescendant>,
     #[serde(default)]
-    forms: Vec<RawForm>,
+    pub(crate) forms: Vec<RawForm>,
 }
 
 #[derive(Deserialize)]
-struct RawTemplate {
-    name: String,
+pub(crate) struct RawTemplate {
+    pub(crate) name: String,
     #[serde(default)]
     args: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    expansion: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct RawFormOfRef {
+pub(crate) struct RawFormOfRef {
     word: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct RawSense {
+pub(crate) struct RawSense {
     #[serde(default)]
     glosses: Vec<String>,
     #[serde(default)]
@@ -197,17 +223,20 @@ struct RawSense {
     tags: Vec<String>,
     #[serde(default)]
     form_of: Vec<RawFormOfRef>,
-}
-
-#[derive(Deserialize)]
-struct RawForm {
-    form: String,
     #[serde(default)]
-    tags: Vec<String>,
+    alt_of: Vec<RawFormOfRef>,
 }
 
 #[derive(Deserialize)]
-struct RawDescendant {
+pub(crate) struct RawForm {
+    pub(crate) form: String,
+    pub(crate) roman: Option<String>,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RawDescendant {
     lang_code: Option<String>,
     word: Option<String>,
     roman: Option<String>,
@@ -282,6 +311,9 @@ pub fn import_jsonl_with_options<R: BufRead>(
         skipped_form_of: 0,
         runic_headwords: Vec::new(),
         alt_spellings: BTreeMap::new(),
+        search_spellings: BTreeMap::new(),
+        listed_forms: BTreeMap::new(),
+        class_candidates: BTreeMap::new(),
         extra_wiktionary_forms: BTreeMap::new(),
         adj_form_of_records: Vec::new(),
         runic_form_of_records: Vec::new(),
@@ -291,6 +323,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
     };
 
     let mut line_no = 0usize;
+    let mut spellings = PendingSpellings::default();
     let mut buf = Vec::with_capacity(4096);
 
     loop {
@@ -370,8 +403,18 @@ pub fn import_jsonl_with_options<R: BufRead>(
             continue;
         }
 
-        if options.skip_form_of && is_form_of_record(&rec) {
-            if config.lang_code == "non" {
+        if options.headword == HeadwordSource::Romanization && is_romanization_record(&rec) {
+            report.skipped_form_of += 1;
+            continue;
+        }
+
+        if options.skip_form_of && is_form_of_record(&rec) && !points_to_no_page(&rec, options) {
+            if options.search_spellings
+                && let Some(base) = rec.senses.iter().find_map(|s| first_word(&s.form_of))
+            {
+                spellings.form_of.entry(page.clone()).or_insert(base);
+            }
+            if options.table_reader == TableReader::OldNorse {
                 let form_nfc: String = rec.word.trim().nfc().collect();
                 if !form_nfc.is_empty() && crate::runic_spellings::contains_runic(&form_nfc) {
                     for s in &rec.senses {
@@ -423,77 +466,359 @@ pub fn import_jsonl_with_options<R: BufRead>(
             continue;
         }
 
-        match map_record(&rec, &key, config, options) {
-            Ok(outcome) => {
-                if is_runic_headword(&outcome.entry.lemma) {
-                    report.runic_headwords.push(key.clone());
-                }
-                let alts: Vec<String> = rec
-                    .forms
-                    .iter()
-                    .filter(|fm| fm.tags.iter().any(|t| t == "alternative"))
-                    .map(|fm| fm.form.trim().nfc().collect::<String>())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !alts.is_empty() {
-                    report.alt_spellings.insert(key.clone(), alts);
-                }
-                if outcome.entry.class.is_none() {
-                    report.without_class.push(key.clone());
-                }
-                if let Some(cls) = outcome.unmapped_class {
-                    report.unmapped_classes.push((key.clone(), cls));
-                }
-                if outcome.needs_override_review {
-                    report.needs_override_review.push(key.clone());
-                }
-                if let Some(warn) = outcome.stem_warning {
-                    report.stem_warnings.push((key.clone(), warn));
-                }
-                if let Some(multi) = outcome.multi_template {
-                    report.multi_template_entries.push((key.clone(), multi));
-                }
-                report.skipped_non_cognates += outcome.skipped_non_cognates;
-                let imp_idx = report.imported.len();
-                if !outcome.extra_wiktionary_forms.is_empty() {
-                    report
-                        .extra_wiktionary_forms
-                        .insert(imp_idx, outcome.extra_wiktionary_forms);
-                }
-                if !outcome.defective_slots.is_empty() {
-                    report
-                        .defective_wiktionary_slots
-                        .insert(imp_idx, outcome.defective_slots);
-                }
-                if outcome.is_defective_table {
-                    report.defective_table_indices.insert(imp_idx);
-                }
-                for (form_or_label, reason) in outcome.skipped_cells {
-                    report
-                        .skipped_wiktionary_cells
-                        .push((imp_idx, form_or_label, reason));
-                }
-                let attribution_id = format!("enwiktionary:{}:{}", config.dump_date, key.page);
-                report.imported.push(ImportedEntry {
-                    key,
-                    attribution_id,
-                    entry: outcome.entry,
-                });
+        if options.search_spellings
+            && let Some(target) = alternative_spelling_target(&rec)
+        {
+            spellings.waiting.push(WaitingSpelling {
+                line: line_no,
+                key,
+                target,
+                rec,
+            });
+            continue;
+        }
+
+        add_record(&mut report, &rec, key, line_no, config, options);
+    }
+
+    attach_waiting_spellings(&mut report, spellings, config, options);
+    Ok(report)
+}
+
+/// Maps one record and files the result in `report`.
+fn add_record(
+    report: &mut ImportReport,
+    rec: &RawRecord,
+    key: ImportKey,
+    line_no: usize,
+    config: &ImportConfig,
+    options: &ImportOptions,
+) {
+    match map_record(rec, &key, config, options) {
+        Ok(outcome) => {
+            if is_runic_headword(&outcome.entry.lemma) {
+                report.runic_headwords.push(key.clone());
             }
-            Err(reason) => {
-                report.unmapped.push(UnmappedRecord {
-                    line: line_no,
-                    word: rec.word,
-                    page,
-                    pos: rec.pos,
-                    etymology_number: etym_num,
-                    reason,
-                });
+            let alts: Vec<String> = rec
+                .forms
+                .iter()
+                .filter(|fm| fm.tags.iter().any(|t| t == "alternative"))
+                .map(|fm| fm.form.trim().nfc().collect::<String>())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !alts.is_empty() {
+                report.alt_spellings.insert(key.clone(), alts);
+            }
+            if outcome.entry.class.is_none() {
+                report.without_class.push(key.clone());
+            }
+            if let Some(cls) = outcome.unmapped_class {
+                report.unmapped_classes.push((key.clone(), cls));
+            }
+            if outcome.needs_override_review {
+                report.needs_override_review.push(key.clone());
+            }
+            if let Some(warn) = outcome.stem_warning {
+                report.stem_warnings.push((key.clone(), warn));
+            }
+            if let Some(multi) = outcome.multi_template {
+                report.multi_template_entries.push((key.clone(), multi));
+            }
+            report.skipped_non_cognates += outcome.skipped_non_cognates;
+            let imp_idx = report.imported.len();
+            if options.search_spellings {
+                let own = listed_spellings(rec, &outcome.entry.lemma, options);
+                if !own.is_empty() {
+                    report.search_spellings.insert(imp_idx, own);
+                }
+            }
+            let candidates = class_candidates(rec, options);
+            if !candidates.is_empty() {
+                report.class_candidates.insert(imp_idx, candidates);
+            }
+            if !outcome.extra_wiktionary_forms.is_empty() {
+                report
+                    .extra_wiktionary_forms
+                    .insert(imp_idx, outcome.extra_wiktionary_forms);
+            }
+            if !outcome.defective_slots.is_empty() {
+                report
+                    .defective_wiktionary_slots
+                    .insert(imp_idx, outcome.defective_slots);
+            }
+            if outcome.is_defective_table {
+                report.defective_table_indices.insert(imp_idx);
+            }
+            for (form_or_label, reason) in outcome.skipped_cells {
+                report
+                    .skipped_wiktionary_cells
+                    .push((imp_idx, form_or_label, reason));
+            }
+            let attribution_id = format!("enwiktionary:{}:{}", config.dump_date, key.page);
+            report.imported.push(ImportedEntry {
+                key,
+                attribution_id,
+                entry: outcome.entry,
+            });
+        }
+        Err(reason) => {
+            report.unmapped.push(UnmappedRecord {
+                line: line_no,
+                word: rec.word.clone(),
+                page: key.page,
+                pos: key.pos,
+                etymology_number: key.etymology_number,
+                reason,
+            });
+        }
+    }
+}
+
+/// Records set aside until every page of the extract has been read.
+#[derive(Default)]
+struct PendingSpellings {
+    /// Page of an inflected form, and the page of the word it belongs to.
+    form_of: BTreeMap<String, String>,
+    /// Records that are only an alternative spelling of another page.
+    waiting: Vec<WaitingSpelling>,
+}
+
+struct WaitingSpelling {
+    line: usize,
+    key: ImportKey,
+    target: String,
+    rec: RawRecord,
+}
+
+fn first_word(refs: &[RawFormOfRef]) -> Option<String> {
+    refs.first()
+        .and_then(|r| r.word.as_deref())
+        .map(|w| w.trim().trim_start_matches('*').to_owned())
+        .filter(|w| !w.is_empty())
+}
+
+/// Returns `true` for a page that only gives the transliteration of another page.
+fn is_romanization_record(rec: &RawRecord) -> bool {
+    rec.pos == "romanization"
+        || (!rec.senses.is_empty()
+            && rec
+                .senses
+                .iter()
+                .all(|s| s.tags.iter().any(|t| t == "romanization")))
+}
+
+/// Returns the page a record points to when it is nothing but an alternative spelling. A record
+/// with its own inflection table stays an entry, because its forms are spelled differently too.
+fn alternative_spelling_target(rec: &RawRecord) -> Option<String> {
+    let only_alternative = !rec.senses.is_empty()
+        && rec.inflection_templates.is_empty()
+        && rec.senses.iter().all(|s| {
+            s.tags.iter().any(|t| t == "alt-of")
+                && s.tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "alternative" | "misspelling" | "obsolete"))
+        });
+    if !only_alternative {
+        return None;
+    }
+    first_word(&rec.senses.first()?.alt_of)
+}
+
+/// Spellings listed on the word's own page, without those the search folds together anyway.
+fn listed_spellings(rec: &RawRecord, lemma: &str, options: &ImportOptions) -> BTreeSet<String> {
+    let lemma_key = wurda_lexicon::fold_term(lemma);
+    let mut out: BTreeSet<String> = rec
+        .forms
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == "alternative"))
+        .map(|f| match options.headword {
+            HeadwordSource::Romanization => f.roman.as_deref().unwrap_or(&f.form),
+            HeadwordSource::Page | HeadwordSource::Canonical => &f.form,
+        })
+        .map(clean_headword)
+        .collect();
+    if options.headword == HeadwordSource::Romanization && is_runic_headword(&rec.word) {
+        out.insert(clean_headword(&rec.word));
+    }
+    out.retain(|s| {
+        let key = wurda_lexicon::fold_term(s);
+        !key.is_empty() && key != lemma_key
+    });
+    out
+}
+
+fn clean_headword(raw: &str) -> String {
+    raw.trim().trim_start_matches('*').nfc().collect()
+}
+
+/// Returns `true` for an inflected form without a headword page: Wiktionary has *sik* only as a form
+/// "of the reflexive pronoun".
+fn points_to_no_page(rec: &RawRecord, options: &ImportOptions) -> bool {
+    options.table_reader == TableReader::Gothic
+        && rec
+            .senses
+            .iter()
+            .flat_map(|s| &s.form_of)
+            .filter_map(|target| target.word.as_deref())
+            .all(|word| !gothic::is_gothic(word))
+}
+
+/// Gives inflected forms with a page of their own to their word when its tables lack them, such as
+/// *qiþandans*, a form of the participle *qiþands*, to *qiþan*.
+fn attach_listed_forms(
+    report: &mut ImportReport,
+    form_of: &BTreeMap<String, String>,
+    by_page: &BTreeMap<String, Vec<usize>>,
+) {
+    let mut by_form: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (idx, imp) in report.imported.iter().enumerate() {
+        for form in &imp.entry.wiktionary_forms {
+            by_form.entry(form.form.clone()).or_default().insert(idx);
+        }
+    }
+    for (page, base) in form_of {
+        let base = base.trim_start_matches('*');
+        let form = gothic::transliterate(page.trim_start_matches('*'));
+        let owners: Vec<usize> = match by_page.get(base) {
+            Some(found) => found.clone(),
+            None => by_form
+                .get(&gothic::transliterate(base))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        let known = by_form.get(&form);
+        for idx in owners {
+            if known.is_none_or(|k| !k.contains(&idx)) && report.imported[idx].entry.lemma != form {
+                report
+                    .listed_forms
+                    .entry(idx)
+                    .or_default()
+                    .insert(form.clone());
             }
         }
     }
+}
 
-    Ok(report)
+/// Gives every waiting spelling to the word it points to. A spelling of an inflected form goes to
+/// the word of that form. A record whose word is not in the extract becomes an entry after all.
+fn attach_waiting_spellings(
+    report: &mut ImportReport,
+    pending: PendingSpellings,
+    config: &ImportConfig,
+    options: &ImportOptions,
+) {
+    let mut by_page: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, imp) in report.imported.iter().enumerate() {
+        let title = imp.key.page.rsplit('/').next().unwrap_or(&imp.key.page);
+        by_page.entry(title.to_owned()).or_default().push(idx);
+    }
+    if options.table_reader == TableReader::Gothic {
+        attach_listed_forms(report, &pending.form_of, &by_page);
+    }
+    let alternatives: BTreeMap<String, String> = pending
+        .waiting
+        .iter()
+        .map(|w| (w.key.page.clone(), w.target.clone()))
+        .collect();
+    for item in pending.waiting {
+        let mut target = item.target.clone();
+        let mut found: Option<&Vec<usize>> = None;
+        // Follow at most: alternative spelling, inflected form, alternative spelling, word.
+        for _ in 0..4 {
+            found = by_page.get(&target);
+            if found.is_some() {
+                break;
+            }
+            match pending
+                .form_of
+                .get(&target)
+                .or_else(|| alternatives.get(&target))
+            {
+                Some(next) => target = next.clone(),
+                None => break,
+            }
+        }
+        let Some(candidates) = found else {
+            add_record(report, &item.rec, item.key, item.line, config, options);
+            continue;
+        };
+        let same_pos: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| report.imported[i].key.pos == item.key.pos)
+            .collect();
+        let targets = if same_pos.is_empty() {
+            candidates.clone()
+        } else {
+            same_pos
+        };
+        report.skipped_form_of += 1;
+        let Some(spelling) = headword(&item.rec, &item.key.page, options.headword) else {
+            continue;
+        };
+        let key = wurda_lexicon::fold_term(&spelling);
+        for idx in targets {
+            if key != wurda_lexicon::fold_term(&report.imported[idx].entry.lemma) {
+                report
+                    .search_spellings
+                    .entry(idx)
+                    .or_default()
+                    .insert(spelling.clone());
+            }
+        }
+    }
+}
+
+/// Returns the headword of a record as the language setting wants it.
+fn headword(rec: &RawRecord, page: &str, source: HeadwordSource) -> Option<String> {
+    let tagged = |tag: &str| {
+        rec.forms
+            .iter()
+            .find(|f| f.tags.iter().any(|t| t == tag))
+            .map(|f| f.form.as_str())
+    };
+    let head_arg = || {
+        rec.head_templates
+            .iter()
+            .find_map(|t| template_arg(t, "head"))
+    };
+    let raw = match source {
+        HeadwordSource::Page => Some(rec.word.as_str()),
+        HeadwordSource::Canonical => tagged("canonical")
+            .or_else(head_arg)
+            .or(Some(rec.word.as_str())),
+        HeadwordSource::Romanization => {
+            // The headword line of a reconstructed word reads `*𐌻𐌹𐌿𐌸𐍃 • (*liuþs) m`, or only
+            // `*lūkan`.
+            let from_line = || {
+                rec.head_templates.iter().find_map(|t| {
+                    let line = t.expansion.as_deref()?.trim();
+                    match line.split_once("• (") {
+                        Some((_, rest)) => rest.split_once(')').map(|(roman, _)| roman),
+                        None => (!line.is_empty() && !line.contains(' ')).then_some(line),
+                    }
+                })
+            };
+            tagged("romanization").or_else(from_line).or_else(head_arg)
+        }
+    };
+    let clean = clean_headword(raw?);
+    if clean.is_empty() || (clean == page && source == HeadwordSource::Romanization) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Returns `true` when the headword line or the page marks the word as reconstructed.
+fn is_starred_headword(rec: &RawRecord, page: &str) -> bool {
+    page.starts_with("Reconstruction:")
+        || rec
+            .head_templates
+            .iter()
+            .filter_map(|t| t.expansion.as_deref())
+            .any(|line| line.starts_with('*'))
 }
 
 fn map_record(
@@ -502,9 +827,14 @@ fn map_record(
     config: &ImportConfig,
     options: &ImportOptions,
 ) -> Result<MapOutcome, String> {
-    let lemma_raw = rec.word.trim();
-    let lemma_stripped = lemma_raw.strip_prefix('*').unwrap_or(lemma_raw);
-    let lemma: String = lemma_stripped.nfc().collect();
+    let lemma = match options.headword {
+        HeadwordSource::Page => {
+            let lemma_raw = rec.word.trim();
+            let lemma_stripped = lemma_raw.strip_prefix('*').unwrap_or(lemma_raw);
+            lemma_stripped.nfc().collect()
+        }
+        source => headword(rec, &key.page, source).unwrap_or_default(),
+    };
     if lemma.is_empty() {
         return Err("empty lemma".to_owned());
     }
@@ -540,10 +870,14 @@ fn map_record(
         review: review.clone(),
     });
 
-    let overrides =
-        extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review);
+    let overrides = match options.table_reader {
+        TableReader::ProtoGermanic | TableReader::Gothic => Vec::new(),
+        TableReader::OldNorse => {
+            extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review)
+        }
+    };
 
-    let (stem_vals, stem_warning) = extract_stems(rec);
+    let (stem_vals, stem_warning) = extract_stems(rec, options.table_reader);
     let stems = stem_vals.map(|s| FactInput {
         value: s,
         source: source.clone(),
@@ -564,7 +898,14 @@ fn map_record(
         None
     };
 
-    let senses = map_senses(rec, &source, &review);
+    let mut senses = map_senses(rec, &source, &review);
+    if options.table_reader == TableReader::Gothic && is_starred_headword(rec, &key.page) {
+        for sense in &mut senses {
+            if !sense.tags.iter().any(|t| t == "reconstruction") {
+                sense.tags.push("reconstruction".to_owned());
+            }
+        }
+    }
     if senses.is_empty() {
         return Err("no English glosses in senses".to_owned());
     }
@@ -575,18 +916,28 @@ fn map_record(
         defective_slots,
         is_defective_table,
         skipped_cells,
-    } = if rec.lang_code == "non" {
-        map_non_wiktionary_forms(rec, &lemma, pos)
-    } else {
-        NonWiktionaryForms {
+    } = match options.table_reader {
+        TableReader::OldNorse => map_non_wiktionary_forms(rec, &lemma, pos),
+        TableReader::Gothic => {
+            let table = gothic::read_tables(rec, &lemma);
+            NonWiktionaryForms {
+                primary: table.forms,
+                extra: Vec::new(),
+                defective_slots: table.empty_slots,
+                is_defective_table: false,
+                skipped_cells: table.skipped,
+            }
+        }
+        TableReader::ProtoGermanic => NonWiktionaryForms {
             primary: map_wiktionary_forms(rec, pos),
             extra: Vec::new(),
             defective_slots: Vec::new(),
             is_defective_table: false,
             skipped_cells: Vec::new(),
-        }
+        },
     };
-    let (etymology, skipped_non_cognates) = map_etymology(rec, &config.lang_code, &source, &review);
+    let (etymology, skipped_non_cognates) =
+        map_etymology(rec, &config.lang_code, options, &source, &review);
 
     let entry = EntryInput {
         id: String::new(),
@@ -669,7 +1020,7 @@ fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
     }
 }
 
-fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
+pub(crate) fn template_arg<'a>(tpl: &'a RawTemplate, key: &str) -> Option<&'a str> {
     tpl.args
         .get(key)
         .and_then(|v| v.as_str())
@@ -697,7 +1048,7 @@ fn extract_gender(rec: &RawRecord, pos: Pos, options: &ImportOptions) -> Option<
                     "gem-noun" | "gem-proper noun" | "non-noun" | "non-proper noun" | "non-prop"
                 )) {
             template_arg(tpl, "1")
-        } else if tpl.name == "head" && rec.lang_code != "gem-pro" {
+        } else if tpl.name == "head" && options.head_gender {
             template_arg(tpl, "g")
         } else {
             None
@@ -755,7 +1106,7 @@ fn map_class(
     }
 
     if templates.is_empty() && class_tags.is_empty() {
-        if pos == Pos::Adj && rec.lang_code == "non" {
+        if pos == Pos::Adj && options.table_reader == TableReader::OldNorse {
             let has_non_adj = rec.head_templates.iter().any(|t| t.name == "non-adj");
             if has_non_adj {
                 return map_non_adj_class(&rec.word);
@@ -770,14 +1121,14 @@ fn map_class(
 
     match pos {
         Pos::Noun | Pos::Propn => {
-            if rec.lang_code == "non" {
+            if options.table_reader == TableReader::OldNorse {
                 map_non_noun_class(&rec.word, &templates)
             } else {
                 map_noun_class(&templates, &class_tags, gender)
             }
         }
         Pos::Adj | Pos::Det | Pos::Num => {
-            let (class_id, unmapped) = if rec.lang_code == "non" {
+            let (class_id, unmapped) = if options.table_reader == TableReader::OldNorse {
                 if pos == Pos::Adj
                     && (rec.head_templates.iter().any(|t| t.name == "non-adj")
                         || templates.contains("non-decl-cell"))
@@ -796,7 +1147,7 @@ fn map_class(
             }
         }
         Pos::Verb => {
-            let (class_id, unmapped) = if rec.lang_code == "non" {
+            let (class_id, unmapped) = if options.table_reader == TableReader::OldNorse {
                 map_non_verb_class(rec, &templates)
             } else {
                 map_verb_class(rec, &templates)
@@ -1169,9 +1520,6 @@ fn extract_non_overrides(
     source: &SourceInput,
     review: &ReviewInput,
 ) -> Vec<FormOverrideInput> {
-    if rec.lang_code != "non" {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     match (pos, class_id) {
         (Pos::Noun | Pos::Propn, Some("noun.c1.m" | "noun.c2.m" | "noun.r.m" | "noun.r.f")) => {
@@ -1366,7 +1714,27 @@ fn extract_non_overrides(
     out
 }
 
-fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
+fn class_candidates(rec: &RawRecord, options: &ImportOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    for tpl in &rec.inflection_templates {
+        for class in options.table_classes.get(&tpl.name).into_iter().flatten() {
+            let class = match template_arg(tpl, "class") {
+                Some(value) => class.replace("{class}", value),
+                None if class.contains("{class}") => continue,
+                None => class.clone(),
+            };
+            if !out.contains(&class) {
+                out.push(class);
+            }
+        }
+    }
+    out
+}
+
+fn extract_stems(
+    rec: &RawRecord,
+    table_reader: TableReader,
+) -> (Option<Vec<String>>, Option<String>) {
     for tpl in &rec.inflection_templates {
         if matches!(
             tpl.name.as_str(),
@@ -1386,14 +1754,20 @@ fn extract_stems(rec: &RawRecord) -> (Option<Vec<String>>, Option<String>) {
             continue;
         }
         let expected_count = match tpl.name.as_str() {
-            "gem-conj-st" | "gem-conj-st-j" | "non-conj-strong" => 4,
-            "gem-conj-pp" => 3,
+            "gem-conj-st" | "gem-conj-st-j" | "non-conj-strong" | "got-conj-st" => 4,
+            "gem-conj-pp" | "got-conj-pp" => 3,
             _ => continue,
         };
         let mut slots = Vec::with_capacity(expected_count);
         let mut present = 0usize;
         for idx in 1..=expected_count {
-            let val = template_arg(tpl, &idx.to_string()).map(str::to_owned);
+            let val = template_arg(tpl, &idx.to_string()).map(|s| {
+                if table_reader == TableReader::Gothic {
+                    gothic::transliterate(s.trim_start_matches('*'))
+                } else {
+                    s.to_owned()
+                }
+            });
             if val.is_some() {
                 present += 1;
             }
@@ -2142,6 +2516,7 @@ fn map_non_wiktionary_forms(rec: &RawRecord, lemma: &str, pos: Pos) -> NonWiktio
 fn map_etymology(
     rec: &RawRecord,
     entry_lang: &str,
+    options: &ImportOptions,
     source: &SourceInput,
     review: &ReviewInput,
 ) -> (EtymologyInput, usize) {
@@ -2184,6 +2559,21 @@ fn map_etymology(
             continue;
         }
 
+        if tpl.name == "etymon" && options.etymon_templates {
+            for (relation, lang, term) in etymon_parents(tpl) {
+                links.push(EtymologyLinkInput {
+                    relation,
+                    lang: lang.to_owned(),
+                    term: Some(term.to_owned()),
+                    gloss: None,
+                    target_id: None,
+                    source: source.clone(),
+                    review: review.clone(),
+                });
+            }
+            continue;
+        }
+
         let (relation, lang, term, gloss_arg4) = match tpl.name.as_str() {
             "inh" => (
                 EtymologyRelation::Inherited,
@@ -2193,7 +2583,7 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
-            "inh+" if entry_lang != "gem-pro" => (
+            "inh+" if options.plus_etymology_templates => (
                 EtymologyRelation::Inherited,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")
@@ -2209,7 +2599,7 @@ fn map_etymology(
                     .or_else(|| template_arg(tpl, "tr")),
                 None,
             ),
-            "der+" if entry_lang != "gem-pro" => (
+            "der+" if options.plus_etymology_templates => (
                 EtymologyRelation::Derived,
                 template_arg(tpl, "2"),
                 template_arg(tpl, "3")
@@ -2253,6 +2643,10 @@ fn map_etymology(
         });
     }
 
+    if options.etymon_templates {
+        drop_repeated_links(&mut links);
+    }
+
     let mut descendants = Vec::new();
     for d in &rec.descendants {
         collect_descendants(d, source, review, &mut descendants);
@@ -2260,12 +2654,84 @@ fn map_etymology(
 
     (
         EtymologyInput {
-            text: rec.etymology_text.clone(),
+            text: if options.etymon_templates {
+                rec.etymology_text
+                    .as_deref()
+                    .and_then(|text| without_etymology_tree(text, &rec.word))
+                    .map(str::to_owned)
+            } else {
+                rec.etymology_text.clone()
+            },
             links,
             descendants,
         },
         skipped_non_cognates,
     )
+}
+
+/// Parents in `{{etymon|got|:inh|gem-pro:*gebaną<id:to give>}}`. A keyword applies to every
+/// argument up to the next keyword. Affixes and other keywords name no parent in another language.
+fn etymon_parents(tpl: &RawTemplate) -> Vec<(EtymologyRelation, &str, &str)> {
+    let mut parents = Vec::new();
+    let mut relation = None;
+    for value in (2..).map_while(|n: usize| template_arg(tpl, &n.to_string())) {
+        if let Some(keyword) = value.strip_prefix(':') {
+            relation = match keyword {
+                "inh" => Some(EtymologyRelation::Inherited),
+                "der" => Some(EtymologyRelation::Derived),
+                "bor" => Some(EtymologyRelation::Borrowed),
+                _ => None,
+            };
+            continue;
+        }
+        let bare = value.split('<').next().unwrap_or(value);
+        if let (Some(relation), Some((lang, term))) = (relation, bare.split_once(':'))
+            && !term.trim().is_empty()
+        {
+            parents.push((relation, lang.trim(), term.trim()));
+        }
+    }
+    parents
+}
+
+/// Leaves out the drawn tree that `{{etymon|tree=1}}` puts before the prose. Its lines lose their
+/// indents in the extract, and the last one names the page itself. `None` when nothing else is left.
+fn without_etymology_tree<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let Some(tree) = text.strip_prefix("Etymology tree\n") else {
+        return Some(text);
+    };
+    let mut start = 0;
+    for line in tree.split_inclusive('\n') {
+        start += line.len();
+        let names_page = line
+            .trim_end()
+            .strip_suffix(word)
+            .is_some_and(|before| before.ends_with(' '));
+        if names_page {
+            return Some(tree[start..].trim()).filter(|prose| !prose.is_empty());
+        }
+    }
+    Some(text)
+}
+
+/// Keeps the first link to a word. A page often names the same parent in `{{etymon}}` and in
+/// `{{inh}}`, and it can hold `{{etymon}}` twice. A later link with a gloss fills in a missing one.
+fn drop_repeated_links(links: &mut Vec<EtymologyLinkInput>) {
+    let mut kept: Vec<EtymologyLinkInput> = Vec::with_capacity(links.len());
+    for link in links.drain(..) {
+        let same = kept
+            .iter_mut()
+            .find(|k| k.relation == link.relation && k.lang == link.lang && k.term == link.term);
+        match same {
+            Some(first) if link.term.is_some() => {
+                if first.gloss.is_none() {
+                    first.gloss = link.gloss;
+                }
+            }
+            _ => kept.push(link),
+        }
+    }
+    *links = kept;
 }
 
 fn collect_descendants(

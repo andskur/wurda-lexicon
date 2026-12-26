@@ -629,7 +629,7 @@ impl IdMap {
                 let slug = if let Some(repls) = self.slug_replacements.get(lang) {
                     lemma_slug_with_replacements(&imported[idx].entry.lemma, repls)
                 } else {
-                    lemma_slug_for_lang(lang, &imported[idx].entry.lemma)
+                    lemma_slug(&imported[idx].entry.lemma)
                 };
                 let prefix = format!("{lang}/{slug}");
                 let next_n = max_n.get(&prefix).copied().unwrap_or(0) + 1;
@@ -884,22 +884,7 @@ fn validate_redirects_map(entries: &BTreeMap<String, IdMapEntry>) -> Result<(), 
 /// and `æ` to `ae`, lowercases, maps non-`[a-z0-9]` characters to `-`, collapses
 /// consecutive hyphens, and trims leading/trailing hyphens (falling back to `"entry"` if empty).
 pub fn lemma_slug(lemma: &str) -> String {
-    lemma_slug_for_lang("gem-pro", lemma)
-}
-
-/// Normalizes a lemma to its ASCII-safe URL slug using language-specific transliteration.
-///
-/// For `gem-pro`, maps `þ -> th`, `ƕ -> hw`, `æ -> ae`.
-/// For `non`, also maps `ð -> d`, `ø -> oe`, `œ -> oe`, `ǫ -> o` (and strips accents via NFD).
-pub fn lemma_slug_for_lang(lang: &str, lemma: &str) -> String {
-    let mut repls = BTreeMap::new();
-    if lang == "non" {
-        repls.insert("ð".to_owned(), "d".to_owned());
-        repls.insert("ø".to_owned(), "oe".to_owned());
-        repls.insert("œ".to_owned(), "oe".to_owned());
-        repls.insert("ǫ".to_owned(), "o".to_owned());
-    }
-    lemma_slug_with_replacements(lemma, &repls)
+    lemma_slug_with_replacements(lemma, &BTreeMap::new())
 }
 
 /// Normalizes a lemma to its ASCII-safe URL slug using caller-supplied character replacements.

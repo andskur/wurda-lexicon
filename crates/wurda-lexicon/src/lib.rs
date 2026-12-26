@@ -28,11 +28,12 @@ pub use etymology::{
     ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
 };
 pub use extensions::{
-    CrossLinkBucket, CrossLinksSection, EntryMetaRecord, EntryMetaSection, RunicSpellingEntry,
-    RunicSpellingRecord, RunicSpellingsSection, decode_cross_links_section,
+    CrossLinkBucket, CrossLinksSection, EntryExtrasSection, EntryMetaRecord, EntryMetaSection,
+    EntrySpellings, FormVerses, RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection,
+    TextAttestation, VerseRef, decode_cross_links_section, decode_entry_extras_section,
     decode_entry_meta_section, decode_runic_spellings_section, encode_cross_links_section,
-    encode_entry_meta_section, encode_runic_spellings_section, madr_compound_lemma_candidates,
-    madr_compound_overrides,
+    encode_entry_extras_section, encode_entry_meta_section, encode_runic_spellings_section,
+    madr_compound_lemma_candidates, madr_compound_overrides, text_form_key,
 };
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,

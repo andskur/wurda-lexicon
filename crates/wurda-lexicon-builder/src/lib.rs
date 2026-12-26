@@ -8,6 +8,7 @@ pub mod build;
 pub mod curated;
 pub mod export;
 pub mod extract;
+mod gothic;
 pub mod ids;
 pub mod import;
 pub mod name_elements;
@@ -17,12 +18,14 @@ pub mod resolutions;
 pub mod runic_spellings;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod text_source;
 pub mod word_list;
 pub mod zoega;
 
 pub use build::{
     BuildError, BuildExtraOptions, BuildOutput, BuildRequest, DataRepoLayout, MAX_PACK_BYTES,
-    resolve_cross_pack_links, run_build, run_build_with_max_pack_bytes, run_build_with_options,
+    resolve_cross_pack_links, resolve_cross_pack_links_with_homographs, run_build,
+    run_build_with_max_pack_bytes, run_build_with_options,
 };
 pub use export::{
     ExportError, compress_asset_zst, reconstruct_pack_input_from_pack, verify_pack_matches_jsonl,
@@ -49,14 +52,13 @@ pub use curated::{
 
 pub use extract::{
     BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,
-    MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, ZSTD_COMPRESSION_LEVEL, extract_gz_to_zst,
-    extract_gz_to_zst_streams, extract_language, extract_language_with_cap, open_extract_reader,
-    sha256_file, validate_language_tag, verify_file_sha256,
+    MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, TableReader, ZSTD_COMPRESSION_LEVEL,
+    extract_gz_to_zst, extract_gz_to_zst_streams, extract_language, extract_language_with_cap,
+    open_extract_reader, sha256_file, validate_language_tag, verify_file_sha256,
 };
 pub use ids::{
     AssignMode, ID_MAP_HEADER, IdAssignmentReport, IdError, IdMap, IdMapEntry, IdState, ParsedId,
-    UnassignedRecord, lemma_slug, lemma_slug_for_lang, lemma_slug_with_replacements,
-    parse_entry_id,
+    UnassignedRecord, lemma_slug, lemma_slug_with_replacements, parse_entry_id,
 };
 pub use import::{
     ImportConfig, ImportError, ImportKey, ImportOptions, ImportReport, ImportedEntry,
@@ -65,8 +67,9 @@ pub use import::{
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
-    FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+    FormOverrideInput, GlossInput, NameInput, OptionalSections, PackInput, PackMetaInput,
+    PackWriter, ReviewInput, RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput,
+    WriterError,
 };
 pub use runic_spellings::{
     RunicSpellingAuditEntry, RunicSpellingReport, attach_runic_form_of_records, contains_runic,

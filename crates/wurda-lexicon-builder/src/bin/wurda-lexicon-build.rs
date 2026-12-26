@@ -57,6 +57,7 @@ fn parse_and_run() -> Result<(), CliErr> {
     let mut mode = BuildMode::Preview;
     let mut prev_pack: Option<PathBuf> = None;
     let mut download_base_url: Option<String> = None;
+    let mut text_path: Option<PathBuf> = None;
     let mut zoega_path: Option<PathBuf> = None;
     let mut zoega_sha256: Option<String> = None;
     let mut cross_pack: Option<PathBuf> = None;
@@ -102,6 +103,9 @@ fn parse_and_run() -> Result<(), CliErr> {
             }
             "--download-base-url" => {
                 download_base_url = Some(next_val(&mut args, "--download-base-url")?);
+            }
+            "--text" => {
+                text_path = Some(PathBuf::from(next_val(&mut args, "--text")?));
             }
             "--zoega" => {
                 zoega_path = Some(PathBuf::from(next_val(&mut args, "--zoega")?));
@@ -180,6 +184,7 @@ fn parse_and_run() -> Result<(), CliErr> {
         &BuildExtraOptions {
             zoega: zoega_src,
             cross_pack: cross_pack.as_deref(),
+            text: text_path.as_deref(),
         },
     ) {
         Ok(out) => {
@@ -273,6 +278,7 @@ Options:
   --mode <preview|release>    Build mode (default: preview)
   --prev-pack <PATH>          Previous .wpk pack for diff reporting
   --download-base-url <URL>   Override manifest download URL prefix
+  --text <PATH>               Optional TEI file of the text in the language's `text` setting
   --zoega <PATH>              Optional Zoega (1910) zoega-no-markup.json file
   --zoega-sha256 <HEX>        Expected SHA-256 of --zoega (defaults to pinned 1.2.5 digest)
   --cross-pack <PATH>         Optional verified sibling-language .wpk pack for cross links

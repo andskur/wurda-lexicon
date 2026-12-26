@@ -11,7 +11,8 @@ use wurda_lexicon::codec::{
     encode_reviews_section, encode_source_record, split_rune_key,
 };
 use wurda_lexicon::extensions::{
-    encode_cross_links_section, encode_entry_meta_section, encode_runic_spellings_section,
+    encode_cross_links_section, encode_entry_extras_section, encode_entry_meta_section,
+    encode_runic_spellings_section,
 };
 use wurda_lexicon::format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, Posting, SECTION_ENTRY_SIZE, SectionEntry,
@@ -23,13 +24,13 @@ use wurda_lexicon::record_codec::{
 };
 use wurda_lexicon::text_forms::encode_text_forms_section;
 use wurda_lexicon::{
-    AffixKind, CrossLinksSection, DescendantNode, EntryEtymology, EntryForms, EntryMetaSection,
-    EntryRecord, EtymNodeId, EtymologyLink, EtymologyRelation, Fact, FormOrigin, FormOverride,
-    FormRow, Gender, Gloss, InscriptionSource, LEMMA_POSTING_SLOT, NameData, NameElementsData,
-    NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader, PackMeta, PackSource,
-    Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus, RuneKeyRef,
-    RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection, Sense, SourceId, SourceRef,
-    StringId, TextFormsSection, WiktionaryForm, WiktionarySource, WorkSource,
+    AffixKind, CrossLinksSection, DescendantNode, EntryEtymology, EntryExtrasSection, EntryForms,
+    EntryMetaSection, EntryRecord, EtymNodeId, EtymologyLink, EtymologyRelation, Fact, FormOrigin,
+    FormOverride, FormRow, Gender, Gloss, InscriptionSource, LEMMA_POSTING_SLOT, NameData,
+    NameElementsData, NameKind, NamesSection, OverrideKind, PackCounts, PackError, PackHeader,
+    PackMeta, PackSource, Pos, Position, RedirectRecord, ReviewId, ReviewRecord, ReviewStatus,
+    RuneKeyRef, RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection, Sense, SourceId,
+    SourceRef, StringId, TextFormsSection, WiktionaryForm, WiktionarySource, WorkSource,
 };
 
 use crate::block_writer::{compress_block_section, compress_block_section_with};
@@ -528,6 +529,23 @@ impl Interners {
     }
 }
 
+/// Optional sections of a pack. Empty ones are left out of the file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OptionalSections<'a> {
+    /// Section 17 (`NAME_ELEMENTS`).
+    pub name_elements: Option<&'a NameElementsData>,
+    /// Section 19 (`ENTRY_META`).
+    pub entry_meta: Option<&'a EntryMetaSection>,
+    /// Section 20 (`CROSS_LINKS`).
+    pub cross_links: Option<&'a CrossLinksSection>,
+    /// Section 21 (`RUNIC_SPELLINGS`).
+    pub runic_spellings: &'a [RunicSpellingInput],
+    /// Section 22 (`TEXT_FORMS`). Records refer to entries by their index after sorting by `id`.
+    pub text_forms: Option<&'a TextFormsSection>,
+    /// Section 23 (`ENTRY_EXTRAS`). Its spellings also go into the lemma index.
+    pub entry_extras: Option<&'a EntryExtrasSection>,
+}
+
 /// Serializes [`PackInput`] into the deterministic Format 2.0 or 2.1 `WURDAPK\0` pack format.
 pub struct PackWriter;
 
@@ -555,13 +573,19 @@ impl PackWriter {
         entry_meta: Option<&EntryMetaSection>,
         cross_links: Option<&CrossLinksSection>,
     ) -> Result<Vec<u8>, WriterError> {
-        Self::write_extended_with_runic(input, name_elements, entry_meta, cross_links, &[])
+        Self::write_with_sections(
+            input,
+            OptionalSections {
+                name_elements,
+                entry_meta,
+                cross_links,
+                ..OptionalSections::default()
+            },
+        )
     }
 
-    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer with optional
-    /// section 17 (`NAME_ELEMENTS`), section 19 (`ENTRY_META`), section 20 (`CROSS_LINKS`),
-    /// and section 21 (`RUNIC_SPELLINGS`). Omits empty optional sections so packs without them
-    /// keep format minor `<= 3`.
+    /// Like [`PackWriter::write_extended`], with optional section 21 (`RUNIC_SPELLINGS`, format
+    /// minor `4`).
     pub fn write_extended_with_runic(
         input: &PackInput,
         name_elements: Option<&NameElementsData>,
@@ -569,13 +593,15 @@ impl PackWriter {
         cross_links: Option<&CrossLinksSection>,
         runic_spellings: &[RunicSpellingInput],
     ) -> Result<Vec<u8>, WriterError> {
-        Self::write_all(
+        Self::write_with_sections(
             input,
-            name_elements,
-            entry_meta,
-            cross_links,
-            runic_spellings,
-            None,
+            OptionalSections {
+                name_elements,
+                entry_meta,
+                cross_links,
+                runic_spellings,
+                ..OptionalSections::default()
+            },
         )
     }
 
@@ -588,24 +614,34 @@ impl PackWriter {
         cross_links: Option<&CrossLinksSection>,
         text_forms: Option<&TextFormsSection>,
     ) -> Result<Vec<u8>, WriterError> {
-        Self::write_all(
+        Self::write_with_sections(
             input,
-            name_elements,
-            entry_meta,
-            cross_links,
-            &[],
-            text_forms,
+            OptionalSections {
+                name_elements,
+                entry_meta,
+                cross_links,
+                text_forms,
+                ..OptionalSections::default()
+            },
         )
     }
 
-    fn write_all(
+    /// Builds a deterministic, 16-byte section-aligned lexicon pack buffer with the given
+    /// optional sections. Empty sections are left out, so packs without sections 19 to 23
+    /// keep format minor `<= 2`.
+    pub fn write_with_sections(
         input: &PackInput,
-        name_elements: Option<&NameElementsData>,
-        entry_meta: Option<&EntryMetaSection>,
-        cross_links: Option<&CrossLinksSection>,
-        runic_spellings: &[RunicSpellingInput],
-        text_forms: Option<&TextFormsSection>,
+        optional: OptionalSections<'_>,
     ) -> Result<Vec<u8>, WriterError> {
+        let OptionalSections {
+            name_elements,
+            entry_meta,
+            cross_links,
+            runic_spellings,
+            text_forms,
+            entry_extras,
+        } = optional;
+        let entry_extras = entry_extras.filter(|x| !x.spellings.is_empty() || x.text.is_some());
         let mut sorted_entries: Vec<&EntryInput> = input.entries.iter().collect();
         sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -834,6 +870,21 @@ impl PackWriter {
             etym_blobs.push(encode_etym_record(&etym)?);
         }
 
+        for rec in entry_extras.iter().flat_map(|x| &x.spellings) {
+            for spelling in rec.spellings.iter().chain(&rec.forms) {
+                let folded = fold_term(spelling);
+                let postings = lemma_postings.entry(folded).or_default();
+                if !postings.iter().any(|p| p.entry_idx == rec.entry_idx) {
+                    postings.push(Posting {
+                        entry_idx: rec.entry_idx,
+                        secondary: 0,
+                        flags: 0,
+                    });
+                }
+            }
+        }
+        lemma_postings.remove("");
+
         let mut postings_raw = Vec::new();
         let fst_id_bytes = build_fst_map(&id_fst_entries)?;
         let fst_lemma_bytes = build_posting_fst(lemma_postings, &mut postings_raw)?;
@@ -866,7 +917,8 @@ impl PackWriter {
         let has_extensions = entry_meta.is_some_and(|m| !m.records.is_empty())
             || cross_links.is_some_and(|l| !l.buckets.is_empty())
             || !runic_records.is_empty()
-            || text_forms.is_some_and(|t| !t.records.is_empty());
+            || text_forms.is_some_and(|t| !t.records.is_empty())
+            || entry_extras.is_some();
         let compress = |raw: &[u8]| -> Result<Vec<u8>, PackError> {
             if has_extensions {
                 compress_block_section_with(raw, wurda_lexicon::blocks::MAX_BLOCK_SIZE, 19)
@@ -1025,6 +1077,14 @@ impl PackWriter {
                 compress(&encode_text_forms_section(texts)?)?,
             ));
             minor = minor.max(4);
+        }
+        if let Some(extras) = entry_extras {
+            sections.push((
+                SectionKind::EntryExtras,
+                SECTION_FLAG_BLOCK_COMPRESSED,
+                compress(&encode_entry_extras_section(extras)?)?,
+            ));
+            minor = minor.max(5);
         }
 
         assemble_container(&sections, minor)
