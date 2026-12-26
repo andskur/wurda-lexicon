@@ -415,7 +415,7 @@ pub fn import_jsonl_with_options<R: BufRead>(
             {
                 spellings.form_of.entry(page.clone()).or_insert(base);
             }
-            if options.table_reader == TableReader::OldNorse && rec.pos == "adj" {
+            if options.table_reader == TableReader::OldNorse {
                 let form_nfc: String = rec.word.trim().nfc().collect();
                 if !form_nfc.is_empty() && crate::runic_spellings::contains_runic(&form_nfc) {
                     for s in &rec.senses {
