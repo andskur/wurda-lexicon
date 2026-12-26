@@ -82,6 +82,29 @@ pub struct SourceConfig {
     pub extract_content_sha256: String,
 }
 
+/// `[language.<lang>.text]` section: a text whose verses attest word forms.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextConfig {
+    /// Display name, for example `Gothic Bible`.
+    pub name: String,
+    /// Edition the spellings come from.
+    pub edition: String,
+    /// Address of the digital text.
+    pub url: String,
+    /// Credit line for the digital text.
+    pub attribution: String,
+    /// Expected lowercase hex SHA-256 digest of the TEI file.
+    pub sha256: String,
+    /// Names of the books to read, in the order of the file.
+    pub books: Vec<String>,
+    /// Number of verses stored for each spelling.
+    pub max_verses: usize,
+    /// `true` once the holders of the digital text have agreed to its use. A release build stops
+    /// without it.
+    pub cleared_for_release: bool,
+}
+
 /// `[language.<lang>]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +123,10 @@ pub struct LanguageConfig {
     /// sharing the same `(page, pos, "")` key in file order before ID assignment.
     #[serde(default)]
     pub disambiguate_duplicate_keys: bool,
+    /// When `true`, records that share even their etymology number get a suffix (`1-2`) in file
+    /// order. Without it such records are reported as ambiguous and left out.
+    #[serde(default)]
+    pub disambiguate_shared_numbers: bool,
     /// When `true`, skip Wiktionary records whose senses are all tagged `"form-of"`.
     #[serde(default)]
     pub skip_form_of: bool,
@@ -115,6 +142,10 @@ pub struct LanguageConfig {
     /// When set, one shared rune key is stored per spelling instead of one per variant.
     #[serde(default)]
     pub shared_rune_key_family: Option<String>,
+    /// When `true`, only the default rune spelling of a word or form becomes a rune key, and its
+    /// alternative spellings are left to the Alphabet engine at lookup time.
+    #[serde(default)]
+    pub default_rune_keys_only: bool,
     /// Optional character-to-ASCII replacements for deterministic lemma slugs
     /// (for example `{ "ð" = "d", "ø" = "oe", "œ" = "oe", "ǫ" = "o" }`).
     #[serde(default)]
@@ -125,6 +156,14 @@ pub struct LanguageConfig {
     /// Optional map from Wiktionary inflection template name to Morphology class ID.
     #[serde(default)]
     pub template_classes: BTreeMap<String, String>,
+    /// Optional map from inflection template name to the Morphology classes its tables can have,
+    /// in order of preference. An entry gets the first class that generates its whole table, and
+    /// none if no class does. `{class}` in a name stands for the template argument `class`.
+    #[serde(default)]
+    pub table_classes: BTreeMap<String, Vec<String>>,
+    /// Optional text whose verses attest word forms.
+    #[serde(default)]
+    pub text: Option<TextConfig>,
     /// Reader that turns this language's Wiktionary inflection templates and tables into
     /// Morphology classes, overrides, and form rows.
     #[serde(default)]
@@ -136,6 +175,10 @@ pub struct LanguageConfig {
     /// `{{inh}}` and `{{der}}`.
     #[serde(default)]
     pub plus_etymology_templates: bool,
+    /// When `true`, the `{{etymon}}` template creates links for what a word is inherited, derived
+    /// or borrowed from.
+    #[serde(default)]
+    pub etymon_templates: bool,
     /// Single-character replacements applied before a lemma or form is spelled by Alphabet
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]
@@ -146,13 +189,23 @@ pub struct LanguageConfig {
     pub wiktionary_spellings: bool,
     /// Word lists in this repository that add words and meanings to the Wiktionary extract.
     #[serde(default)]
-    pub word_lists: Vec<WordListConfig>,
+    pub word_lists: Vec<ExtraWordList>,
+    /// Where the headword of a record comes from.
+    #[serde(default)]
+    pub headword: HeadwordSource,
+    /// When `true`, alternative spellings find their word in a search. A record that is only an
+    /// alternative spelling and has no inflection table is then no entry of its own.
+    #[serde(default)]
+    pub search_spellings: bool,
+    /// Optional repo-root-relative path to a source-cited resolutions TOML file.
+    #[serde(default)]
+    pub resolutions_file: Option<String>,
 }
 
-/// One word list from `[[language.<lang>.word_lists]]`, see [`crate::word_list`].
+/// One word list from `[[language.<lang>.word_lists]]`, see [`crate::extra_words`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WordListConfig {
+pub struct ExtraWordList {
     /// Path of the JSON Lines file, relative to the root of the data repository.
     pub file: String,
     /// Key of the work in `sources/works.yaml`, for lists transcribed from a book.
@@ -161,6 +214,19 @@ pub struct WordListConfig {
     /// Licence of the work, shown in the pack's source list.
     #[serde(default)]
     pub licence: Option<String>,
+}
+
+/// Source of the headword selected by `headword` in `config/<lang>.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeadwordSource {
+    /// The page title.
+    #[default]
+    Page,
+    /// The Latin transliteration, for languages whose page titles are in another script.
+    Romanization,
+    /// The headword line, which can have length marks that the page title leaves out.
+    Canonical,
 }
 
 /// Wiktionary table reader selected by `table_reader` in `config/<lang>.toml`.
@@ -174,6 +240,10 @@ pub enum TableReader {
     OldNorse,
     /// Reads Old Frisian (`ofs-*`) templates and tables, verb tables by cell position.
     OldFrisian,
+    /// Reads Gothic (`got-*`) templates and tables by their position.
+    Gothic,
+    /// Reads Old English (`ang-*`) templates and tables.
+    OldEnglish,
 }
 
 /// `[release]` section from `config/build.toml`.
@@ -184,6 +254,10 @@ pub struct ReleaseConfig {
     pub min_sdk: String,
     /// Whether unexplained form differences fail release builds.
     pub fail_on_unexplained_form_differences: bool,
+    /// Largest allowed pack size in bytes for this language, when it differs from
+    /// [`crate::build::MAX_PACK_BYTES`].
+    #[serde(default)]
+    pub max_pack_bytes: Option<usize>,
 }
 
 /// Top-level `config/build.toml` schema.

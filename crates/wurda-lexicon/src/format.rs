@@ -72,9 +72,14 @@ pub enum SectionKind {
     /// Optional reverse cross-language link index (`CROSS_LINKS`, format minor 3): sorted target
     /// entry IDs mapped to local entry indices.
     CrossLinks = 20,
-    /// Optional further spellings of headwords (`SPELLINGS`, format minor 4), also found by
-    /// headword search.
-    Spellings = 21,
+    /// Optional Wiktionary runic spellings folded onto their target headwords
+    /// (`RUNIC_SPELLINGS`, format minor 4).
+    RunicSpellings = 21,
+    /// Optional word forms with their places in texts (`TEXT_FORMS`, format minor 4).
+    TextForms = 22,
+    /// Optional search spellings and text attestations (`ENTRY_EXTRAS`, format minor 5): other
+    /// spellings of a word, and the verses where a form occurs.
+    EntryExtras = 23,
 }
 
 impl SectionKind {
@@ -99,7 +104,7 @@ impl SectionKind {
     ];
 
     /// All known section kinds in canonical directory order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::Meta,
         Self::Strings,
         Self::Entries,
@@ -120,7 +125,9 @@ impl SectionKind {
         Self::DescendantRomans,
         Self::EntryMeta,
         Self::CrossLinks,
-        Self::Spellings,
+        Self::RunicSpellings,
+        Self::TextForms,
+        Self::EntryExtras,
     ];
 
     /// Converts a raw `u32` section kind into a known [`SectionKind`], if recognized.
@@ -146,7 +153,9 @@ impl SectionKind {
             18 => Some(Self::DescendantRomans),
             19 => Some(Self::EntryMeta),
             20 => Some(Self::CrossLinks),
-            21 => Some(Self::Spellings),
+            21 => Some(Self::RunicSpellings),
+            22 => Some(Self::TextForms),
+            23 => Some(Self::EntryExtras),
             _ => None,
         }
     }
@@ -169,7 +178,9 @@ impl SectionKind {
                 | Self::Sources
                 | Self::EntryMeta
                 | Self::CrossLinks
-                | Self::Spellings
+                | Self::RunicSpellings
+                | Self::TextForms
+                | Self::EntryExtras
         )
     }
 

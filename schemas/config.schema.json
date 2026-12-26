@@ -92,7 +92,7 @@
             }
           },
           "table_reader": {
-            "enum": ["proto-germanic", "old-norse", "old-frisian"]
+            "enum": ["proto-germanic", "old-norse", "gothic", "old-english", "old-frisian"]
           },
           "head_gender": {
             "type": "boolean"
@@ -103,6 +103,50 @@
           "spelling_replacements": {
             "type": "object",
             "additionalProperties": { "type": "string" }
+          },
+          "headword": {
+            "enum": ["page", "romanization", "canonical"]
+          },
+          "search_spellings": {
+            "type": "boolean"
+          },
+          "etymon_templates": {
+            "type": "boolean"
+          },
+          "default_rune_keys_only": {
+            "type": "boolean"
+          },
+          "disambiguate_shared_numbers": {
+            "type": "boolean"
+          },
+          "resolutions_file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "table_classes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "text": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "edition", "url", "attribution", "sha256", "books", "max_verses", "cleared_for_release"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "edition": { "type": "string", "minLength": 1 },
+              "url": { "type": "string", "minLength": 1 },
+              "attribution": { "type": "string", "minLength": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "books": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "max_verses": { "type": "integer", "minimum": 0 },
+              "cleared_for_release": { "type": "boolean" }
+            }
           },
           "wiktionary_spellings": {
             "type": "boolean"
@@ -132,7 +176,8 @@
           "type": "string",
           "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
         },
-        "fail_on_unexplained_form_differences": { "type": "boolean" }
+        "fail_on_unexplained_form_differences": { "type": "boolean" },
+        "max_pack_bytes": { "type": "integer", "minimum": 1 }
       }
     }
   }

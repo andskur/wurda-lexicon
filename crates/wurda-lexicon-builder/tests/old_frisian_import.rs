@@ -27,6 +27,7 @@ fn import(line: &str) -> wurda_lexicon_builder::EntryInput {
         head_templates: vec!["ofs-noun".to_owned()],
         table_reader: TableReader::OldFrisian,
         head_gender: true,
+        headword: wurda_lexicon_builder::extract::HeadwordSource::Canonical,
         ..ImportOptions::default()
     };
     let mut report =
@@ -131,6 +132,7 @@ head_templates = ["ofs-noun"]
 table_reader = "old-frisian"
 head_gender = true
 plus_etymology_templates = true
+headword = "canonical"
 wiktionary_spellings = true
 
 [language.ofs.spelling_replacements]
@@ -222,14 +224,16 @@ fn word_lists_join_and_add_entries() {
     );
     let pack = open_pack(&tmp.0);
     assert_eq!(result.report.counts.entries, 5);
+    let spellings = |id: &str| {
+        let ids = pack.id_index_entries().expect("ids");
+        let (_, idx) = ids.iter().find(|(i, _)| i == id).expect("entry index");
+        pack.other_spellings(*idx)
+    };
 
     // The book joins the Wiktionary entry, whose headword stays.
     let kening = pack.entry("ofs/kening-1").expect("kening");
     assert_eq!(kening.record().sources.len(), 2);
-    assert_eq!(
-        pack.spellings("ofs/kening-1"),
-        ["koning", "kining", "kinig"]
-    );
+    assert_eq!(spellings("ofs/kening-1"), ["kinig", "kining", "koning"]);
 
     // Wiktionary's cells are stored as they are when the word has no class.
     let dei = pack.forms("ofs/dei-1").expect("dei");
@@ -240,7 +244,7 @@ fn word_lists_join_and_add_entries() {
     assert_eq!((id.as_str(), score), ("ofs/swerd-1", 950));
     assert_eq!(matched, MatchKind::Headword);
     // A spelling that differs only in marks is not listed, since search ignores them.
-    assert_eq!(pack.spellings("ofs/swerd-1"), ["swird"]);
+    assert_eq!(spellings("ofs/swerd-1"), ["swird"]);
     // An English meaning is shown before the German one of the book.
     assert_eq!(preview, "Proto-West Germanic *swerd “sword”");
     assert_eq!(hits(&pack, "sword")[0].1, 620);

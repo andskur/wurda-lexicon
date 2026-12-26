@@ -5,17 +5,24 @@
 
 pub mod block_writer;
 pub mod build;
+pub mod clark_hall;
 pub mod curated;
 pub mod export;
+pub mod extra_words;
 pub mod extract;
+mod gothic;
 pub mod ids;
 pub mod import;
 pub mod name_elements;
+mod old_english;
 mod old_frisian;
 pub mod pack_writer;
 pub mod report;
+pub mod resolutions;
+pub mod runic_spellings;
 #[cfg(feature = "test-signing")]
 pub mod signing;
+pub mod text_source;
 pub mod word_list;
 pub mod zoega;
 
@@ -31,6 +38,11 @@ pub use report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, DiffCounts, EntryFieldChange,
     EntrySpellingInfo, FormDiffItem, SpellingChangeItem,
 };
+pub use resolutions::{
+    AppliedResolutions, ClearClassResolution, GenderResolution, LinkAction, LinkKind,
+    LinkResolution, OmitEntryResolution, ResolutionError, ResolutionsFile, RunicSpellingAction,
+    RunicSpellingOverrides, RunicSpellingResolution,
+};
 
 pub use curated::{
     ApplyReport, BuildMode, CuratedAffixKind, CuratedChange, CuratedChangeRecord, CuratedError,
@@ -41,9 +53,13 @@ pub use curated::{
     apply_curated, apply_curated_on_import, load_curated_dir,
 };
 
+pub use clark_hall::{
+    CLARK_HALL_ENDING_LOCATOR, CLARK_HALL_WORK_ID, ClarkHallError, ClarkHallSource, ClarkHallStats,
+    PINNED_CLARK_HALL_SHA256, merge_clark_hall,
+};
 pub use extract::{
-    BuildConfig, CompressedExtractSummary, ExtractError, ExtractSummary, LanguageConfig,
-    MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, TableReader, WordListConfig,
+    BuildConfig, CompressedExtractSummary, ExtraWordList, ExtractError, ExtractSummary,
+    LanguageConfig, MAX_JSONL_LINE_BYTES, ReleaseConfig, SourceConfig, TableReader,
     ZSTD_COMPRESSION_LEVEL, extract_gz_to_zst, extract_gz_to_zst_streams, extract_language,
     extract_language_with_cap, open_extract_reader, sha256_file, validate_language_tag,
     verify_file_sha256,
@@ -54,22 +70,31 @@ pub use ids::{
 };
 pub use import::{
     ImportConfig, ImportError, ImportKey, ImportOptions, ImportReport, ImportedEntry,
-    UnmappedRecord, import_jsonl, import_jsonl_with_options,
+    RunicFormOfRecord, UnmappedRecord, import_jsonl, import_jsonl_with_options,
 };
 pub use name_elements::{load_name_elements_file, validate_name_elements};
 pub use pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormInput,
-    FormOverrideInput, GlossInput, NameInput, PackInput, PackMetaInput, PackWriter, ReviewInput,
-    SenseInput, SourceInput, WiktionaryFormInput, WriterError,
+    FormOverrideInput, GlossInput, NameInput, OptionalSections, PackInput, PackMetaInput,
+    PackWriter, ReviewInput, RunicSpellingInput, SenseInput, SourceInput, WiktionaryFormInput,
+    WriterError,
+};
+pub use runic_spellings::{
+    RunicSpellingAuditEntry, RunicSpellingReport, attach_runic_form_of_records, contains_runic,
+    extract_runic_spelling_targets, fold_runic_spelling_entries, is_rune_or_sign_lemma,
 };
 #[cfg(feature = "test-signing")]
 pub use signing::{MinisignKeyPair, SigningError, sign_manifest};
+pub use word_list::{
+    WordListConfig, WordListError, WordListOutput, WordListReport, WordListRequest,
+    build_word_list_pack, read_word_list_config,
+};
 pub use zoega::{
     CLEASBY_WORK_ID, DOUBTFUL_O_DIAERESIS_HEADWORDS, PINNED_ZOEGA_SHA256,
     ZOEGA_DICT_ENDINGS_LOCATOR, ZOEGA_WORK_ID, ZoegaError, ZoegaFormPointer, ZoegaOcrFix,
     ZoegaSource, ZoegaStats, ZoegaUnsureMatch, assign_zoega_compound_tables,
-    has_compound_last_part_source, is_zoega_only, madr_compound_overrides, merge_zoega,
-    merge_zoega_with_pointers, normalize_zoega_word,
+    has_compound_last_part_source, is_dictionary_only, is_zoega_only, madr_compound_overrides,
+    merge_zoega, merge_zoega_with_pointers, normalize_zoega_word,
 };
 
 /// Builds a [`wurda_lexicon::ManifestPack`] entry by measuring `pack_bytes` size and SHA-256 digest.

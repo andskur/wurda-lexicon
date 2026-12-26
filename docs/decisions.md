@@ -349,9 +349,49 @@ This log records engineering and format choices made in `wurda-lexicon` where `d
 
 Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) also block-compress the five FST sections (`6..=10`) and permit `64 KiB` and `128 KiB` blocks (up to `MAX_BLOCK_SIZE = 131_072`, matching the existing `MAX_ZSTD_WINDOW_SIZE`). Released `wurda-lexicon` `0.3.0` readers reject those packs cleanly because they require raw FSTs and exact `32 KiB` blocks. Format 2.3 packs therefore require `wurda-lexicon` `0.4` or later. Proto-Germanic packs omit sections 19 and 20, stay at format `2.0..=2.2` with raw FSTs and `32 KiB` blocks, and remain readable by `0.3.0`.
 
-## Old Frisian: word lists and further spellings (format 2.4)
+## Format 2.4 text forms, and packs from a word list
 
-- **Decision:** Words from a printed dictionary and from the family trees of the ancestor languages come in as word lists: JSON Lines files in the data repository in which each row says which entry it joins. The builder does not guess which words belong together. Further spellings of a headword go in the optional section `21` (`SPELLINGS`).
-- **Reason:** Matching words across sources needs judgement, so the choices are data that can be reviewed line by line. Old Frisian texts spell a word in many ways, and a reader who searches one of these spellings should find the word. Readers of format `2.3` ignore section `21` and open the pack without the spellings.
+- **Decision:** Languages known only from a few edited texts get their own small pack, built from a checked word list instead of a Wiktionary extract. Optional section `TEXT_FORMS` (`22`) stores where each form stands. Section `21` holds `RUNIC_SPELLINGS`.
+- **Reason:** Such words need their places (page and line of the edition) shown with them, and they must never look like generated forms. The pack of the related language has no room left under its size limit, and a separate pack lets an app load the words only when they are wanted.
+- **Runes:** `ʀ` is placed from the rune key of the related word. Where that word has `r` and `ʀ` together and the headword is spelled with a single `r` (*hamar* beside *hamarr*), one `r` is written.
+- **Validation:** `Pack::verify` refuses a form row index that points outside the forms of its entry.
+- **Compatibility:** Readers that do not know section `22` ignore it. Packs without text forms are written exactly as before.
+
+## 2026-12-25: Gothic import and section 23
+
+- **Question:** How the Gothic Wiktionary extract is read, and where alternative spellings and text references are stored.
+- **Options:** Rules tied to the language code vs settings in the language's config file; page titles vs transliterations as headwords; dropping alternative-spelling pages vs making them entries vs making them searchable.
+- **Choice:**
+  - Headwords come from the setting `headword`: `page` (default), `romanization` (the form tagged `romanization`, else the transliteration in the headword line) or `canonical` (the form tagged `canonical`). The page title stays the import key and the source link.
+  - `search_spellings = true` keeps alternative spellings. A page that is only an alternative spelling and has no table of its own becomes a search term of the main word, not an entry.
+  - `disambiguate_shared_numbers = true` keeps records that share a page, part of speech and etymology number (`wisan` "to be" and `wisan` "to remain").
+  - `table_reader = "gothic"` reads the tables by the position of a cell. Wiktextract tags the passive `error-unrecognized-form`, does not separate the indicative from the subjunctive, and leaves out a cell that repeats an earlier one. Cells that do not fit the layout are reported, never guessed.
+  - `table_classes` lists the Morphology classes a template can have. An entry gets the first class that generates its whole table and fills the same cells. Strong and preterite-present verbs may differ in two cells. Entries that no class fits keep Wiktionary's forms and are listed in the report.
+  - An inflected form with a page of its own that no table has (*qiþandans*) becomes a listed form of its word. A form whose headword has no page (*sik*) is an entry.
+  - Optional section `23` (`ENTRY_EXTRAS`, format `2.5`) holds the search spellings, the listed forms, and for a language with an attesting text the first verse of each spelling, the number of verses, and the number of entries with this spelling. Packs without it are unchanged.
+  - The text is read from the TEI edition of Project Wulfila: running words and verse numbers of the Bible books only. A word is left out when any letter of it is inside `<add>`, `<del>` or `<unclear>`. The setting `cleared_for_release = false` stops a release build until the project has agreed.
+- **Reason:** A new language needs a config file, not a new check for its code. The word `iudaius` is found under `judaius` without a second entry that has no meaning of its own.
+- **Spec section:** `docs/spec.md` (Pack format, Builder config)
+
+## 2026-12-25: Old English from Wiktionary and Clark Hall
+
+- **Question:** How the Old English tables are read, how a second dictionary joins the pack, and which of its words get a table.
+- **Options:** Forms from the rules of Morphology vs the tables of Wiktionary; one entry per dictionary vs one entry per word; tables for every word of Clark Hall vs only where the class is safe.
+- **Choice:**
+  - `table_reader = "old-english"` reads a cell by its position. The tables of Wiktionary lead, and all their forms are stored. Morphology is checked against them and its differences are listed in the report.
+  - `--clark-hall <PATH>` reads J. R. Clark Hall, *A Concise Anglo-Saxon Dictionary* (second edition, 1916, public domain), from the text of Project Gutenberg no. 31543, checked by its SHA-256. The words of Project Gutenberg around the dictionary are not used.
+  - Clark Hall writes `ð` for `þ` and has no dots on `c` and `g`. A word that Wiktionary has takes its spelling from there. Other words are respelled from known parts and endings (`-līċ`, `-iġ`, `sċ-`, `ġe-`); where nothing says that a `c` or `g` is soft it stays plain.
+  - A word joins a Wiktionary entry when spelling, part of speech and gender agree. If several entries fit, the meanings decide, and if they don't, the word stays apart and is counted in the report.
+  - Its 10,934 cross references become search spellings (section `21`), not entries.
+  - A Wiktionary page in runes ("Runic spelling of wylf") and a page that only writes `ð` for `þ` are search spellings too, also when the page has its own table.
+  - A Clark Hall word gets a table in two cases: its last part is a word with a Wiktionary table and the same part of speech and gender (`ābacan` like `bacan`), or its ending fixes the class (`-nes`, `-ung`, `-a`, `-end`, `-ian`). Both kinds are marked in the source of the entry and labelled reconstructed. All other words have no table.
+  - `max_pack_bytes` sets the limit per language: 7,000,000 for Old English, 5,000,000 without the setting.
+- **Reason:** The rule for last parts was tested on 4,229 compounds that have their own Wiktionary table: 4,056 have the class of their last part, and 74,271 of 75,256 cells in those tables are the same (98.7%).
+- **Spec section:** `docs/spec.md` (Pack format, Builder config)
+
+## Old Frisian: word lists and further spellings
+
+- **Decision:** Words from a printed dictionary and from the family trees of the ancestor languages come in as word lists: JSON Lines files in the data repository in which each row says which entry it joins. The builder does not guess which words belong together. Further spellings of a headword go in the optional section `23` (`ENTRY_EXTRAS`), like those of Gothic and Old English.
+- **Reason:** Matching words across sources needs judgement, so the choices are data that can be reviewed line by line. Old Frisian texts spell a word in many ways, and a reader who searches one of these spellings should find the word. Search ranks such a match just below the headword itself.
 - **Tables:** Wiktextract gives Old Frisian verb cells without a mood and drops a cell that repeats an earlier one, so the reader (`table_reader = "old-frisian"`) tells the mood by the position in the table. A table with a second stem or a missing part gets no class; its cells are stored as Wiktionary lists them.
 - **Spec section:** `docs/spec.md` (Word lists, Pack format, Folding and search)

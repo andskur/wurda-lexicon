@@ -693,6 +693,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1176,8 +1185,8 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wurda-alphabet"
-version = "0.1.0"
-source = "git+https://github.com/andskur/wurda-alphabet?rev=db0f58adabe6755f7ff1fcc0e25abfa4513ee359#db0f58adabe6755f7ff1fcc0e25abfa4513ee359"
+version = "0.3.0"
+source = "git+https://github.com/andskur/wurda-alphabet?rev=0c20cb0864dac741625446f04a2ff536bf7d16f7#0c20cb0864dac741625446f04a2ff536bf7d16f7"
 dependencies = [
  "jsonschema",
  "postcard",
@@ -1190,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "fst",
  "minisign-verify",
@@ -1205,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "wurda-lexicon-builder"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "blake2",
@@ -1216,6 +1225,7 @@ dependencies = [
  "granit-parser",
  "jsonschema",
  "postcard",
+ "quick-xml",
  "rusqlite",
  "serde",
  "serde-saphyr",
@@ -1232,8 +1242,8 @@ dependencies = [
 
 [[package]]
 name = "wurda-morphology"
-version = "0.2.0"
-source = "git+https://github.com/andskur/wurda-morphology?rev=d82a81b9f062571776c4c82eb63a421477d4429f#d82a81b9f062571776c4c82eb63a421477d4429f"
+version = "0.4.0"
+source = "git+https://github.com/andskur/wurda-morphology?rev=4db44e5569de625f89fcada0bc1b7c3e349f9ea9#4db44e5569de625f89fcada0bc1b7c3e349f9ea9"
 dependencies = [
  "postcard",
  "serde",

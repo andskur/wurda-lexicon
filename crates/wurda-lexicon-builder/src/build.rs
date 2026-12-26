@@ -12,10 +12,10 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use wurda_alphabet::{Alphabet, AlphabetError, WriteRequest};
 use wurda_lexicon::{
-    CrossLinkBucket, CrossLinksSection, DataVersion, EntryMetaRecord, EntryMetaSection,
-    EtymologyRelation, FormOrigin, Gender, ManifestError, NameElementsData, NameKind, NameSource,
-    OverrideKind, Pack, PackError, PackSource, Pos, Position, RedirectRecord, RedirectTarget,
-    ReleaseManifest, sha256_hex,
+    CrossLinkBucket, CrossLinksSection, DataVersion, EntryExtrasSection, EntryMetaRecord,
+    EntryMetaSection, EntrySpellings, EtymologyRelation, FormOrigin, Gender, ManifestError,
+    NameElementsData, NameKind, NameSource, OverrideKind, Pack, PackError, PackSource, Pos,
+    Position, RedirectRecord, RedirectTarget, ReleaseManifest, sha256_hex,
 };
 use wurda_morphology::tags::{Feature, Gender as MorphGender, Slot, Value};
 use wurda_morphology::{
@@ -24,6 +24,7 @@ use wurda_morphology::{
 };
 
 use crate::build_manifest_pack;
+use crate::clark_hall::{CLARK_HALL_WORK_ID, ClarkHallError, ClarkHallSource, merge_clark_hall};
 use crate::curated::{
     BuildMode, CuratedError, CuratedFile, ReviewersFile, WorksFile,
     apply_curated_on_import_with_scratch, load_curated_dir,
@@ -31,25 +32,27 @@ use crate::curated::{
 use crate::export::{
     ExportError, compress_asset_zst, write_jsonl_export_file, write_sqlite_export_file,
 };
+use crate::extra_words::{ExtraWordsError, add_spellings, merge_extra_words};
 use crate::extract::{BuildConfig, ExtractError, LanguageConfig, validate_language_tag};
 use crate::ids::{IdError, IdMap, IdState};
 use crate::import::{
     AdjFormOfRecord, ImportConfig, ImportError, ImportOptions, ImportReport, ImportedEntry,
-    import_jsonl_with_options, is_runic_headword,
+    import_jsonl_with_options,
 };
 use crate::name_elements::{load_name_elements_file, validate_name_elements};
 use crate::pack_writer::{
-    DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, PackInput, PackMetaInput,
-    PackWriter, ReviewInput, SourceInput, WriterError,
+    DescendantInput, EntryInput, FormInput, FormOverrideInput, NameInput, OptionalSections,
+    PackInput, PackMetaInput, PackWriter, ReviewInput, SourceInput, WriterError,
 };
 use crate::report::{
     BuildReport, CuratedDiffRecord, DiagnosticItem, EntrySpellingInfo, FormDiffItem,
     SkippedWiktionaryCell,
 };
-use crate::word_list::{WordListError, add_spellings, merge_word_lists};
+use crate::resolutions::{ResolutionsFile, RunicSpellingOverrides};
+use crate::text_source::{attest_forms, read_tei_words, text_report};
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
-    has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
+    has_compound_last_part_source, is_dictionary_only, madr_compound_overrides,
     merge_zoega_with_pointers,
 };
 
@@ -96,11 +99,14 @@ pub enum BuildError {
     Export(#[from] ExportError),
 
     /// Zoëga dictionary verification, parsing, or ID assignment error.
+    #[error("Clark Hall error: {0}")]
+    ClarkHall(#[from] ClarkHallError),
+    /// Zoëga source verification or import error.
     #[error("Zoega error: {0}")]
     Zoega(#[from] ZoegaError),
-    /// Word list error.
+    /// Error in a list of further words.
     #[error("word list {0}")]
-    WordList(#[from] WordListError),
+    ExtraWords(#[from] ExtraWordsError),
 
     /// Build configuration or dependency engine validation error.
     #[error("invalid build request: {0}")]
@@ -285,29 +291,45 @@ fn is_valid_https_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn disambiguate_shared_etymology_numbers(imported: &mut [ImportedEntry]) {
+    let mut seen: BTreeMap<crate::import::ImportKey, u32> = BTreeMap::new();
+    for item in imported {
+        let count = seen.entry(item.key.clone()).or_default();
+        *count += 1;
+        if *count > 1 {
+            item.key.etymology_number = format!("{}-{count}", item.key.etymology_number);
+        }
+    }
+}
+
 fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
     let mut used_nums: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut empty_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut dup_groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
 
     for (idx, item) in imported.iter().enumerate() {
-        let key = (item.key.page.clone(), item.key.pos.clone());
-        if item.key.etymology_number.is_empty() {
-            empty_groups.entry(key).or_default().push(idx);
-        } else {
+        let pair = (item.key.page.clone(), item.key.pos.clone());
+        if !item.key.etymology_number.is_empty() {
             used_nums
-                .entry(key)
+                .entry(pair.clone())
                 .or_default()
                 .insert(item.key.etymology_number.clone());
         }
+        dup_groups
+            .entry((pair.0, pair.1, item.key.etymology_number.clone()))
+            .or_default()
+            .push(idx);
     }
 
-    for (key, idxs) in empty_groups {
+    for ((page, pos, orig_num), idxs) in dup_groups {
         if idxs.len() <= 1 {
             continue;
         }
-        let used = used_nums.entry(key).or_default();
+        let used = used_nums.entry((page, pos)).or_default();
         let mut next: u32 = 1;
-        for idx in idxs {
+        // For non-empty duplicate keys (e.g. two Wiktionary records both numbered "1"),
+        // keep the first record's existing number and assign unused integers to the rest.
+        let start = if orig_num.is_empty() { 0 } else { 1 };
+        for &idx in &idxs[start..] {
             while used.contains(&next.to_string()) {
                 next += 1;
             }
@@ -324,9 +346,14 @@ fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
 pub struct BuildExtraOptions<'a> {
     /// Optional Zoëga (1910) JSON dictionary source merged after Wiktionary import.
     pub zoega: Option<ZoegaSource<'a>>,
+    /// Optional text of Clark Hall's Old English dictionary (1916), merged after Wiktionary import.
+    pub clark_hall: Option<ClarkHallSource<'a>>,
     /// Optional verified sibling-language `.wpk` pack for resolving cross-language etymology
     /// links and populating reverse `CrossLinks` (section 20).
     pub cross_pack: Option<&'a Path>,
+    /// Optional TEI file of the text in the language's `text` setting. Without it the pack has no
+    /// verses.
+    pub text: Option<&'a Path>,
 }
 
 /// Executes all nine steps of the Wurda Lexicon builder pipeline using [`MAX_PACK_BYTES`].
@@ -350,11 +377,6 @@ pub fn run_build_with_options(
     extra: &BuildExtraOptions<'_>,
 ) -> Result<BuildOutput, BuildError> {
     validate_language_tag(req.language).map_err(BuildError::InvalidRequest)?;
-    if req.mode == BuildMode::Release && extra.zoega.is_some() {
-        return Err(BuildError::InvalidRequest(
-            "release builds with --zoega are gated until the digital text provenance of old-icelandic-zoega 1.2.5 is confirmed by the maintainer".to_owned(),
-        ));
-    }
     DataVersion::parse(req.data_version).map_err(|reason| {
         BuildError::InvalidRequest(format!(
             "invalid data_version '{}': {reason}",
@@ -378,6 +400,8 @@ pub fn run_build_with_options(
         ))
     })?;
 
+    let max_pack_bytes = config.release.max_pack_bytes.unwrap_or(max_pack_bytes);
+
     // Check pinned filename before opening.
     let actual_name = req.extract_path.file_name().and_then(|n| n.to_str());
     if actual_name != Some(config.source.extract.as_str()) {
@@ -396,9 +420,13 @@ pub fn run_build_with_options(
         skip_form_of: lang_cfg.skip_form_of,
         head_templates: lang_cfg.head_templates.clone(),
         template_classes: lang_cfg.template_classes.clone(),
+        table_classes: lang_cfg.table_classes.clone(),
         table_reader: lang_cfg.table_reader,
         head_gender: lang_cfg.head_gender,
         plus_etymology_templates: lang_cfg.plus_etymology_templates,
+        etymon_templates: lang_cfg.etymon_templates,
+        headword: lang_cfg.headword,
+        search_spellings: lang_cfg.search_spellings,
     };
     let import_report =
         stream_verify_and_import(&config, req.extract_path, req.language, &import_opts)?;
@@ -426,9 +454,13 @@ pub fn run_build_with_options(
 
     let extra_wiktionary_forms_by_idx = import_report.extra_wiktionary_forms;
     let adj_form_of_records = import_report.adj_form_of_records;
+    let runic_form_of_records = import_report.runic_form_of_records;
     let defective_slots_by_idx = import_report.defective_wiktionary_slots;
     let defective_table_indices = import_report.defective_table_indices;
     let skipped_cells_by_idx = import_report.skipped_wiktionary_cells;
+    let search_spellings_by_idx = import_report.search_spellings;
+    let listed_forms_by_idx = import_report.listed_forms;
+    let class_candidates_by_idx = import_report.class_candidates;
     let wiktionary_forms_lead = lang_cfg
         .wiktionary_forms_lead
         .unwrap_or(lang_cfg.dictionary_attested);
@@ -437,6 +469,9 @@ pub fn run_build_with_options(
     let mut imported_work = import_report.imported;
     if lang_cfg.disambiguate_duplicate_keys {
         disambiguate_duplicate_import_keys(&mut imported_work);
+    }
+    if lang_cfg.disambiguate_shared_numbers {
+        disambiguate_shared_etymology_numbers(&mut imported_work);
     }
     let key_by_idx: Vec<crate::import::ImportKey> =
         imported_work.iter().map(|i| i.key.clone()).collect();
@@ -480,6 +515,36 @@ pub fn run_build_with_options(
                 .entry(id.clone())
                 .or_default()
                 .extend(slots);
+        }
+    }
+    let mut spellings_by_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (idx, spellings) in search_spellings_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            spellings_by_id
+                .entry(id.clone())
+                .or_default()
+                .extend(spellings);
+        }
+    }
+    let mut listed_forms_by_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (idx, forms) in listed_forms_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            listed_forms_by_id
+                .entry(id.clone())
+                .or_default()
+                .extend(forms);
+        }
+    }
+    let mut class_candidates_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (idx, classes) in class_candidates_by_idx {
+        if let Some(k) = key_by_idx.get(idx)
+            && let Some(id) = id_by_import_key.get(k)
+        {
+            class_candidates_by_id.insert(id.clone(), classes);
         }
     }
     let mut defective_table_ids: BTreeSet<String> = BTreeSet::new();
@@ -526,8 +591,28 @@ pub fn run_build_with_options(
             (None, Vec::new())
         };
 
+    let clark_hall_stats = match extra.clark_hall {
+        Some(source) => {
+            for entry in &entries {
+                working_id_map.ensure_reserved_id(
+                    &entry.id,
+                    &entry.lemma,
+                    &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                    req.build_date,
+                );
+            }
+            Some(merge_clark_hall(
+                source,
+                req.language,
+                req.build_date,
+                &mut entries,
+                &mut spellings_by_id,
+                &mut working_id_map,
+            )?)
+        }
+        None => None,
+    };
     // Word lists of the data repository, and further spellings of the headwords.
-    let mut spellings: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if lang_cfg.wiktionary_spellings {
         let lemma_by_id: BTreeMap<&str, &str> = entries
             .iter()
@@ -541,11 +626,11 @@ pub fn run_build_with_options(
                     .iter()
                     .map(|a| a.trim_start_matches('*').to_owned())
                     .collect();
-                add_spellings(&mut spellings, id, lemma, words);
+                add_spellings(&mut spellings_by_id, id, lemma, words);
             }
         }
     }
-    let word_list_stats = if lang_cfg.word_lists.is_empty() {
+    let extra_words_stats = if lang_cfg.word_lists.is_empty() {
         Vec::new()
     } else {
         for entry in &entries {
@@ -557,7 +642,7 @@ pub fn run_build_with_options(
             );
         }
         let root = req.repo.config_path.parent().and_then(Path::parent);
-        merge_word_lists(
+        merge_extra_words(
             &lang_cfg.word_lists,
             root.unwrap_or(Path::new(".")),
             &config.source.dump_date,
@@ -565,14 +650,11 @@ pub fn run_build_with_options(
             req.build_date,
             &mut entries,
             &mut working_id_map,
-            &mut spellings,
+            &mut spellings_by_id,
         )?
     };
 
-    if req.mode == BuildMode::Release {
-        id_map = working_id_map.clone();
-    }
-
+    let present_ids: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let mut report = BuildReport {
         data_version: req.data_version.to_owned(),
         alphabet_rule_pack: Some(alphabet.rule_pack_version().to_owned()),
@@ -580,6 +662,7 @@ pub fn run_build_with_options(
         unmatched_ids: apply_report
             .unmatched
             .iter()
+            .filter(|r| !present_ids.contains(r.id.as_str()))
             .map(|r| r.id.clone())
             .collect(),
         pending_records: apply_report
@@ -678,7 +761,7 @@ pub fn run_build_with_options(
     }
 
     let mut redirects = collect_redirects(&working_id_map);
-    let active_ids: BTreeSet<String> = working_id_map
+    let mut active_ids: BTreeSet<String> = working_id_map
         .entries()
         .values()
         .filter(|e| e.state == IdState::Active)
@@ -716,6 +799,13 @@ pub fn run_build_with_options(
             {
                 continue;
             }
+            working_id_map.reserve_redirect(
+                &old_id,
+                &ptr.form_lemma,
+                "pointer",
+                target_id,
+                req.build_date,
+            )?;
             redirects.push(RedirectRecord {
                 old_id,
                 target: RedirectTarget::Redirect(target_id.to_owned()),
@@ -723,7 +813,7 @@ pub fn run_build_with_options(
         }
         redirects.sort_by(|a, b| a.old_id.cmp(&b.old_id));
     }
-    let redirect_map: BTreeMap<String, RedirectTarget> = redirects
+    let mut redirect_map: BTreeMap<String, RedirectTarget> = redirects
         .iter()
         .map(|r| (r.old_id.clone(), r.target.clone()))
         .collect();
@@ -749,6 +839,38 @@ pub fn run_build_with_options(
         _ => None,
     };
 
+    let resolutions = if let Some(rel_path) = &lang_cfg.resolutions_file {
+        let repo_root = req
+            .repo
+            .config_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let full_path = repo_root.join(rel_path);
+        Some(
+            ResolutionsFile::from_path(&full_path, &works)
+                .map_err(|e| BuildError::InvalidRequest(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(res) = &resolutions {
+        let applied = res
+            .apply_pre_morphology(&mut entries, &mut active_ids)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        for id in &applied.omitted_ids {
+            extra_wikt_by_id.remove(id);
+            defective_slots_by_id.remove(id);
+            defective_table_ids.remove(id);
+        }
+        for id in &applied.drop_wiktionary_form_ids {
+            extra_wikt_by_id.remove(id);
+            defective_slots_by_id.remove(id);
+            defective_table_ids.remove(id);
+        }
+    }
+
     // Step 5: Validate sources and classes.
     let classes_by_id: BTreeMap<String, &ClassInfo> = morphology
         .classes(req.language)
@@ -770,6 +892,15 @@ pub fn run_build_with_options(
         defective_slots_by_id: &defective_slots_by_id,
         defective_table_ids: &defective_table_ids,
     };
+    assign_table_classes(
+        &mut entries,
+        morphology,
+        &classes_by_id,
+        &class_candidates_by_id,
+        &suffix_rules,
+        &wik_ctx,
+        &mut report,
+    );
     let (runic_texts, _expected_wikt_tables) = generate_and_compare_forms(
         &mut entries,
         morphology,
@@ -818,15 +949,51 @@ pub fn run_build_with_options(
     }
 
     // Step 7: Spell every lemma and form with Alphabet and build rune keys + rule traces.
+    let runic_overrides = if let Some(res) = &resolutions {
+        res.build_runic_spelling_overrides(&entries)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?
+    } else {
+        RunicSpellingOverrides::default()
+    };
     let (orthography_majors, current_spellings) = spell_entries_and_forms(
         &mut entries,
         alphabet,
-        &lang_cfg.pairings,
-        lang_cfg.shared_rune_key_family.as_deref(),
-        &lang_cfg.spelling_replacements,
+        lang_cfg,
         &runic_texts,
+        &runic_overrides,
         &mut report,
     )?;
+
+    // Step 7b: Fold Wiktionary "Runic spelling of ..." entries onto their exact-lemma target
+    // headwords, recording redirects and keeping standalone rune/sign entries intact.
+    let (mut runic_spellings, runic_report) =
+        crate::runic_spellings::fold_runic_spelling_entries(&mut entries, &mut redirects);
+    if !runic_form_of_records.is_empty() {
+        crate::runic_spellings::attach_runic_form_of_records(
+            &entries,
+            &runic_report,
+            &runic_form_of_records,
+            &import_report.dump_date,
+            &mut runic_spellings,
+        );
+    }
+    if runic_report.folded_count > 0 {
+        for item in &runic_report.entries {
+            if item.action == "folded" {
+                active_ids.remove(&item.old_id);
+                if let Some(target_id) = item.targets.first() {
+                    redirect_map.insert(
+                        item.old_id.clone(),
+                        RedirectTarget::Redirect(target_id.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    if req.mode == BuildMode::Release {
+        id_map = working_id_map.clone();
+    }
 
     // Step 8: Resolve cross-language links (if `--cross-pack` is supplied), then intra-pack
     // etymology and descendant targets.
@@ -844,6 +1011,11 @@ pub fn run_build_with_options(
     } else {
         (None, BTreeSet::new())
     };
+    if let Some(res) = &resolutions {
+        let redirect_ids: BTreeSet<String> = redirect_map.keys().cloned().collect();
+        res.apply_link_resolutions(&mut entries, &active_ids, &cross_target_ids, &redirect_ids)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+    }
     resolve_and_validate_targets(
         &mut entries,
         &active_ids,
@@ -853,6 +1025,45 @@ pub fn run_build_with_options(
     );
 
     // Compute diff against verified previous pack if provided.
+    let text = match (extra.text, &lang_cfg.text) {
+        (Some(path), Some(config)) => {
+            let bytes = fs::read(path)?;
+            let actual = sha256_hex(&bytes);
+            if actual != config.sha256 {
+                return Err(BuildError::InvalidRequest(format!(
+                    "text SHA-256 mismatch: expected {}, got {actual}",
+                    config.sha256
+                )));
+            }
+            let xml = String::from_utf8(bytes)
+                .map_err(|_| BuildError::InvalidRequest("the text is not UTF-8".to_owned()))?;
+            if !config.cleared_for_release {
+                report.errors.push(DiagnosticItem {
+                    code: "text_not_cleared".to_owned(),
+                    entry_id: String::new(),
+                    detail: format!("the terms of {} are not cleared for a release", config.url),
+                });
+            }
+            let words = read_tei_words(&xml, config.books.len())
+                .map_err(|err| BuildError::InvalidRequest(err.to_string()))?;
+            let text = attest_forms(
+                &entries,
+                &[&spellings_by_id, &listed_forms_by_id],
+                &words,
+                config,
+            );
+            report.text = Some(text_report(&words, &text));
+            Some((text, config))
+        }
+        (Some(_), None) => {
+            return Err(BuildError::InvalidRequest(format!(
+                "language '{}' has no text setting",
+                req.language
+            )));
+        }
+        (None, _) => None,
+    };
+
     let prev_pack = req
         .previous_pack_bytes
         .map(|bytes| -> Result<Pack, PackError> {
@@ -870,15 +1081,25 @@ pub fn run_build_with_options(
     )?;
 
     fs::create_dir_all(req.output_dir)?;
+    if runic_report.total_inspected > 0 {
+        let rbytes = serde_json::to_vec_pretty(&runic_report)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("runic-spellings-report.json"), &rbytes)?;
+    }
     if let Some(ref zstats) = zoega_stats {
         let zbytes = serde_json::to_vec_pretty(zstats)
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
         write_atomic(&req.output_dir.join("zoega-report.json"), &zbytes)?;
     }
-    if !word_list_stats.is_empty() {
-        let bytes = serde_json::to_vec_pretty(&word_list_stats)
+    if !extra_words_stats.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&extra_words_stats)
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
         write_atomic(&req.output_dir.join("word-lists.json"), &bytes)?;
+    }
+    if let Some(stats) = &clark_hall_stats {
+        let bytes = serde_json::to_vec_pretty(stats)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("clark-hall-report.json"), &bytes)?;
     }
     let report_json_path = req.output_dir.join("report.json");
     let report_md_path = req.output_dir.join("report.md");
@@ -902,15 +1123,33 @@ pub fn run_build_with_options(
         url: "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz".to_owned(),
         attribution: "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0".to_owned(),
     }];
+    if let Some((_, config)) = &text {
+        pack_sources.push(PackSource {
+            id: "text".to_owned(),
+            name: format!("{}: {}", config.name, config.edition),
+            licence: "Public domain text; verse references only".to_owned(),
+            url: config.url.clone(),
+            attribution: config.attribution.clone(),
+        });
+    }
     let pack_attribution = if zoega_stats.is_some() {
         pack_sources.push(PackSource {
             id: "zoega-1910".to_owned(),
-            name: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (Oxford, 1910)".to_owned(),
-            licence: "Public Domain (text)".to_owned(),
-            url: "https://github.com/stscoundrel/old-icelandic-zoega".to_owned(),
-            attribution: "Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text via old-icelandic-zoega 1.2.5".to_owned(),
+            name: "Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain)".to_owned(),
+            licence: "Public domain (1910 book); digital text licence not stated".to_owned(),
+            url: "https://germanic-lexicon-project.org/texts/oi_zoega_about.html".to_owned(),
+            attribution: "Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain). Page scans by Sean Crist for the Germanic Lexicon Project (https://germanic-lexicon-project.org/texts/oi_zoega_about.html); digital text via Northvegr, Tim Stridmann (https://norroen.info/dct/zoega/), and old-icelandic-zoega 1.2.5 (https://github.com/stscoundrel/old-icelandic-zoega). No licence is stated for the digital text.".to_owned(),
         });
-        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoega, A Concise Dictionary of Old Icelandic (1910), public domain text; Wurda contributors"
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain; scans by Sean Crist for the Germanic Lexicon Project; digital text via Northvegr, Tim Stridmann, and old-icelandic-zoega 1.2.5; no licence stated for the digital text); Wurda contributors"
+    } else if clark_hall_stats.is_some() {
+        pack_sources.push(PackSource {
+            id: CLARK_HALL_WORK_ID.to_owned(),
+            name: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916)".to_owned(),
+            licence: "Public Domain (text)".to_owned(),
+            url: "https://www.gutenberg.org/ebooks/31543".to_owned(),
+            attribution: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text".to_owned(),
+        });
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text; Wurda contributors"
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
@@ -957,12 +1196,24 @@ pub fn run_build_with_options(
     } else {
         None
     };
-    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_spellings(
+    let entry_extras = EntryExtrasSection {
+        spellings: build_entry_spellings(
+            &pack_input.entries,
+            &spellings_by_id,
+            &listed_forms_by_id,
+        ),
+        text: text.map(|(text, _)| text),
+    };
+    let pack_arc: Arc<[u8]> = Arc::from(PackWriter::write_with_sections(
         &pack_input,
-        name_elements.as_ref(),
-        entry_meta.as_ref(),
-        cross_links.as_ref(),
-        &spellings,
+        OptionalSections {
+            name_elements: name_elements.as_ref(),
+            entry_meta: entry_meta.as_ref(),
+            cross_links: cross_links.as_ref(),
+            runic_spellings: &runic_spellings,
+            entry_extras: Some(&entry_extras),
+            ..OptionalSections::default()
+        },
     )?);
     let opened = Pack::open(Arc::clone(&pack_arc))?;
     opened.verify()?;
@@ -1580,7 +1831,7 @@ fn rebuild_expected_wiktionary_tables(
     let mut out = BTreeMap::new();
     let mut scratch_report = BuildReport::default();
     for entry in entries {
-        if is_zoega_only(entry) {
+        if is_dictionary_only(entry) {
             continue;
         }
         if let Some(cls) = &entry.class
@@ -1637,6 +1888,134 @@ fn verify_no_wiktionary_contradictions(
     Ok(())
 }
 
+/// Cells that a verb with principal parts may have different from its class: the ablaut and the
+/// endings are safe, only single forms such as the second person singular vary.
+const MAX_IRREGULAR_CELLS: usize = 2;
+
+/// Gives each entry with candidate classes the first class that generates its Wiktionary table.
+///
+/// The class must fill the same slots as the table. Entries without a fitting class keep their
+/// Wiktionary forms and are listed in the report with the closest class.
+fn assign_table_classes(
+    entries: &mut [EntryInput],
+    morphology: &Morphology,
+    classes_by_id: &BTreeMap<String, &ClassInfo>,
+    candidates_by_id: &BTreeMap<String, Vec<String>>,
+    suffix_rules: &SuffixExpansionRules,
+    wik_ctx: &WiktionaryLeadContext<'_>,
+    report: &mut BuildReport,
+) {
+    for entry in entries.iter_mut() {
+        let Some(candidates) = candidates_by_id.get(&entry.id) else {
+            continue;
+        };
+        if entry.class.is_some() || entry.wiktionary_forms.is_empty() {
+            continue;
+        }
+        let table =
+            collect_ordered_wiktionary_forms(entry, &[], suffix_rules, &mut BuildReport::default());
+        let empty: BTreeSet<String> = wik_ctx
+            .defective_slots_by_id
+            .get(&entry.id)
+            .into_iter()
+            .flatten()
+            .filter_map(
+                |raw| match map_wiktextract_slot_to_ud(raw, &mut BTreeMap::new()) {
+                    MappedSlot::Slot(slot) => Some(slot),
+                    _ => None,
+                },
+            )
+            .collect();
+        let mut closest: Option<(Vec<String>, &str)> = None;
+        let mut reasons = Vec::new();
+        for class_id in candidates {
+            let Some(class_info) = classes_by_id.get(class_id) else {
+                report.errors.push(DiagnosticItem {
+                    code: "unknown_class".to_owned(),
+                    entry_id: entry.id.clone(),
+                    detail: format!("inflection class '{class_id}' is not defined in Morphology"),
+                });
+                continue;
+            };
+            let generated = build_principal_parts(class_info, entry).and_then(|stems| {
+                morphology
+                    .generate(&GenerateRequest {
+                        language: &entry.lang,
+                        lemma: &entry.lemma,
+                        class: class_id,
+                        gender: entry.gender.as_ref().map(|g| to_morph_gender(g.value)),
+                        stems: stems.as_ref(),
+                        overrides: &[],
+                    })
+                    .map_err(|err| err.to_string())
+            });
+            let paradigm = match generated {
+                Ok(paradigm) => paradigm,
+                Err(reason) => {
+                    reasons.push(reason);
+                    continue;
+                }
+            };
+            let mut different = Vec::new();
+            let mut slots = BTreeSet::new();
+            for row in &paradigm.rows {
+                let slot = row.slot.to_string();
+                let ours: BTreeSet<&str> = row.forms.iter().map(|f| f.text.as_str()).collect();
+                let theirs: BTreeSet<&str> = table
+                    .get(&slot)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                if ours != theirs && !(theirs.is_empty() && empty.contains(&slot)) {
+                    different.push(slot.clone());
+                }
+                slots.insert(slot);
+            }
+            different.extend(
+                table
+                    .keys()
+                    .filter(|slot| !slots.contains(*slot) && !slot.starts_with("Degree="))
+                    .cloned(),
+            );
+            if closest
+                .as_ref()
+                .is_none_or(|(d, _)| different.len() < d.len())
+            {
+                closest = Some((different, class_id));
+            }
+        }
+        let allowed = |class_id: &str| match classes_by_id[class_id].stem {
+            StemRule::PrincipalParts { .. } => MAX_IRREGULAR_CELLS,
+            _ => 0,
+        };
+        match closest {
+            Some((different, class_id)) if different.len() <= allowed(class_id) => {
+                let source = entry.sources[0].clone();
+                entry.class = Some(crate::pack_writer::FactInput {
+                    value: class_id.to_owned(),
+                    source,
+                    review: entry.review.clone(),
+                });
+            }
+            Some((different, class_id)) => report.tables_without_class.push(DiagnosticItem {
+                code: "no_class_fits".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: format!(
+                    "closest class '{class_id}' differs in {}: {}",
+                    different.len(),
+                    different.join(", ")
+                ),
+            }),
+            None => report.tables_without_class.push(DiagnosticItem {
+                code: "no_class_fits".to_owned(),
+                entry_id: entry.id.clone(),
+                detail: reasons.join("; "),
+            }),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn generate_and_compare_forms(
     entries: &mut [EntryInput],
@@ -1662,10 +2041,15 @@ fn generate_and_compare_forms(
             .unwrap_or(&[]);
         let has_any_wikt = !entry.wiktionary_forms.is_empty() || !extra_slice.is_empty();
 
+        // The table of a compound comes from its last part when it is asked for.
+        if has_compound_last_part_source(entry) {
+            continue;
+        }
+
         // When Wiktionary leads and an entry has Wiktionary forms but no Morphology class,
         // store Wiktionary's forms directly with FormOrigin::Wiktionary.
         let Some(class_fact) = &entry.class else {
-            if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+            if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
                 let wik_map =
                     collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
                 if !wik_map.is_empty() {
@@ -1698,7 +2082,7 @@ fn generate_and_compare_forms(
         };
 
         let mut wik_map_opt: Option<BTreeMap<String, Vec<String>>> = None;
-        if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+        if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
             let wm = collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
             if !wm.is_empty() {
                 wik_map_opt = Some(wm);
@@ -1790,7 +2174,7 @@ fn generate_and_compare_forms(
                 continue;
             }
         };
-        if is_zoega_only(entry)
+        if is_dictionary_only(entry)
             && morph_overrides.is_empty()
             && class_id == "noun.c1.m"
             && let Some(comp_ovs) = madr_compound_overrides(&entry.lemma)
@@ -1828,7 +2212,7 @@ fn generate_and_compare_forms(
         };
         match morphology.generate(&req) {
             Ok(paradigm) => {
-                if is_zoega_only(entry) {
+                if is_dictionary_only(entry) {
                     // Zoëga-only entries keep their verified class/stems/overrides and generate
                     // forms on demand so the full pack stays within the 5,000,000 B budget.
                     continue;
@@ -2434,6 +2818,28 @@ fn map_wiktextract_slot_to_ud(
     }
 }
 
+/// Lists the other spellings of every entry in the order the pack writer numbers the entries.
+fn build_entry_spellings(
+    entries: &[EntryInput],
+    spellings: &BTreeMap<String, BTreeSet<String>>,
+    forms: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<EntrySpellings> {
+    let list = |by_id: &BTreeMap<String, BTreeSet<String>>, id: &str| -> Vec<String> {
+        by_id.get(id).into_iter().flatten().cloned().collect()
+    };
+    let mut ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.iter()
+        .enumerate()
+        .map(|(idx, id)| EntrySpellings {
+            entry_idx: idx as u32,
+            spellings: list(spellings, id),
+            forms: list(forms, id),
+        })
+        .filter(|rec| !rec.spellings.is_empty() || !rec.forms.is_empty())
+        .collect()
+}
+
 fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
     let mut sorted: Vec<&EntryInput> = entries.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2471,14 +2877,20 @@ fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
     EntryMetaSection { records }
 }
 
+/// How rendered spellings become rune keys, from the language's build configuration.
+#[derive(Clone, Copy)]
+struct RuneKeyRules<'a> {
+    shared_family: Option<&'a str>,
+    default_only: bool,
+}
+
 #[allow(clippy::type_complexity)]
 fn spell_entries_and_forms(
     entries: &mut [EntryInput],
     alphabet: &Alphabet,
-    pairings: &[String],
-    shared_family: Option<&str>,
-    replacements: &BTreeMap<char, String>,
+    config: &LanguageConfig,
     runic_texts: &BTreeMap<(String, String), String>,
+    runic_overrides: &RunicSpellingOverrides,
     report: &mut BuildReport,
 ) -> Result<
     (
@@ -2487,6 +2899,12 @@ fn spell_entries_and_forms(
     ),
     BuildError,
 > {
+    let pairings = config.pairings.as_slice();
+    let rune_keys = RuneKeyRules {
+        shared_family: config.shared_rune_key_family.as_deref(),
+        default_only: config.default_rune_keys_only,
+    };
+    let replacements = &config.spelling_replacements;
     let mut orthography_majors = BTreeMap::new();
     for pairing_id in pairings {
         let pairing = alphabet
@@ -2521,14 +2939,22 @@ fn spell_entries_and_forms(
     let mut entry_spellings: BTreeMap<String, Vec<EntrySpellingInfo>> = BTreeMap::new();
 
     for entry in entries {
-        if is_runic_headword(&entry.lemma) {
+        if crate::runic_spellings::is_rune_or_sign_lemma(&entry.lemma)
+            || runic_overrides.skip_ids.contains(&entry.id)
+        {
             entry.rune_keys = Vec::new();
             entry_spellings.insert(entry.id.clone(), Vec::new());
             continue;
         }
-        let lemma_raw = runic_texts
-            .get(&(entry.id.clone(), entry.lemma.clone()))
+        let lemma_raw = runic_overrides
+            .text_overrides
+            .get(&entry.id)
             .map(String::as_str)
+            .or_else(|| {
+                runic_texts
+                    .get(&(entry.id.clone(), entry.lemma.clone()))
+                    .map(String::as_str)
+            })
             .unwrap_or(entry.lemma.as_str());
         let lemma_norm = apply_spelling_replacements(lemma_raw, replacements);
         let lemma_spelling_input = lemma_norm.as_ref();
@@ -2539,13 +2965,9 @@ fn spell_entries_and_forms(
             let res = if let Some(cached) = lemma_cache.get(&key) {
                 cached.clone()
             } else {
-                let computed = compute_rune_keys_traced(
-                    alphabet,
-                    lemma_spelling_input,
-                    pairing_id,
-                    shared_family,
-                )
-                .map_err(|e| e.to_string());
+                let computed =
+                    compute_rune_keys_traced(alphabet, lemma_spelling_input, pairing_id, rune_keys)
+                        .map_err(|e| e.to_string());
                 lemma_cache.insert(key, computed.clone());
                 computed
             };
@@ -2579,13 +3001,9 @@ fn spell_entries_and_forms(
                 let res = if let Some(cached) = form_cache.get(&key) {
                     cached.clone()
                 } else {
-                    let computed = compute_rune_keys_untraced(
-                        alphabet,
-                        spelling_input,
-                        pairing_id,
-                        shared_family,
-                    )
-                    .map_err(|e| e.to_string());
+                    let computed =
+                        compute_rune_keys_untraced(alphabet, spelling_input, pairing_id, rune_keys)
+                            .map_err(|e| e.to_string());
                     form_cache.insert(key, computed.clone());
                     computed
                 };
@@ -2630,17 +3048,17 @@ fn compute_rune_keys_traced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
     let rendering = alphabet.write(&WriteRequest {
         text,
         pairing: pairing_id,
         separator: None,
         direction: None,
-        max_alternatives: 4,
+        max_alternatives: if rune_keys.default_only { 0 } else { 4 },
         trace: true,
     })?;
-    let keys = collect_rune_keys_from_rendering(&rendering, shared_family);
+    let keys = collect_rune_keys_from_rendering(&rendering, rune_keys.shared_family);
     let mut fired_rules = Vec::new();
     let mut seen_rules = BTreeSet::new();
     for step in &rendering.trace {
@@ -2660,10 +3078,17 @@ fn compute_rune_keys_untraced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<Vec<String>, AlphabetError> {
-    let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
-    Ok(collect_rune_keys_from_rendering(&rendering, shared_family))
+    let mut request = WriteRequest::new(text, pairing_id);
+    if rune_keys.default_only {
+        request.max_alternatives = 0;
+    }
+    let rendering = alphabet.write(&request)?;
+    Ok(collect_rune_keys_from_rendering(
+        &rendering,
+        rune_keys.shared_family,
+    ))
 }
 
 fn collect_rune_keys_from_rendering(
@@ -3232,5 +3657,49 @@ mod part_a_tests {
                 .iter()
                 .any(|e| e.code == "morphology_error")
         );
+    }
+
+    #[test]
+    fn disambiguate_duplicate_import_keys_handles_non_empty_etym_numbers() {
+        let make = |page: &str, pos: &str, etym: &str| ImportedEntry {
+            key: crate::import::ImportKey {
+                page: page.to_owned(),
+                pos: pos.to_owned(),
+                etymology_number: etym.to_owned(),
+            },
+            attribution_id: format!("{page}:{pos}:{etym}"),
+            entry: EntryInput {
+                id: String::new(),
+                lang: "non".to_owned(),
+                lemma: page.to_owned(),
+                pos: wurda_lexicon::Pos::Noun,
+                affix: None,
+                gender: None,
+                class: None,
+                stems: None,
+                overrides: Vec::new(),
+                senses: Vec::new(),
+                name: None,
+                wiktionary_forms: Vec::new(),
+                rune_keys: Vec::new(),
+                sources: Vec::new(),
+                review: ReviewInput {
+                    status: ReviewStatus::Imported,
+                    by: None,
+                    date: None,
+                },
+                forms: Vec::new(),
+                etymology: crate::pack_writer::EtymologyInput::default(),
+            },
+        };
+        let mut items = vec![
+            make("seiðr", "noun", "1"),
+            make("seiðr", "noun", "1"),
+            make("seiðr", "noun", "2"),
+        ];
+        disambiguate_duplicate_import_keys(&mut items);
+        assert_eq!(items[0].key.etymology_number, "1");
+        assert_eq!(items[1].key.etymology_number, "3");
+        assert_eq!(items[2].key.etymology_number, "2");
     }
 }

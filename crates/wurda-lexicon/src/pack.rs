@@ -20,8 +20,10 @@ use crate::codec::{
 };
 use crate::error::PackError;
 use crate::extensions::{
-    CrossLinksSection, EntryMetaRecord, EntryMetaSection, SpellingsSection,
-    decode_cross_links_section, decode_entry_meta_section, decode_spellings_section,
+    CrossLinksSection, EntryExtrasSection, EntryMetaRecord, EntryMetaSection, FormVerses,
+    RunicSpellingEntry, RunicSpellingsSection, TextAttestation, decode_cross_links_section,
+    decode_entry_extras_section, decode_entry_meta_section, decode_runic_spellings_section,
+    text_form_key,
 };
 use crate::format::{
     HEADER_SIZE, PackHeader, Posting, SECTION_ENTRY_SIZE, SectionEntry, SectionKind, fold_term,
@@ -35,6 +37,7 @@ use crate::names::{NameElementsData, decode_name_elements_section};
 use crate::record_codec::{
     decode_entry_record, decode_etym_node, decode_etym_record, decode_forms_record,
 };
+use crate::text_forms::{TextFormsRecord, TextFormsSection, decode_text_forms_section};
 
 /// Sentinel `secondary` posting value indicating a lemma-level rune key.
 pub const LEMMA_POSTING_SLOT: u32 = u32::MAX;
@@ -117,7 +120,9 @@ struct PackInner {
     descendant_romans: Vec<(u32, StringId)>,
     entry_meta: EntryMetaSection,
     cross_links: CrossLinksSection,
-    spellings: SpellingsSection,
+    runic_spellings: RunicSpellingsSection,
+    text_forms: TextFormsSection,
+    entry_extras: EntryExtrasSection,
     redirects: Vec<RedirectRecord>,
     reviews: Vec<ReviewRecord>,
     fst_id: fst::Map<ArcSpan>,
@@ -281,12 +286,32 @@ impl Pack {
             .transpose()?
             .unwrap_or_default();
 
-        let spellings = known[(SectionKind::Spellings.as_u32() as usize) - 1]
+        let runic_spellings = known[(SectionKind::RunicSpellings.as_u32() as usize) - 1]
             .as_ref()
             .map(|(range, flags)| {
                 let span =
-                    read_section_span(range.clone(), *flags, SectionKind::Spellings.as_u32())?;
-                decode_spellings_section(span.as_ref(), entries.count)
+                    read_section_span(range.clone(), *flags, SectionKind::RunicSpellings.as_u32())?;
+                decode_runic_spellings_section(span.as_ref(), entries.count, sources.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let text_forms = known[(SectionKind::TextForms.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::TextForms.as_u32())?;
+                decode_text_forms_section(span.as_ref(), entries.count)
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let entry_extras = known[(SectionKind::EntryExtras.as_u32() as usize) - 1]
+            .as_ref()
+            .map(|(range, flags)| {
+                let span =
+                    read_section_span(range.clone(), *flags, SectionKind::EntryExtras.as_u32())?;
+                decode_entry_extras_section(span.as_ref(), entries.count)
             })
             .transpose()?
             .unwrap_or_default();
@@ -328,7 +353,9 @@ impl Pack {
                 descendant_romans,
                 entry_meta,
                 cross_links,
-                spellings,
+                runic_spellings,
+                text_forms,
+                entry_extras,
                 redirects,
                 reviews,
                 fst_id,
@@ -455,9 +482,10 @@ impl Pack {
         })?;
 
         with_flat(&inner.forms.backing, inner.forms.kind, &mut |reader| {
-            let forms_count = validate_indexed_section(reader, |_id, slice| {
+            let forms_count = validate_indexed_section(reader, |id, slice| {
                 let forms = decode_forms_record(slice)?;
-                validate_forms_bounds(&forms, string_count)
+                validate_forms_bounds(&forms, string_count)?;
+                inner.text_forms.check_form_rows(id, forms.rows.len())
             })?;
             if forms_count != entry_count {
                 return Err(PackError::Archive(
@@ -789,13 +817,30 @@ impl Pack {
             return Ok(None);
         }
 
-        let mut rows = Vec::with_capacity(base_forms.forms().rows.len());
+        // Old English: the participle prefix `ġe-` of a simple verb (`ġebacen`) does not stand
+        // after another prefix (`ābacen`).
+        let participle_prefix = "ġe";
+        let base_has_prefix = base.lemma().starts_with(participle_prefix);
+        let mut rows: Vec<CompoundFormRow> = Vec::with_capacity(base_forms.forms().rows.len());
         for row in &base_forms.forms().rows {
             let slot = self.string_result(row.slot)?;
-            let base_form = self.string_result(row.form)?;
+            let stored = self.string_result(row.form)?;
+            let mut base_form: &str = &stored;
+            if !base_has_prefix
+                && slot.contains("VerbForm=Part")
+                && let Some(short) = stored.strip_prefix(participle_prefix)
+            {
+                base_form = short;
+                let taken = |r: &CompoundFormRow| {
+                    r.slot == slot && r.form.strip_prefix(prefix) == Some(short)
+                };
+                if rows.iter().any(taken) {
+                    continue;
+                }
+            }
             let mut form = String::with_capacity(prefix.len() + base_form.len());
             form.push_str(prefix);
-            form.push_str(&base_form);
+            form.push_str(base_form);
             let base_rune_keys = row
                 .rune_keys
                 .iter()
@@ -897,17 +942,6 @@ impl Pack {
             .map(|i| &recs[i])
     }
 
-    /// Returns further spellings of the headword of entry `id` from section `21`, in the order
-    /// of their sources.
-    pub fn spellings(&self, id: &str) -> &[String] {
-        let recs = &self.inner.spellings.records;
-        self.resolve_lookup_index(id)
-            .ok()
-            .and_then(|idx| recs.binary_search_by_key(&idx, |r| r.entry_idx).ok())
-            .map(|i| recs[i].spellings.as_slice())
-            .unwrap_or_default()
-    }
-
     /// Returns local entry indices linking to external `target_id` from section `20`.
     pub fn cross_links_to(&self, target_id: &str) -> Vec<EntryRef> {
         let buckets = &self.inner.cross_links.buckets;
@@ -919,6 +953,70 @@ impl Pack {
             .iter()
             .filter_map(|&i| self.entry_by_index(i).map(|v| v.to_ref()))
             .collect()
+    }
+
+    /// Returns Wiktionary runic spellings attached to `entry_idx` from section `21`.
+    pub fn runic_spellings(&self, entry_idx: u32) -> &[RunicSpellingEntry] {
+        let recs = &self.inner.runic_spellings.records;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| recs[i].spellings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns Wiktionary runic spellings attached to entry ID `id` (following redirects).
+    pub fn runic_spellings_for_id(&self, id: &str) -> &[RunicSpellingEntry] {
+        match self.resolve_lookup_index(id) {
+            Ok(idx) => self.runic_spellings(idx),
+            Err(_) => &[],
+        }
+    }
+
+    /// Returns the optional word forms with their places in texts from section `22`.
+    pub fn text_forms(&self) -> Option<&TextFormsSection> {
+        (!self.inner.text_forms.records.is_empty()).then_some(&self.inner.text_forms)
+    }
+
+    /// Returns the text evidence of the entry `id` from section `22`, if present.
+    pub fn text_forms_for(&self, id: &str) -> Option<&TextFormsRecord> {
+        let recs = &self.inner.text_forms.records;
+        if recs.is_empty() {
+            return None;
+        }
+        let entry_idx = self.resolve_lookup_index(id).ok()?;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .ok()
+            .map(|i| &recs[i])
+    }
+
+    /// Returns the other spellings of entry `entry_idx` that find it in a search (section `23`).
+    pub fn other_spellings(&self, entry_idx: u32) -> &[String] {
+        let recs = &self.inner.entry_extras.spellings;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .map_or(&[], |i| recs[i].spellings.as_slice())
+    }
+
+    /// Returns inflected forms of entry `entry_idx` that its table does not have (section `23`).
+    pub fn listed_forms(&self, entry_idx: u32) -> &[String] {
+        let recs = &self.inner.entry_extras.spellings;
+        recs.binary_search_by_key(&entry_idx, |r| r.entry_idx)
+            .map_or(&[], |i| recs[i].forms.as_slice())
+    }
+
+    /// Returns the text whose verses attest forms in this pack, if it carries one (section `23`).
+    pub fn text_attestation(&self) -> Option<&TextAttestation> {
+        self.inner.entry_extras.text.as_ref()
+    }
+
+    /// Returns the verses where a word spelled like `form` occurs. Vowel length and capitals are
+    /// ignored, because the text does not write them.
+    pub fn verses_of_form(&self, form: &str) -> Option<&FormVerses> {
+        let text = self.inner.entry_extras.text.as_ref()?;
+        let key = text_form_key(form);
+        text.forms
+            .binary_search_by(|f| f.key.as_str().cmp(&key))
+            .ok()
+            .map(|i| &text.forms[i])
     }
 
     /// Finds entries whose folded lemma matches `lemma` deterministically.
@@ -1386,10 +1484,13 @@ impl EtymologyView {
     }
 }
 
+/// Highest known section kind number, used to index sections by kind.
+const KNOWN_SECTION_SLOTS: usize = SectionKind::ALL.len();
+
 struct ParsedDirectory {
     header: PackHeader,
     sections: Vec<SectionEntry>,
-    known: [Option<(Range<usize>, u32)>; SectionKind::ALL.len()],
+    known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS],
 }
 
 fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackError> {
@@ -1397,7 +1498,7 @@ fn parse_and_validate_directory(bytes: &[u8]) -> Result<ParsedDirectory, PackErr
     let table_end = HEADER_SIZE + (header.section_count as usize) * SECTION_ENTRY_SIZE;
 
     let mut sections = Vec::with_capacity(header.section_count as usize);
-    let mut known: [Option<(Range<usize>, u32)>; SectionKind::ALL.len()] = Default::default();
+    let mut known: [Option<(Range<usize>, u32)>; KNOWN_SECTION_SLOTS] = Default::default();
 
     for i in 0..header.section_count as usize {
         let off = HEADER_SIZE + i * SECTION_ENTRY_SIZE;

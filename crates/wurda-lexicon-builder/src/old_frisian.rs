@@ -9,24 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::import::{NonWiktionaryForms, RawForm, RawRecord, template_arg};
 use crate::pack_writer::WiktionaryFormInput;
-use wurda_lexicon::format::fold_term;
 use wurda_lexicon::{Gender, Pos};
-
-/// Headword with its length marks (`hūs` on the page "hus").
-pub(crate) fn headword(rec: &RawRecord) -> Option<String> {
-    let page: String = rec.word.trim().trim_start_matches('*').nfc().collect();
-    rec.forms
-        .iter()
-        .filter(|f| f.tags.iter().any(|t| t == "canonical"))
-        .map(|f| {
-            f.form
-                .trim()
-                .trim_start_matches('*')
-                .nfc()
-                .collect::<String>()
-        })
-        .find(|f| fold_term(f) == fold_term(&page))
-}
 
 /// Gender of the declension table, for a word with more than one gender (`herte` is feminine or
 /// neuter, its table is neuter). `None` when the headword line does not list that gender.

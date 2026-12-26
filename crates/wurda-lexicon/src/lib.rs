@@ -18,6 +18,7 @@ pub mod pack;
 #[doc(hidden)]
 pub mod record_codec;
 pub mod search;
+pub mod text_forms;
 
 pub use blocks::SECTION_FLAG_BLOCK_COMPRESSED;
 pub use error::PackError;
@@ -27,10 +28,12 @@ pub use etymology::{
     ResolvedDescendant, ResolvedEtymologyLink, ResolvedReview, ResolvedSource,
 };
 pub use extensions::{
-    CrossLinkBucket, CrossLinksSection, EntryMetaRecord, EntryMetaSection, SpellingsRecord,
-    SpellingsSection, decode_cross_links_section, decode_entry_meta_section,
-    decode_spellings_section, encode_cross_links_section, encode_entry_meta_section,
-    encode_spellings_section, madr_compound_lemma_candidates, madr_compound_overrides,
+    CrossLinkBucket, CrossLinksSection, EntryExtrasSection, EntryMetaRecord, EntryMetaSection,
+    EntrySpellings, FormVerses, RunicSpellingEntry, RunicSpellingRecord, RunicSpellingsSection,
+    TextAttestation, VerseRef, decode_cross_links_section, decode_entry_extras_section,
+    decode_entry_meta_section, decode_runic_spellings_section, encode_cross_links_section,
+    encode_entry_extras_section, encode_entry_meta_section, encode_runic_spellings_section,
+    madr_compound_lemma_candidates, madr_compound_overrides, text_form_key,
 };
 pub use format::{
     FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE, MAX_QUERY_CHARS, PACK_MAGIC, PackHeader, Posting,
@@ -60,6 +63,10 @@ pub use pack::{
 pub use search::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MatchKind, SearchHit, SearchMode, SearchQuery,
     SearchResults,
+};
+pub use text_forms::{
+    TextFormRow, TextFormsRecord, TextFormsSection, TextSource, decode_text_forms_section,
+    encode_text_forms_section,
 };
 
 /// Returns the crate version string.
