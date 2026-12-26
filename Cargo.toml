@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MPL-2.0"
@@ -23,6 +23,7 @@ granit-parser = "3.1"
 jsonschema = { version = "0.66", default-features = false }
 minisign-verify = "0.3"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+quick-xml = { version = "0.43", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -32,8 +33,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = "0.2.0"
-wurda-morphology = "0.3.0"
+wurda-alphabet = "0.3.0"
+wurda-morphology = "0.4.0"
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]

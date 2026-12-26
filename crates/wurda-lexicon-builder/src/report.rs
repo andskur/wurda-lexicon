@@ -122,6 +122,27 @@ pub struct DiffCounts {
     pub redirects: usize,
 }
 
+/// Coverage of a text whose verses attest word forms.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextReport {
+    /// Words read from the configured books.
+    pub words: usize,
+    /// Words left out because the edition marks them as added, deleted, or hard to read.
+    pub marked_words: usize,
+    /// Numerals, fragments, and several words written as one.
+    pub not_plain_words: usize,
+    /// Different spellings that are left.
+    pub spellings: usize,
+    /// Spellings that a headword or form in the pack has.
+    pub matched_spellings: usize,
+    /// Matched spellings that only one headword has.
+    pub one_headword: usize,
+    /// Spellings that match nothing.
+    pub unmatched_spellings: usize,
+    /// The commonest of them with their number of verses.
+    pub unmatched: Vec<(String, usize)>,
+}
+
 /// Complete builder diff and diagnostic report serialized to `report.json` and `report.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BuildReport {
@@ -182,6 +203,12 @@ pub struct BuildReport {
     /// Recorded in `diagnostics` under `morphology_error_wiktionary_table` instead of being dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wiktionary_morphology_notes: Vec<DiagnosticItem>,
+    /// Wiktionary tables that none of the candidate Morphology classes generates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables_without_class: Vec<DiagnosticItem>,
+    /// How much of the attesting text the pack covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextReport>,
     /// Lemma spelling differences relative to the previous pack.
     pub spelling_changes: Vec<SpellingChangeItem>,
     /// Per-code counts strictly across blocking errors (`errors`).
@@ -347,7 +374,11 @@ impl BuildReport {
             }
         }
         let mut seen_wikt_morph: BTreeSet<(String, String)> = BTreeSet::new();
-        for note in &self.wiktionary_morphology_notes {
+        for note in self
+            .wiktionary_morphology_notes
+            .iter()
+            .chain(&self.tables_without_class)
+        {
             if seen_wikt_morph.insert((note.entry_id.clone(), note.detail.clone())) {
                 self.diagnostics.push(note.clone());
             }

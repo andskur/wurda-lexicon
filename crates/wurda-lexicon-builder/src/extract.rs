@@ -82,6 +82,31 @@ pub struct SourceConfig {
     pub extract_content_sha256: String,
 }
 
+/// `[language.<lang>.text]` section: a text whose verses attest word forms.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextConfig {
+    /// Display name, for example `Gothic Bible`.
+    pub name: String,
+    /// Edition the spellings come from.
+    pub edition: String,
+    /// Address of the digital text.
+    pub url: String,
+    /// Terms of the digital text, written into the pack as they stand here.
+    pub licence: String,
+    /// Credit line for the digital text.
+    pub attribution: String,
+    /// Expected lowercase hex SHA-256 digest of the TEI file.
+    pub sha256: String,
+    /// Names of the books to read, in the order of the file.
+    pub books: Vec<String>,
+    /// Number of verses stored for each spelling.
+    pub max_verses: usize,
+    /// `true` once the holders of the digital text have agreed to its use. A release build stops
+    /// without it.
+    pub cleared_for_release: bool,
+}
+
 /// `[language.<lang>]` section from `config/build.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +125,10 @@ pub struct LanguageConfig {
     /// sharing the same `(page, pos, "")` key in file order before ID assignment.
     #[serde(default)]
     pub disambiguate_duplicate_keys: bool,
+    /// When `true`, records that share even their etymology number get a suffix (`1-2`) in file
+    /// order. Without it such records are reported as ambiguous and left out.
+    #[serde(default)]
+    pub disambiguate_shared_numbers: bool,
     /// When `true`, skip Wiktionary records whose senses are all tagged `"form-of"`.
     #[serde(default)]
     pub skip_form_of: bool,
@@ -125,9 +154,74 @@ pub struct LanguageConfig {
     /// Optional map from Wiktionary inflection template name to Morphology class ID.
     #[serde(default)]
     pub template_classes: BTreeMap<String, String>,
+    /// Optional map from inflection template name to the Morphology classes its tables can have,
+    /// in order of preference. An entry gets the first class that generates its whole table, and
+    /// none if no class does. `{class}` in a name stands for the template argument `class`.
+    #[serde(default)]
+    pub table_classes: BTreeMap<String, Vec<String>>,
+    /// Optional text whose verses attest word forms.
+    #[serde(default)]
+    pub text: Option<TextConfig>,
+    /// Reader that turns this language's Wiktionary inflection templates and tables into
+    /// Morphology classes, overrides, and form rows.
+    #[serde(default)]
+    pub table_reader: TableReader,
+    /// When `true`, the generic `{{head}}` template supplies noun gender in arg `g`.
+    #[serde(default)]
+    pub head_gender: bool,
+    /// When `true`, the `{{inh+}}` and `{{der+}}` etymology templates create links like
+    /// `{{inh}}` and `{{der}}`.
+    #[serde(default)]
+    pub plus_etymology_templates: bool,
+    /// When `true`, the `{{etymon}}` template creates links for what a word is inherited, derived
+    /// or borrowed from.
+    #[serde(default)]
+    pub etymon_templates: bool,
+    /// When `true`, a link to a word of the related pack that has homographs goes to the homograph
+    /// that names this word among its descendants, or else to the one with the meaning that the
+    /// link gives.
+    #[serde(default)]
+    pub link_homographs: bool,
+    /// Single-character replacements applied before a lemma or form is spelled by Alphabet
+    /// (for example `{ "ā" = "á" }`). Stored text is never changed.
+    #[serde(default)]
+    pub spelling_replacements: BTreeMap<char, String>,
+    /// Where the headword of a record comes from.
+    #[serde(default)]
+    pub headword: HeadwordSource,
+    /// When `true`, alternative spellings find their word in a search. A record that is only an
+    /// alternative spelling and has no inflection table is then no entry of its own.
+    #[serde(default)]
+    pub search_spellings: bool,
     /// Optional repo-root-relative path to a source-cited resolutions TOML file.
     #[serde(default)]
     pub resolutions_file: Option<String>,
+}
+
+/// Source of the headword selected by `headword` in `config/<lang>.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeadwordSource {
+    /// The page title.
+    #[default]
+    Page,
+    /// The Latin transliteration, for languages whose page titles are in another script.
+    Romanization,
+    /// The headword line, which can have length marks that the page title leaves out.
+    Canonical,
+}
+
+/// Wiktionary table reader selected by `table_reader` in `config/<lang>.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TableReader {
+    /// Reads Proto-Germanic (`gem-*`) templates and tables by their Wiktextract tags.
+    #[default]
+    ProtoGermanic,
+    /// Reads Old Norse (`non-*`) templates and tables.
+    OldNorse,
+    /// Reads Gothic (`got-*`) templates and tables by their position.
+    Gothic,
 }
 
 /// `[release]` section from `config/build.toml`.

@@ -1,6 +1,9 @@
-//! Optional format 2.3 extension sections: `ENTRY_META` (19) and `CROSS_LINKS` (20).
+//! Optional format 2.3 extension sections: `ENTRY_META` (19), `CROSS_LINKS` (20), and
+//! `ENTRY_EXTRAS` (23).
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::error::PackError;
 use crate::model::SourceId;
@@ -39,6 +42,133 @@ pub struct CrossLinkBucket {
 pub struct CrossLinksSection {
     /// Buckets sorted by strictly increasing `target_id`.
     pub buckets: Vec<CrossLinkBucket>,
+}
+
+/// Other spellings that find one entry in a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntrySpellings {
+    /// Zero-based entry index in `ENTRIES`.
+    pub entry_idx: u32,
+    /// Spellings of the headword as the source writes them, sorted and unique.
+    pub spellings: Vec<String>,
+    /// Inflected forms that the source lists without a place in the table, sorted and unique.
+    pub forms: Vec<String>,
+}
+
+/// One verse of the attesting text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VerseRef {
+    /// Zero-based index into [`TextAttestation::books`].
+    pub book: u8,
+    /// Chapter number.
+    pub chapter: u16,
+    /// Verse number.
+    pub verse: u16,
+}
+
+/// The verses where words with one spelling occur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormVerses {
+    /// Spelling key from [`text_form_key`].
+    pub key: String,
+    /// Number of verses with this spelling.
+    pub places: u32,
+    /// Number of entries in the pack with a headword or form of this spelling. If there are several,
+    /// the spelling alone does not show which word the text has.
+    pub headwords: u32,
+    /// The first verses with this spelling, in the order of the text.
+    pub verses: Vec<VerseRef>,
+}
+
+/// A text whose verses attest inflected forms, for example the Gothic Bible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextAttestation {
+    /// Display name of the text.
+    pub name: String,
+    /// Edition the spellings were taken from.
+    pub edition: String,
+    /// Address of the digital text.
+    pub url: String,
+    /// Book names in the order of the text.
+    pub books: Vec<String>,
+    /// Forms sorted strictly by key.
+    pub forms: Vec<FormVerses>,
+}
+
+/// Optional section `23` (`ENTRY_EXTRAS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryExtrasSection {
+    /// Other spellings, sorted strictly by `entry_idx`.
+    pub spellings: Vec<EntrySpellings>,
+    /// The text that attests inflected forms, if the language has one.
+    pub text: Option<TextAttestation>,
+}
+
+/// Key that compares a normalised form with a text that writes neither vowel length nor the
+/// diaeresis: combining marks are removed and capitals lowered.
+pub fn text_form_key(form: &str) -> String {
+    form.nfd()
+        .filter(|c| !is_combining_mark(*c) && *c != '*')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Encodes [`EntryExtrasSection`] into raw bytes for `SectionKind::EntryExtras` (23).
+pub fn encode_entry_extras_section(section: &EntryExtrasSection) -> Result<Vec<u8>, PackError> {
+    postcard::to_stdvec(section)
+        .map_err(|err| PackError::Archive(format!("failed to encode ENTRY_EXTRAS: {err}")))
+}
+
+/// Decodes and validates [`EntryExtrasSection`] from raw bytes of section `23`.
+pub fn decode_entry_extras_section(
+    bytes: &[u8],
+    entry_count: u32,
+) -> Result<EntryExtrasSection, PackError> {
+    let (section, rem) = postcard::take_from_bytes::<EntryExtrasSection>(bytes)
+        .map_err(|err| PackError::Archive(format!("invalid ENTRY_EXTRAS section: {err}")))?;
+    if !rem.is_empty() {
+        return Err(PackError::Archive(
+            "trailing bytes in ENTRY_EXTRAS section".to_owned(),
+        ));
+    }
+    if let Some(rec) = section
+        .spellings
+        .iter()
+        .find(|r| r.entry_idx >= entry_count)
+    {
+        return Err(PackError::Bounds(format!(
+            "ENTRY_EXTRAS entry_idx {} out of bounds (count={entry_count})",
+            rec.entry_idx
+        )));
+    }
+    if !section
+        .spellings
+        .is_sorted_by(|a, b| a.entry_idx < b.entry_idx)
+    {
+        return Err(PackError::Archive(
+            "ENTRY_EXTRAS spellings must be sorted strictly by entry_idx".to_owned(),
+        ));
+    }
+    if let Some(text) = &section.text {
+        if !text.forms.is_sorted_by(|a, b| a.key < b.key) {
+            return Err(PackError::Archive(
+                "ENTRY_EXTRAS forms must be sorted strictly by key".to_owned(),
+            ));
+        }
+        if let Some(verse) = text
+            .forms
+            .iter()
+            .flat_map(|f| &f.verses)
+            .find(|v| usize::from(v.book) >= text.books.len())
+        {
+            return Err(PackError::Bounds(format!(
+                "ENTRY_EXTRAS book index {} out of bounds (count={})",
+                verse.book,
+                text.books.len()
+            )));
+        }
+    }
+    Ok(section)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
