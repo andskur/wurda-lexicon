@@ -1012,10 +1012,10 @@ fn old_norse_compound_form_lookup_and_search_ranking() {
         .expect("search konungi");
     assert_eq!(res.hits[0].entry.id, "non/konungr-1");
     assert!(res.hits[0].score > res.hits[1].score);
-    // Zoega quotation-only matches rank very low (score 200).
+    // Zoega quotation-only matches rank in the lowest tier (150..=245).
     for h in &res.hits[1..] {
-        assert_eq!(
-            h.score, 200,
+        assert!(
+            (150..=245).contains(&h.score),
             "unexpected high score for quotation match: {h:?}"
         );
     }

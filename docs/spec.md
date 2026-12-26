@@ -306,6 +306,22 @@ Ranking uses integer scores; ties break by shorter lemma, then ID.
 | Headword with one edit | 500 |
 | Headword with two edits | 400 |
 
+### Ranked gloss order and Old Norse spelling variants
+
+Old Norse (`non`) and packs linked to it through `related_language` (such as Old Gutnish) opt into a five-step English gloss order via `RANKED_GLOSS_LANGUAGES` in `search.rs`. Other languages can turn this ordering on by adding their language code to that list. Proto-Germanic keeps the table above unchanged.
+
+- Glosses are stripped of bracketed text, split at semicolons (dropping Zoëga Norse example clauses), and split at commas. Leading `to`, `a`, `an`, and `the` and trailing full stops are ignored.
+- Steps: exact meaning at the start of the first sense or first Zoëga sense (`820..=915`), exact meaning in one of the next few meanings (`720..=815`), exact meaning later or a short meaning containing the query (`560..=655`; contiguous phrase for multi-word queries), rest of the English text (`420..=515`), and Norse example or bracket matches (`150..=245`).
+- Within each step, companion packs (`text_forms` present) sit in the lowest slice (`+0..=19`), so Old Norse always precedes Old Gutnish in the same step. Primary entries rank both-dictionary entries (Wiktionary and Zoëga) above single-dictionary entries, non-poetic entries above poetic or alternative/reconstructed ones, and larger entries (encoded `ENTRIES` + `FORMS` + `ETYM` size) higher.
+
+For Old Norse packs only, headword and form search also expand query-time spelling variants without changing `fold_term` (so released packs stay readable without rebuilding):
+
+- `œ`, `ø` (including NFD-folded `ǿ`), and `"oe"` as the same sound (Zoëga 1910 cross-references and Wiktionary alternative spellings). `ö` stays folded to `o` to match `ǫ`.
+- `ft` and `pt` (Zoëga 1910 cross-references such as `grepta`/`grefta`, `hapt`/`haft`, `veptr`/`veftr`, and Wiktionary `aftr`/`aptr`, `lyfta`/`lypta`).
+- Initial `ó-` and `ú-` for the negative prefix only when the folded query has at least 4 characters and starts with accented `ó`/`Ó` or `ú`/`Ú`, checked against the target initial character (Zoëga 1910, s.v. `ó-`, `ú-`).
+
+Order: exact headword (`1000`, `Headword`), exact spelling variant (`950`, `HeadwordVariant`), exact inflected form (`920` for Old Norse), headword prefix (`600..=699`), variant prefix (`590..=689`, `HeadwordVariant`), variant form (`680`), direct 1-edit typo (`500`), variant 1-edit typo fallback when no exact or variant headword matched (`480`), direct 2-edit typo (`400`).
+
 ## Reader
 
 - Owns the pack bytes as a shared buffer (`Arc<[u8]>`); immutable, `Send + Sync`, zero I/O, and zero `unsafe` in Wurda code.
@@ -380,7 +396,7 @@ impl Pack {
 pub struct SearchQuery<'a> { pub text: &'a str, pub language: Option<&'a str>, pub mode: SearchMode, pub limit: u16, pub typos: bool }
 pub struct SearchResults { pub hits: Vec<SearchHit>, pub truncated: bool }
 pub struct SearchHit { pub entry: EntryRef, pub matched: MatchKind, pub score: u32, pub gloss_preview: String }
-pub enum MatchKind { Headword, HeadwordPrefix, HeadwordTypo(u8), Gloss { sense: String }, Form { slot: String } }
+pub enum MatchKind { Headword, HeadwordVariant, HeadwordPrefix, HeadwordTypo(u8), Gloss { sense: String }, Form { slot: String } }
 pub struct FormHit { pub entry: EntryRef, pub form: String, pub slot: String, pub origin: FormOrigin }
 ```
 

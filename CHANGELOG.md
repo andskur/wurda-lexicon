@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
+### Added
+
+- Five-step English gloss ordering for Old Norse (`non`) and packs linked to it through `related_language` (such as Old Gutnish), configurable via `RANKED_GLOSS_LANGUAGES` in `search.rs`. Strips brackets, splits at semicolons and commas, ignores leading `to`/`a`/`an`/`the` and trailing full stops, filters Zoëga Norse example clauses, prefers entries in both Wiktionary and Zoëga, ranks non-poetic entries above poetic/alternative/reconstructed ones, breaks ties by encoded entry size (`ENTRIES` + `FORMS` + `ETYM`), and keeps companion packs below primary entries in the same step.
+- Query-time Old Norse spelling variants without changing `fold_term`: `œ`/`ø`/`ǿ`/`"oe"`, `ft`/`pt`, and initial `ó-`/`ú-` negative prefix (for folded queries of length >= 4 starting with accented `ó`/`Ó` or `ú`/`Ú`). `ö` stays folded to `o` to match `ǫ`.
+- `MatchKind::HeadwordVariant` for variant headword matches (strictly below exact headword matches and above typo matches), plus `Pack::by_lemma_variants` and `Pack::by_form_variants` (Old Norse packs only).
+
+### Changed
+
+- Increased `MAX_TYPO_KEY_SCAN` for Old Norse packs to `32_768` so typo search covers all `29,503` distinct folded lemma keys in the released Old Norse pack; Proto-Germanic keeps `16_384` and unchanged search results and scores.
+- Breaking (`0.5.0`): added `MatchKind::HeadwordVariant` to the exhaustive `MatchKind` enum.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

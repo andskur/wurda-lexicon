@@ -18,7 +18,33 @@ pub const MAX_SEARCH_LIMIT: u16 = 100;
 
 const MAX_PREFIX_SCAN: usize = 2048;
 const MAX_TYPO_KEY_SCAN: usize = 16_384;
+const MAX_TYPO_KEY_SCAN_NON: usize = 32_768;
 const MAX_GLOSS_CANDIDATES: usize = 2048;
+const MAX_SPELLING_VARIANTS: usize = 16;
+
+/// Languages that opt into the multi-step ranked English gloss ordering.
+/// Other languages can enable this ordering by adding their BCP 47 code here.
+const RANKED_GLOSS_LANGUAGES: &[&str] = &["non"];
+
+/// Returns `true` when `pack` opts into ranked English gloss ordering directly
+/// or through a companion `related_language` link (such as Old Gutnish beside Old Norse).
+fn uses_ranked_gloss_order(pack: &Pack) -> bool {
+    pack.meta()
+        .languages
+        .iter()
+        .any(|l| RANKED_GLOSS_LANGUAGES.contains(&l.as_str()))
+        || pack
+            .text_forms()
+            .is_some_and(|tf| RANKED_GLOSS_LANGUAGES.contains(&tf.related_language.as_str()))
+}
+
+pub(crate) fn uses_old_norse_spelling_variants(pack: &Pack) -> bool {
+    is_non_pack(pack)
+}
+
+fn is_companion_pack(pack: &Pack) -> bool {
+    pack.text_forms().is_some()
+}
 
 const STOP_WORDS: &[&str] = &[
     "a",
@@ -83,6 +109,8 @@ impl<'a> SearchQuery<'a> {
 pub enum MatchKind {
     /// Exact match against the folded headword lemma (`score = 1000`).
     Headword,
+    /// Match against a folded headword lemma through a language spelling variant.
+    HeadwordVariant,
     /// Prefix match against a folded headword lemma (`score = 600..=699`).
     HeadwordPrefix,
     /// Fuzzy Levenshtein match against a folded headword lemma (`1` or `2` edits).
@@ -92,7 +120,7 @@ pub enum MatchKind {
         /// Matched sense identifier.
         sense: String,
     },
-    /// Exact match against a folded inflected form (`score = 550`).
+    /// Exact match against a folded inflected form (`score = 550`, or `920` for Old Norse).
     Form {
         /// Universal Dependencies morphological slot of the matched form.
         slot: String,
@@ -344,6 +372,115 @@ fn record_candidate(
     }
 }
 
+pub(crate) fn matches_required_initial(text: &str, required: Option<char>) -> bool {
+    let Some(req) = required else {
+        return true;
+    };
+    text.chars()
+        .next()
+        .is_some_and(|ch| ch.to_lowercase().next() == Some(req))
+}
+
+/// Generates query-time Old Norse spelling variants without altering `fold_term`
+/// (so already-released packs remain readable without rebuilding indexes).
+///
+/// Sources (all checked directly against the released Old Norse pack):
+/// 1. `œ` <-> `ø` (which already includes NFD-folded `ǿ`) <-> `"oe"`:
+///    Zoega (1910), e.g. `non/boen-1` (`bǿn`: "request, petition = bœn"), and
+///    Wiktionary alternative spellings `bœn`, `dœma`, `fœra`, `frœði` for
+///    `bǿn`, `dǿma`, `fǿra`, `frǿði`.
+///    Decision on `ö`: `fold_term` already folds `ö` via NFD to `o` to match `ǫ`
+///    (normalized from 2,278 Zoega `ö` spellings and matching `wurda-alphabet`'s
+///    `non.wiktionary.toml`). Merging `ö` with `œ`/`ø`/`ǿ`/`oe` creates false hits
+///    such as `kǫr`/`kør`, `lǫgr`/`løgr`, `mǫrr`/`Mǿrr`, `ǫgr`/`ǿgr`, `ǫrr`/`ǿrr`,
+///    and `fǫrum`/`fǿrum`, so `ö` stays folded to `o`.
+/// 2. `ft` <-> `pt`:
+///    Zoega (1910) cross-references `grepta` ("see grefta"), `greptra`
+///    ("see greftra"), `grǫptr` ("= gröftr"), `hapt` ("bond; see haft"), and
+///    `veptr` ("woof, = veftr"); Wiktionary `aftr`/`aptr`, `lyfta`/`lypta`,
+///    `nift`/`nipt`.
+/// 3. Initial `ó-` <-> `ú-` for the negative prefix (only when folded length >= 4
+///    and the raw query begins with accented `ó`/`Ó` or `ú`/`Ú`, paired with a
+///    target initial check for `ú` or `ó` respectively):
+///    Zoega (1910), s.v. `ó-` ("the negative prefix un-. See 'ú-'"), `ó` and `ú`
+///    ("a negative prefix before nouns, adjs., advs., and verbs, in-, un-, dis-"),
+///    and cross-references `ófrýnligr`/`úfrýnligr`, `úfreskr`/`ófreskr`,
+///    `úrræði`/`órræði`, `úrskurðr`/`órskurðr`.
+pub(crate) fn old_norse_spelling_variants(raw_query: &str) -> Vec<(String, Option<char>)> {
+    let trimmed = raw_query.trim();
+    let folded = fold_term(trimmed);
+    if folded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut stage_oe = BTreeSet::new();
+    stage_oe.insert(folded.clone());
+    if folded.contains('œ') {
+        stage_oe.insert(folded.replace('œ', "ø"));
+        stage_oe.insert(folded.replace('œ', "oe"));
+    }
+    if folded.contains('ø') {
+        stage_oe.insert(folded.replace('ø', "œ"));
+        stage_oe.insert(folded.replace('ø', "oe"));
+    }
+    if folded.contains("oe") {
+        stage_oe.insert(folded.replace("oe", "ø"));
+        stage_oe.insert(folded.replace("oe", "œ"));
+    }
+
+    let mut stage_ft = BTreeSet::new();
+    for s in &stage_oe {
+        stage_ft.insert(s.clone());
+        if s.contains("ft") {
+            stage_ft.insert(s.replace("ft", "pt"));
+        }
+        if s.contains("pt") {
+            stage_ft.insert(s.replace("pt", "ft"));
+        }
+        if stage_ft.len() >= MAX_SPELLING_VARIANTS {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, Option<char>)> = BTreeSet::new();
+    for s in &stage_ft {
+        if *s != folded && seen.insert((s.clone(), None)) {
+            out.push((s.clone(), None));
+            if out.len() >= MAX_SPELLING_VARIANTS {
+                return out;
+            }
+        }
+    }
+
+    if folded.chars().count() >= 4 {
+        let raw_first = trimmed.chars().next().and_then(|c| c.to_lowercase().next());
+        let swap = match raw_first {
+            Some('ó') => Some(('o', 'u', 'ú')),
+            Some('ú') => Some(('u', 'o', 'ó')),
+            _ => None,
+        };
+        if let Some((from_ascii, to_ascii, req_initial)) = swap {
+            for s in &stage_ft {
+                if let Some(rest) = s.strip_prefix(from_ascii) {
+                    let mut alt = String::with_capacity(s.len());
+                    alt.push(to_ascii);
+                    alt.push_str(rest);
+                    let item = (alt, Some(req_initial));
+                    if item.0 != folded && seen.insert(item.clone()) {
+                        out.push(item);
+                        if out.len() >= MAX_SPELLING_VARIANTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn search_headwords(
     pack: &Pack,
     raw_query: &str,
@@ -356,9 +493,17 @@ fn search_headwords(
     }
     let folded_chars: Vec<char> = folded.chars().collect();
     let query_folded_len = folded_chars.len();
+    let use_variants = uses_old_norse_spelling_variants(pack);
+    let variants = if use_variants {
+        old_norse_spelling_variants(raw_query)
+    } else {
+        Vec::new()
+    };
 
+    let mut had_exact_headword = false;
     if let Some(offset) = pack.fst_lemma().get(&folded) {
         for p in pack.read_postings_result(offset)? {
+            had_exact_headword = true;
             record_candidate(
                 best_by_entry,
                 p.entry_idx,
@@ -370,6 +515,34 @@ fn search_headwords(
                     entry_summary: None,
                 },
             );
+        }
+    }
+
+    let mut had_exact_variant = false;
+    for (variant, req_initial) in &variants {
+        if let Some(offset) = pack.fst_lemma().get(variant) {
+            for p in pack.read_postings_result(offset)? {
+                if let Some(req) = *req_initial {
+                    let Some(view) = pack.entry_by_index(p.entry_idx) else {
+                        continue;
+                    };
+                    if !matches_required_initial(view.lemma(), Some(req)) {
+                        continue;
+                    }
+                }
+                had_exact_variant = true;
+                record_candidate(
+                    best_by_entry,
+                    p.entry_idx,
+                    CandidateMatch {
+                        score: 950,
+                        kind_rank: 1,
+                        matched: MatchKind::HeadwordVariant,
+                        gloss_preview: None,
+                        entry_summary: None,
+                    },
+                );
+            }
         }
     }
 
@@ -409,63 +582,173 @@ fn search_headwords(
         }
     }
 
+    // Variant prefix scan (strictly below exact headword prefixes at the same length).
+    for (variant, req_initial) in &variants {
+        if prefix_truncated {
+            break;
+        }
+        let variant_len = variant.chars().count();
+        let mut var_stream = pack.fst_lemma().range().ge(variant.as_str()).into_stream();
+        while let Some((key_bytes, offset)) = var_stream.next() {
+            let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+                break;
+            };
+            if !key_str.starts_with(variant.as_str()) {
+                break;
+            }
+            if key_str == variant.as_str() {
+                continue;
+            }
+            prefix_scanned += 1;
+            if prefix_scanned > MAX_PREFIX_SCAN {
+                prefix_truncated = true;
+                break;
+            }
+            let extra_chars = key_str.chars().count().saturating_sub(variant_len) as u32;
+            let score = 690u32.saturating_sub(extra_chars).max(590);
+            for p in pack.read_postings_result(offset)? {
+                if let Some(req) = *req_initial {
+                    let Some(view) = pack.entry_by_index(p.entry_idx) else {
+                        continue;
+                    };
+                    if !matches_required_initial(view.lemma(), Some(req)) {
+                        continue;
+                    }
+                }
+                record_candidate(
+                    best_by_entry,
+                    p.entry_idx,
+                    CandidateMatch {
+                        score,
+                        kind_rank: 4,
+                        matched: MatchKind::HeadwordVariant,
+                        gloss_preview: None,
+                        entry_summary: None,
+                    },
+                );
+            }
+        }
+    }
+
     // Bounded length-filtered Levenshtein scan over FST_LEMMA keys.
     let mut typo_truncated = false;
     if typos && query_folded_len >= 4 {
+        let max_typo_scan = if use_variants {
+            MAX_TYPO_KEY_SCAN_NON
+        } else {
+            MAX_TYPO_KEY_SCAN
+        };
         let max_edits: usize = if query_folded_len >= 8 { 2 } else { 1 };
-        let mut row_m2 = vec![0usize; query_folded_len + 1];
-        let mut row_m1 = vec![0usize; query_folded_len + 1];
-        let mut curr = vec![0usize; query_folded_len + 1];
+        let run_variant_typos = use_variants && !had_exact_headword && !had_exact_variant;
+        let variant_targets: Vec<(Vec<char>, Option<char>)> = if run_variant_typos {
+            variants
+                .iter()
+                .map(|(v, req)| (v.chars().collect::<Vec<char>>(), *req))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let max_buf_len = variant_targets
+            .iter()
+            .map(|(vc, _)| vc.len())
+            .fold(query_folded_len, usize::max);
+        let mut row_m2 = vec![0usize; max_buf_len + 1];
+        let mut row_m1 = vec![0usize; max_buf_len + 1];
+        let mut curr = vec![0usize; max_buf_len + 1];
         let mut key_chars = Vec::with_capacity(64);
         let mut stream = pack.fst_lemma().stream();
         let mut typo_scanned = 0usize;
         while let Some((key_bytes, offset)) = stream.next() {
             typo_scanned += 1;
-            if typo_scanned > MAX_TYPO_KEY_SCAN {
+            if typo_scanned > max_typo_scan {
                 typo_truncated = true;
                 break;
             }
             let Ok(key_str) = std::str::from_utf8(key_bytes) else {
                 continue;
             };
-            if key_bytes.len() + max_edits < query_folded_len {
-                continue;
-            }
-            if key_str == folded {
-                continue;
-            }
             key_chars.clear();
-            key_chars.extend(key_str.chars());
-            if key_chars.len().abs_diff(query_folded_len) > max_edits {
-                continue;
+            let mut key_chars_loaded = false;
+
+            if key_bytes.len() + max_edits >= query_folded_len && key_str != folded {
+                key_chars.extend(key_str.chars());
+                key_chars_loaded = true;
+                if key_chars.len().abs_diff(query_folded_len) <= max_edits
+                    && let Some(dist) = bounded_levenshtein(
+                        &key_chars,
+                        &folded_chars,
+                        max_edits,
+                        &mut row_m2[..=query_folded_len],
+                        &mut row_m1[..=query_folded_len],
+                        &mut curr[..=query_folded_len],
+                    )
+                    && dist > 0
+                    && dist <= max_edits
+                {
+                    let score = if dist == 1 { 500 } else { 400 };
+                    let rank = if dist == 1 { 6 } else { 8 };
+                    for p in pack.read_postings_result(offset)? {
+                        record_candidate(
+                            best_by_entry,
+                            p.entry_idx,
+                            CandidateMatch {
+                                score,
+                                kind_rank: rank,
+                                matched: MatchKind::HeadwordTypo(dist as u8),
+                                gloss_preview: None,
+                                entry_summary: None,
+                            },
+                        );
+                    }
+                    continue;
+                }
             }
-            let Some(dist) = bounded_levenshtein(
-                &key_chars,
-                &folded_chars,
-                max_edits,
-                &mut row_m2,
-                &mut row_m1,
-                &mut curr,
-            ) else {
-                continue;
-            };
-            if dist == 0 || dist > max_edits {
-                continue;
-            }
-            let score = if dist == 1 { 500 } else { 400 };
-            let rank = if dist == 1 { 6 } else { 7 };
-            for p in pack.read_postings_result(offset)? {
-                record_candidate(
-                    best_by_entry,
-                    p.entry_idx,
-                    CandidateMatch {
-                        score,
-                        kind_rank: rank,
-                        matched: MatchKind::HeadwordTypo(dist as u8),
-                        gloss_preview: None,
-                        entry_summary: None,
-                    },
-                );
+
+            if run_variant_typos {
+                if !key_chars_loaded {
+                    key_chars.extend(key_str.chars());
+                }
+                for (vc, req_initial) in &variant_targets {
+                    let vlen = vc.len();
+                    if vlen < 4 || key_chars.len().abs_diff(vlen) > 1 {
+                        continue;
+                    }
+                    let Some(dist) = bounded_levenshtein(
+                        &key_chars,
+                        vc,
+                        1,
+                        &mut row_m2[..=vlen],
+                        &mut row_m1[..=vlen],
+                        &mut curr[..=vlen],
+                    ) else {
+                        continue;
+                    };
+                    if dist != 1 {
+                        continue;
+                    }
+                    for p in pack.read_postings_result(offset)? {
+                        if let Some(req) = *req_initial {
+                            let Some(view) = pack.entry_by_index(p.entry_idx) else {
+                                continue;
+                            };
+                            if !matches_required_initial(view.lemma(), Some(req)) {
+                                continue;
+                            }
+                        }
+                        record_candidate(
+                            best_by_entry,
+                            p.entry_idx,
+                            CandidateMatch {
+                                score: 480,
+                                kind_rank: 7,
+                                matched: MatchKind::HeadwordTypo(1),
+                                gloss_preview: None,
+                                entry_summary: None,
+                            },
+                        );
+                    }
+                    break;
+                }
             }
         }
     }
@@ -487,7 +770,7 @@ fn search_forms(
         return Ok(());
     }
     let non_pack = is_non_pack(pack);
-    let (form_score, form_rank) = if non_pack { (920, 1) } else { (550, 5) };
+    let (form_score, form_rank) = if non_pack { (920, 2) } else { (550, 5) };
     if let Some(offset) = pack.fst_form().get(&folded) {
         for p in pack.read_postings_result(offset)? {
             let forms_view = pack.forms_by_index_result(p.entry_idx)?;
@@ -509,6 +792,34 @@ fn search_forms(
         }
     }
     if non_pack {
+        for (variant, req_initial) in old_norse_spelling_variants(raw_query) {
+            if let Some(offset) = pack.fst_form().get(&variant) {
+                for p in pack.read_postings_result(offset)? {
+                    let forms_view = pack.forms_by_index_result(p.entry_idx)?;
+                    let Some(row) = forms_view.forms().rows.get(p.secondary as usize) else {
+                        continue;
+                    };
+                    if let Some(req) = req_initial {
+                        let form_text = pack.string_result(row.form)?;
+                        if !matches_required_initial(&form_text, Some(req)) {
+                            continue;
+                        }
+                    }
+                    let slot = pack.string_result(row.slot)?;
+                    record_candidate(
+                        best_by_entry,
+                        p.entry_idx,
+                        CandidateMatch {
+                            score: 680,
+                            kind_rank: 5,
+                            matched: MatchKind::Form { slot },
+                            gloss_preview: None,
+                            entry_summary: None,
+                        },
+                    );
+                }
+            }
+        }
         for hit in pack.by_compound_form(raw_query) {
             if let crate::model::HitKind::Form { slot, .. } = hit.kind
                 && let Ok(entry_idx) = pack.resolve_lookup_index(&hit.entry.id)
@@ -575,6 +886,17 @@ fn search_glosses(
     let Some(candidates) = intersection else {
         return Ok(false);
     };
+
+    if uses_ranked_gloss_order(pack) {
+        return search_glosses_ranked(
+            pack,
+            raw_query,
+            &raw_tokens,
+            &query_terms,
+            candidates,
+            best_by_entry,
+        );
+    }
 
     let lowered_query = raw_query.to_lowercase();
     let query_word_stem_sets: Vec<BTreeSet<String>> = query_terms
@@ -662,6 +984,410 @@ fn search_glosses(
                 },
             );
         }
+    }
+
+    Ok(gloss_truncated)
+}
+
+#[derive(Debug, Clone)]
+struct RankedGlossCandidate {
+    best_step: u8,
+    best_sense_id: crate::model::StringId,
+    best_gloss: String,
+    best_sense_demoted: bool,
+    poetic_on_primary_match: bool,
+    both_dicts: bool,
+    matched_gloss_len: usize,
+    sense_count: usize,
+    summary: (
+        crate::model::StringId,
+        crate::model::StringId,
+        crate::model::StringId,
+        crate::model::Pos,
+    ),
+}
+
+fn source_flags(
+    pack: &Pack,
+    source_id: crate::model::SourceId,
+    cache: &mut BTreeMap<u32, (bool, bool)>,
+) -> (bool, bool) {
+    if let Some(&flags) = cache.get(&source_id.0) {
+        return flags;
+    }
+    let flags = match pack.source(source_id).ok() {
+        Some(crate::model::SourceRef::Wiktionary(_)) => (true, false),
+        Some(crate::model::SourceRef::Work(w)) => {
+            (false, pack.string(w.work).as_deref() == Some("zoega-1910"))
+        }
+        _ => (false, false),
+    };
+    cache.insert(source_id.0, flags);
+    flags
+}
+
+fn strip_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth_paren += 1;
+                out.push(' ');
+            }
+            ')' => {
+                depth_paren = depth_paren.saturating_sub(1);
+                out.push(' ');
+            }
+            '[' => {
+                depth_bracket += 1;
+                out.push(' ');
+            }
+            ']' => {
+                depth_bracket = depth_bracket.saturating_sub(1);
+                out.push(' ');
+            }
+            _ if depth_paren == 0 && depth_bracket == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_meaning(raw: &str) -> &str {
+    let mut s = raw.trim().trim_end_matches('.').trim();
+    loop {
+        let matched_prefix = ["to ", "a ", "an ", "the "].into_iter().find(|pref| {
+            s.get(..pref.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(pref))
+        });
+        if let Some(pref) = matched_prefix {
+            s = s[pref.len()..].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_trailing_placeholders(tokens: &[String]) -> &[String] {
+    let mut end = tokens.len();
+    while end > 1
+        && matches!(
+            tokens[end - 1].as_str(),
+            "someone" | "something" | "oneself" | "one"
+        )
+    {
+        end -= 1;
+    }
+    &tokens[..end]
+}
+
+fn contains_token_phrase(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|win| {
+        win.iter().zip(needle.iter()).all(|(h, n)| {
+            english_singular_candidates(h)
+                .iter()
+                .any(|hs| english_singular_candidates(n).contains(hs))
+        })
+    })
+}
+
+fn has_poetic_marker(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("poet.") || low.contains("(poet") || low.contains("poetic")
+}
+
+fn is_stemmed_exact_tokens(tokens: &[String], query_stem_sets: &[BTreeSet<String>]) -> bool {
+    if tokens.len() != query_stem_sets.len() || tokens.is_empty() {
+        return false;
+    }
+    tokens
+        .iter()
+        .zip(query_stem_sets.iter())
+        .all(|(tok, qset)| {
+            english_singular_candidates(tok)
+                .iter()
+                .any(|cand| qset.contains(cand))
+        })
+}
+
+fn search_glosses_ranked(
+    pack: &Pack,
+    raw_query: &str,
+    raw_tokens: &[String],
+    query_terms: &[String],
+    candidates: BTreeSet<(u32, u32)>,
+    best_by_entry: &mut BTreeMap<u32, CandidateMatch>,
+) -> Result<bool, PackError> {
+    let cleaned_q = clean_meaning(raw_query);
+    let stripped_q_tokens = {
+        let toks = tokenize_gloss_words(cleaned_q);
+        if toks.is_empty() {
+            raw_tokens.to_vec()
+        } else {
+            toks
+        }
+    };
+    let raw_stem_sets: Vec<BTreeSet<String>> = raw_tokens
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+    let stripped_stem_sets: Vec<BTreeSet<String>> = stripped_q_tokens
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+    let term_stem_sets: Vec<BTreeSet<String>> = query_terms
+        .iter()
+        .map(|t| english_singular_candidates(t).into_iter().collect())
+        .collect();
+    let is_multi_word_query = query_terms.len() >= 2;
+    let is_companion = is_companion_pack(pack);
+
+    let mut source_cache: BTreeMap<u32, (bool, bool)> = BTreeMap::new();
+    let mut ranked: BTreeMap<u32, RankedGlossCandidate> = BTreeMap::new();
+    let mut gloss_truncated = false;
+    let mut cached_entry: Option<(u32, crate::model::EntryRecord, bool, Option<usize>)> = None;
+
+    for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
+        if checked >= MAX_GLOSS_CANDIDATES {
+            gloss_truncated = true;
+            break;
+        }
+        let (record, both_dicts, first_zoega_idx) = match &cached_entry {
+            Some((id, rec, both, fz)) if *id == entry_idx => (rec, *both, *fz),
+            _ => {
+                let rec = pack.entry_record_by_index_result(entry_idx)?;
+                let mut has_wikt = false;
+                let mut has_zoega = false;
+                for &sid in &rec.sources {
+                    let (w, z) = source_flags(pack, sid, &mut source_cache);
+                    has_wikt |= w;
+                    has_zoega |= z;
+                }
+                let mut fz = None;
+                for (si, s) in rec.senses.iter().enumerate() {
+                    for g in &s.glosses {
+                        let (w, z) = source_flags(pack, g.source, &mut source_cache);
+                        has_wikt |= w;
+                        if z {
+                            has_zoega = true;
+                            if fz.is_none() {
+                                fz = Some(si);
+                            }
+                        }
+                    }
+                }
+                let inserted = cached_entry.insert((entry_idx, rec, has_wikt && has_zoega, fz));
+                (&inserted.1, inserted.2, inserted.3)
+            }
+        };
+
+        let Some(sense) = record.senses.get(sense_idx as usize) else {
+            continue;
+        };
+
+        let mut sense_has_poetic_tag = false;
+        let mut sense_has_demote_tag = false;
+        for &tid in &sense.tags {
+            if let Ok(tag) = pack.string_result(tid) {
+                match tag.as_str() {
+                    "poetic" => sense_has_poetic_tag = true,
+                    "alt-of" | "form-of" | "alternative" | "reconstruction" => {
+                        sense_has_demote_tag = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let is_first_zoega = first_zoega_idx == Some(sense_idx as usize);
+
+        let mut best_step_for_sense = 0u8;
+        let mut best_gloss_for_sense = String::new();
+        let mut primary_match_poetic = false;
+        for gloss in &sense.glosses {
+            let full_gloss = pack.string_result(gloss.text)?;
+            let trimmed_gloss = full_gloss.trim();
+            let gloss_word_stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
+                .into_iter()
+                .flat_map(|w| english_singular_candidates(&w))
+                .collect();
+            if !term_stem_sets
+                .iter()
+                .all(|req| !req.is_disjoint(&gloss_word_stems))
+            {
+                continue;
+            }
+
+            let (_, is_zoega_gloss) = source_flags(pack, gloss.source, &mut source_cache);
+            let outside = strip_brackets(trimmed_gloss);
+            let mut meanings: Vec<&str> = Vec::new();
+            let mut english_rest_stems: BTreeSet<String> = BTreeSet::new();
+            for semi_clause in outside.split(';') {
+                let sc = semi_clause.trim();
+                if sc.is_empty() {
+                    continue;
+                }
+                if is_zoega_gloss && looks_like_norse_example(sc) {
+                    continue;
+                }
+                for sub in sc.split(',') {
+                    let sub_t = sub.trim();
+                    if sub_t.is_empty() {
+                        continue;
+                    }
+                    if is_zoega_gloss && looks_like_norse_example(sub_t) {
+                        continue;
+                    }
+                    let cleaned = clean_meaning(sub_t);
+                    if !cleaned.is_empty() {
+                        meanings.push(cleaned);
+                    }
+                    for w in tokenize_gloss_words(sub_t) {
+                        english_rest_stems.extend(english_singular_candidates(&w));
+                    }
+                }
+            }
+
+            let mut step = 1u8;
+            let mut exact_hit_here = false;
+            for (mi, mn) in meanings.iter().enumerate() {
+                let mn_toks = tokenize_gloss_words(mn);
+                let mn_core = strip_trailing_placeholders(&mn_toks);
+                let is_exact = is_stemmed_exact_tokens(&mn_toks, &stripped_stem_sets)
+                    || is_stemmed_exact_tokens(&mn_toks, &raw_stem_sets)
+                    || is_stemmed_exact_tokens(mn_core, &stripped_stem_sets);
+                if is_exact {
+                    exact_hit_here = true;
+                    if (sense_idx == 0 || is_first_zoega) && mi == 0 {
+                        step = step.max(5);
+                    } else if (sense_idx <= 2 || is_first_zoega) && mi <= 3 {
+                        step = step.max(4);
+                    } else {
+                        step = step.max(3);
+                    }
+                } else {
+                    let mn_stems: BTreeSet<String> = mn_toks
+                        .iter()
+                        .flat_map(|w| english_singular_candidates(w))
+                        .collect();
+                    if term_stem_sets.iter().all(|req| !req.is_disjoint(&mn_stems)) {
+                        let short_enough = mn_toks.len() <= query_terms.len() + 4;
+                        let phrase_ok = !is_multi_word_query
+                            || contains_token_phrase(&mn_toks, &stripped_q_tokens);
+                        if short_enough && phrase_ok {
+                            step = step.max(3);
+                        } else {
+                            step = step.max(2);
+                        }
+                    }
+                }
+            }
+            if step < 2
+                && term_stem_sets
+                    .iter()
+                    .all(|req| !req.is_disjoint(&english_rest_stems))
+            {
+                step = 2;
+            }
+            if (sense_has_poetic_tag || has_poetic_marker(trimmed_gloss))
+                && (sense_idx == 0 || exact_hit_here)
+            {
+                primary_match_poetic = true;
+            }
+
+            if step > best_step_for_sense {
+                best_step_for_sense = step;
+                best_gloss_for_sense = trimmed_gloss.to_owned();
+            }
+        }
+
+        if best_step_for_sense == 0 {
+            continue;
+        }
+        let sense_demoted = sense_has_poetic_tag || sense_has_demote_tag || primary_match_poetic;
+
+        match ranked.get_mut(&entry_idx) {
+            None => {
+                ranked.insert(
+                    entry_idx,
+                    RankedGlossCandidate {
+                        best_step: best_step_for_sense,
+                        best_sense_id: sense.id,
+                        matched_gloss_len: best_gloss_for_sense.len(),
+                        best_gloss: best_gloss_for_sense,
+                        best_sense_demoted: sense_demoted,
+                        poetic_on_primary_match: primary_match_poetic,
+                        both_dicts,
+                        sense_count: record.senses.len(),
+                        summary: (record.id, record.lang, record.lemma, record.pos),
+                    },
+                );
+            }
+            Some(existing) => {
+                existing.poetic_on_primary_match |= primary_match_poetic;
+                if best_step_for_sense > existing.best_step
+                    || (best_step_for_sense == existing.best_step
+                        && existing.best_sense_demoted
+                        && !sense_demoted)
+                {
+                    existing.best_step = best_step_for_sense;
+                    existing.best_sense_id = sense.id;
+                    existing.matched_gloss_len = best_gloss_for_sense.len();
+                    existing.best_gloss = best_gloss_for_sense;
+                    existing.best_sense_demoted = sense_demoted;
+                }
+            }
+        }
+    }
+
+    for (entry_idx, cand) in ranked {
+        let base = match cand.best_step {
+            5 => 820u32,
+            4 => 720,
+            3 => 560,
+            2 => 420,
+            _ => 150,
+        };
+        let encoded_size = pack
+            .entry_size_signal(entry_idx)
+            .saturating_add((cand.sense_count as u32).saturating_mul(20))
+            .saturating_add(cand.matched_gloss_len as u32);
+        let size_bucket = (encoded_size / 2).isqrt().min(35);
+        let sub = if is_companion {
+            (size_bucket / 2).min(19)
+        } else {
+            let demoted = cand.best_sense_demoted || cand.poetic_on_primary_match;
+            match (cand.both_dicts, demoted) {
+                (true, false) => 60 + size_bucket,
+                (true, true) => 50 + (size_bucket / 4).min(9),
+                (false, false) => 28 + (size_bucket * 21 / 35).min(21),
+                (false, true) => 20 + (size_bucket / 5).min(7),
+            }
+        };
+        let kind_rank = match cand.best_step {
+            5 => 2,
+            4 => 3,
+            3 => 4,
+            2 => 6,
+            _ => 9,
+        };
+        let sense_id = pack.string_result(cand.best_sense_id)?;
+        record_candidate(
+            best_by_entry,
+            entry_idx,
+            CandidateMatch {
+                score: base + sub,
+                kind_rank,
+                matched: MatchKind::Gloss { sense: sense_id },
+                gloss_preview: Some(cand.best_gloss),
+                entry_summary: Some(cand.summary),
+            },
+        );
     }
 
     Ok(gloss_truncated)
@@ -762,7 +1488,14 @@ fn looks_like_norse_example(clause: &str) -> bool {
                 | "er"
                 | "ek"
                 | "hann"
+                | "hón"
+                | "hon"
+                | "þeir"
+                | "þat"
+                | "því"
                 | "eru"
+                | "var"
+                | "váru"
                 | "eigi"
                 | "vera"
                 | "til"
@@ -770,6 +1503,35 @@ fn looks_like_norse_example(clause: &str) -> bool {
                 | "um"
                 | "fyrir"
                 | "eptir"
+                | "með"
+                | "við"
+                | "hjá"
+                | "frá"
+                | "undir"
+                | "yfir"
+                | "inn"
+                | "út"
+                | "svá"
+                | "sem"
+                | "ef"
+                | "en"
+                | "at"
+                | "í"
+                | "á"
+                | "ór"
+                | "úr"
+                | "nú"
+                | "þar"
+                | "þá"
+                | "skal"
+                | "skulu"
+                | "mun"
+                | "hefir"
+                | "hafa"
+                | "segir"
+                | "sagði"
+                | "kómu"
+                | "kom"
         )
     })
 }
