@@ -24,6 +24,7 @@ use wurda_morphology::{
 };
 
 use crate::build_manifest_pack;
+use crate::clark_hall::{CLARK_HALL_WORK_ID, ClarkHallError, ClarkHallSource, merge_clark_hall};
 use crate::curated::{
     BuildMode, CuratedError, CuratedFile, ReviewersFile, WorksFile,
     apply_curated_on_import_with_scratch, load_curated_dir,
@@ -50,7 +51,7 @@ use crate::resolutions::{ResolutionsFile, RunicSpellingOverrides};
 use crate::text_source::{attest_forms, read_tei_words, text_report};
 use crate::zoega::{
     ZoegaError, ZoegaFormPointer, ZoegaSource, assign_zoega_compound_tables,
-    has_compound_last_part_source, is_zoega_only, madr_compound_overrides,
+    has_compound_last_part_source, is_dictionary_only, madr_compound_overrides,
     merge_zoega_with_pointers,
 };
 
@@ -97,6 +98,9 @@ pub enum BuildError {
     Export(#[from] ExportError),
 
     /// Zoëga dictionary verification, parsing, or ID assignment error.
+    #[error("Clark Hall error: {0}")]
+    ClarkHall(#[from] ClarkHallError),
+    /// Zoëga source verification or import error.
     #[error("Zoega error: {0}")]
     Zoega(#[from] ZoegaError),
 
@@ -338,6 +342,8 @@ fn disambiguate_duplicate_import_keys(imported: &mut [ImportedEntry]) {
 pub struct BuildExtraOptions<'a> {
     /// Optional Zoëga (1910) JSON dictionary source merged after Wiktionary import.
     pub zoega: Option<ZoegaSource<'a>>,
+    /// Optional text of Clark Hall's Old English dictionary (1916), merged after Wiktionary import.
+    pub clark_hall: Option<ClarkHallSource<'a>>,
     /// Optional verified sibling-language `.wpk` pack for resolving cross-language etymology
     /// links and populating reverse `CrossLinks` (section 20).
     pub cross_pack: Option<&'a Path>,
@@ -389,6 +395,8 @@ pub fn run_build_with_options(
             req.language
         ))
     })?;
+
+    let max_pack_bytes = config.release.max_pack_bytes.unwrap_or(max_pack_bytes);
 
     // Check pinned filename before opening.
     let actual_name = req.extract_path.file_name().and_then(|n| n.to_str());
@@ -578,6 +586,28 @@ pub fn run_build_with_options(
         } else {
             (None, Vec::new())
         };
+
+    let clark_hall_stats = match extra.clark_hall {
+        Some(source) => {
+            for entry in &entries {
+                working_id_map.ensure_reserved_id(
+                    &entry.id,
+                    &entry.lemma,
+                    &format!("{:?}", entry.pos).to_ascii_lowercase(),
+                    req.build_date,
+                );
+            }
+            Some(merge_clark_hall(
+                source,
+                req.language,
+                req.build_date,
+                &mut entries,
+                &mut spellings_by_id,
+                &mut working_id_map,
+            )?)
+        }
+        None => None,
+    };
 
     let present_ids: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let mut report = BuildReport {
@@ -1020,6 +1050,11 @@ pub fn run_build_with_options(
             .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
         write_atomic(&req.output_dir.join("zoega-report.json"), &zbytes)?;
     }
+    if let Some(stats) = &clark_hall_stats {
+        let bytes = serde_json::to_vec_pretty(stats)
+            .map_err(|e| BuildError::InvalidRequest(e.to_string()))?;
+        write_atomic(&req.output_dir.join("clark-hall-report.json"), &bytes)?;
+    }
     let report_json_path = req.output_dir.join("report.json");
     let report_md_path = req.output_dir.join("report.md");
     write_atomic(
@@ -1060,6 +1095,15 @@ pub fn run_build_with_options(
             attribution: "Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain). Page scans by Sean Crist for the Germanic Lexicon Project (https://germanic-lexicon-project.org/texts/oi_zoega_about.html); digital text via Northvegr, Tim Stridmann (https://norroen.info/dct/zoega/), and old-icelandic-zoega 1.2.5 (https://github.com/stscoundrel/old-icelandic-zoega). No licence is stated for the digital text.".to_owned(),
         });
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; Geir T. Zoëga, A Concise Dictionary of Old Icelandic (Oxford: Clarendon Press, 1910, public domain; scans by Sean Crist for the Germanic Lexicon Project; digital text via Northvegr, Tim Stridmann, and old-icelandic-zoega 1.2.5; no licence stated for the digital text); Wurda contributors"
+    } else if clark_hall_stats.is_some() {
+        pack_sources.push(PackSource {
+            id: CLARK_HALL_WORK_ID.to_owned(),
+            name: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916)".to_owned(),
+            licence: "Public Domain (text)".to_owned(),
+            url: "https://www.gutenberg.org/ebooks/31543".to_owned(),
+            attribution: "J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text".to_owned(),
+        });
+        "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022), CC BY-SA 4.0; J. R. Clark Hall, A Concise Anglo-Saxon Dictionary (2nd ed., 1916), public domain text; Wurda contributors"
     } else {
         "English Wiktionary contributors via kaikki.org (wiktextract; Tatu Ylonen, LREC 2022) and Wurda contributors, CC BY-SA 4.0"
     };
@@ -1728,7 +1772,7 @@ fn rebuild_expected_wiktionary_tables(
     let mut out = BTreeMap::new();
     let mut scratch_report = BuildReport::default();
     for entry in entries {
-        if is_zoega_only(entry) {
+        if is_dictionary_only(entry) {
             continue;
         }
         if let Some(cls) = &entry.class
@@ -1938,10 +1982,15 @@ fn generate_and_compare_forms(
             .unwrap_or(&[]);
         let has_any_wikt = !entry.wiktionary_forms.is_empty() || !extra_slice.is_empty();
 
+        // The table of a compound comes from its last part when it is asked for.
+        if has_compound_last_part_source(entry) {
+            continue;
+        }
+
         // When Wiktionary leads and an entry has Wiktionary forms but no Morphology class,
         // store Wiktionary's forms directly with FormOrigin::Wiktionary.
         let Some(class_fact) = &entry.class else {
-            if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+            if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
                 let wik_map =
                     collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
                 if !wik_map.is_empty() {
@@ -1974,7 +2023,7 @@ fn generate_and_compare_forms(
         };
 
         let mut wik_map_opt: Option<BTreeMap<String, Vec<String>>> = None;
-        if wik_ctx.enabled && has_any_wikt && !is_zoega_only(entry) {
+        if wik_ctx.enabled && has_any_wikt && !is_dictionary_only(entry) {
             let wm = collect_ordered_wiktionary_forms(entry, extra_slice, suffix_rules, report);
             if !wm.is_empty() {
                 wik_map_opt = Some(wm);
@@ -2066,7 +2115,7 @@ fn generate_and_compare_forms(
                 continue;
             }
         };
-        if is_zoega_only(entry)
+        if is_dictionary_only(entry)
             && morph_overrides.is_empty()
             && class_id == "noun.c1.m"
             && let Some(comp_ovs) = madr_compound_overrides(&entry.lemma)
@@ -2104,7 +2153,7 @@ fn generate_and_compare_forms(
         };
         match morphology.generate(&req) {
             Ok(paradigm) => {
-                if is_zoega_only(entry) {
+                if is_dictionary_only(entry) {
                     // Zoëga-only entries keep their verified class/stems/overrides and generate
                     // forms on demand so the full pack stays within the 5,000,000 B budget.
                     continue;
@@ -2759,6 +2808,13 @@ fn build_entry_meta_section(entries: &[EntryInput]) -> EntryMetaSection {
     EntryMetaSection { records }
 }
 
+/// How rendered spellings become rune keys, from the language's build configuration.
+#[derive(Clone, Copy)]
+struct RuneKeyRules<'a> {
+    shared_family: Option<&'a str>,
+    default_only: bool,
+}
+
 #[allow(clippy::type_complexity)]
 fn spell_entries_and_forms(
     entries: &mut [EntryInput],
@@ -2775,7 +2831,10 @@ fn spell_entries_and_forms(
     BuildError,
 > {
     let pairings = config.pairings.as_slice();
-    let shared_family = config.shared_rune_key_family.as_deref();
+    let rune_keys = RuneKeyRules {
+        shared_family: config.shared_rune_key_family.as_deref(),
+        default_only: config.default_rune_keys_only,
+    };
     let replacements = &config.spelling_replacements;
     let mut orthography_majors = BTreeMap::new();
     for pairing_id in pairings {
@@ -2837,13 +2896,9 @@ fn spell_entries_and_forms(
             let res = if let Some(cached) = lemma_cache.get(&key) {
                 cached.clone()
             } else {
-                let computed = compute_rune_keys_traced(
-                    alphabet,
-                    lemma_spelling_input,
-                    pairing_id,
-                    shared_family,
-                )
-                .map_err(|e| e.to_string());
+                let computed =
+                    compute_rune_keys_traced(alphabet, lemma_spelling_input, pairing_id, rune_keys)
+                        .map_err(|e| e.to_string());
                 lemma_cache.insert(key, computed.clone());
                 computed
             };
@@ -2877,13 +2932,9 @@ fn spell_entries_and_forms(
                 let res = if let Some(cached) = form_cache.get(&key) {
                     cached.clone()
                 } else {
-                    let computed = compute_rune_keys_untraced(
-                        alphabet,
-                        spelling_input,
-                        pairing_id,
-                        shared_family,
-                    )
-                    .map_err(|e| e.to_string());
+                    let computed =
+                        compute_rune_keys_untraced(alphabet, spelling_input, pairing_id, rune_keys)
+                            .map_err(|e| e.to_string());
                     form_cache.insert(key, computed.clone());
                     computed
                 };
@@ -2928,17 +2979,17 @@ fn compute_rune_keys_traced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<(Vec<String>, EntrySpellingInfo), AlphabetError> {
     let rendering = alphabet.write(&WriteRequest {
         text,
         pairing: pairing_id,
         separator: None,
         direction: None,
-        max_alternatives: 4,
+        max_alternatives: if rune_keys.default_only { 0 } else { 4 },
         trace: true,
     })?;
-    let keys = collect_rune_keys_from_rendering(&rendering, shared_family);
+    let keys = collect_rune_keys_from_rendering(&rendering, rune_keys.shared_family);
     let mut fired_rules = Vec::new();
     let mut seen_rules = BTreeSet::new();
     for step in &rendering.trace {
@@ -2958,10 +3009,17 @@ fn compute_rune_keys_untraced(
     alphabet: &Alphabet,
     text: &str,
     pairing_id: &str,
-    shared_family: Option<&str>,
+    rune_keys: RuneKeyRules<'_>,
 ) -> Result<Vec<String>, AlphabetError> {
-    let rendering = alphabet.write(&WriteRequest::new(text, pairing_id))?;
-    Ok(collect_rune_keys_from_rendering(&rendering, shared_family))
+    let mut request = WriteRequest::new(text, pairing_id);
+    if rune_keys.default_only {
+        request.max_alternatives = 0;
+    }
+    let rendering = alphabet.write(&request)?;
+    Ok(collect_rune_keys_from_rendering(
+        &rendering,
+        rune_keys.shared_family,
+    ))
 }
 
 fn collect_rune_keys_from_rendering(

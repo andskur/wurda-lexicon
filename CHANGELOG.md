@@ -5,6 +5,18 @@ All notable changes to `wurda-lexicon` and `wurda-lexicon-builder` are documente
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - Unreleased
+
+### Added
+
+- Old English import: a table reader that works by cell position, `max_pack_bytes` per language and `default_rune_keys_only`.
+- Clark Hall's dictionary (1916) as a second source for Old English, with `--clark-hall <PATH>`. Its spellings are aligned with Wiktionary's (`ċ`, `ġ`, `sċ`, `þ`), and its cross references become search spellings.
+
+### Changed
+
+- Inflected forms rank above meanings in a search for Old English (`ang`) too.
+- `Pack::resolve_compound_forms` leaves out the participle prefix `ġe-` of the simple verb when the compound has another prefix.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

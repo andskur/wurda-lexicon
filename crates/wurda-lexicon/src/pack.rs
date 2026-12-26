@@ -817,13 +817,30 @@ impl Pack {
             return Ok(None);
         }
 
-        let mut rows = Vec::with_capacity(base_forms.forms().rows.len());
+        // Old English: the participle prefix `ġe-` of a simple verb (`ġebacen`) does not stand
+        // after another prefix (`ābacen`).
+        let participle_prefix = "ġe";
+        let base_has_prefix = base.lemma().starts_with(participle_prefix);
+        let mut rows: Vec<CompoundFormRow> = Vec::with_capacity(base_forms.forms().rows.len());
         for row in &base_forms.forms().rows {
             let slot = self.string_result(row.slot)?;
-            let base_form = self.string_result(row.form)?;
+            let stored = self.string_result(row.form)?;
+            let mut base_form: &str = &stored;
+            if !base_has_prefix
+                && slot.contains("VerbForm=Part")
+                && let Some(short) = stored.strip_prefix(participle_prefix)
+            {
+                base_form = short;
+                let taken = |r: &CompoundFormRow| {
+                    r.slot == slot && r.form.strip_prefix(prefix) == Some(short)
+                };
+                if rows.iter().any(taken) {
+                    continue;
+                }
+            }
             let mut form = String::with_capacity(prefix.len() + base_form.len());
             form.push_str(prefix);
-            form.push_str(&base_form);
+            form.push_str(base_form);
             let base_rune_keys = row
                 .rune_keys
                 .iter()

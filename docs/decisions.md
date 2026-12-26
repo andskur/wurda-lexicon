@@ -372,3 +372,19 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
   - The text is read from the TEI edition of Project Wulfila: running words and verse numbers of the Bible books only. A word is left out when any letter of it is inside `<add>`, `<del>` or `<unclear>`. The setting `cleared_for_release = false` stops a release build until the project has agreed.
 - **Reason:** A new language needs a config file, not a new check for its code. The word `iudaius` is found under `judaius` without a second entry that has no meaning of its own.
 - **Spec section:** `docs/spec.md` (Pack format, Builder config)
+
+## 2026-12-25: Old English from Wiktionary and Clark Hall
+
+- **Question:** How the Old English tables are read, how a second dictionary joins the pack, and which of its words get a table.
+- **Options:** Forms from the rules of Morphology vs the tables of Wiktionary; one entry per dictionary vs one entry per word; tables for every word of Clark Hall vs only where the class is safe.
+- **Choice:**
+  - `table_reader = "old-english"` reads a cell by its position. The tables of Wiktionary lead, and all their forms are stored. Morphology is checked against them and its differences are listed in the report.
+  - `--clark-hall <PATH>` reads J. R. Clark Hall, *A Concise Anglo-Saxon Dictionary* (second edition, 1916, public domain), from the text of Project Gutenberg no. 31543, checked by its SHA-256. The words of Project Gutenberg around the dictionary are not used.
+  - Clark Hall writes `ð` for `þ` and has no dots on `c` and `g`. A word that Wiktionary has takes its spelling from there. Other words are respelled from known parts and endings (`-līċ`, `-iġ`, `sċ-`, `ġe-`); where nothing says that a `c` or `g` is soft it stays plain.
+  - A word joins a Wiktionary entry when spelling, part of speech and gender agree. If several entries fit, the meanings decide: words that both have, or one whole phrase ("to be"). If they don't, the word stays apart and is counted in the report.
+  - Its 10,934 cross references become search spellings (section `21`), not entries.
+  - A Wiktionary page in runes ("Runic spelling of wylf") and a page that only writes `ð` for `þ` are search spellings too, also when the page has its own table.
+  - A Clark Hall word gets a table in two cases: its last part is a word with a Wiktionary table and the same part of speech and gender (`ābacan` like `bacan`), or its ending fixes the class (`-nes`, `-ung`, `-a`, `-end`, `-ian`). Both kinds are marked in the source of the entry and labelled reconstructed. All other words have no table.
+  - `max_pack_bytes` sets the limit per language: 7,000,000 for Old English, 5,000,000 without the setting.
+- **Reason:** The rule for last parts was tested on 4,229 compounds that have their own Wiktionary table: 4,056 have the class of their last part, and 74,271 of 75,256 cells in those tables are the same (98.7%).
+- **Spec section:** `docs/spec.md` (Pack format, Builder config)
