@@ -1237,6 +1237,44 @@ fn best_by_meaning(
     scored.first().map(|(_, i)| *i)
 }
 
+/// The one candidate that shares a whole phrase of the gloss, for meanings that have only common
+/// words ("to be"). `None` if there are several.
+fn only_same_phrase(candidates: &[usize], gloss: &str, entries: &[EntryInput]) -> Option<usize> {
+    let phrases = gloss_phrases(gloss);
+    let mut same = candidates.iter().copied().filter(|&i| {
+        entries[i].senses.iter().any(|s| {
+            s.glosses
+                .iter()
+                .any(|g| !gloss_phrases(&g.text).is_disjoint(&phrases))
+        })
+    });
+    same.next().filter(|_| same.next().is_none())
+}
+
+/// The phrases between commas, semicolons and full stops, without what stands in brackets.
+fn gloss_phrases(text: &str) -> BTreeSet<String> {
+    let mut depth = 0usize;
+    let plain: String = text
+        .chars()
+        .filter(|c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect();
+    plain
+        .split([',', ';', '.'])
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 fn gender_name(gender: Gender) -> &'static str {
     match gender {
         Gender::Masc => "masculine",
@@ -1371,7 +1409,8 @@ fn merge_text(
                 let choice = match fitting.as_slice() {
                     [] => None,
                     [one] => Some(*one),
-                    many => best_by_meaning(many, &meaning, &meanings).or(Some(many[0])),
+                    many => best_by_meaning(many, &meaning, &meanings)
+                        .or_else(|| only_same_phrase(many, &word.gloss, entries)),
                 };
                 // The same spelling and meaning under another part of speech or gender.
                 let choice = choice.or_else(|| {
@@ -1698,6 +1737,15 @@ mod tests {
             (adjective.head.as_str(), adjective.pos),
             ("orsorglīc", Pos::Adj)
         );
+    }
+
+    #[test]
+    fn whole_phrases_decide_where_words_are_too_common() {
+        let clark_hall = gloss_phrases("(pres. 1 sg. eom; 3 is) to be; happen. v. also bēon");
+        assert!(!clark_hall.is_disjoint(&gloss_phrases("to be, exist")));
+        assert!(clark_hall.is_disjoint(&gloss_phrases("to consume or feast")));
+        // Two words `secg`: the sea is neither the warrior nor the sedge.
+        assert!(gloss_phrases("ocean").is_disjoint(&gloss_phrases("man, warrior, hero")));
     }
 
     #[test]

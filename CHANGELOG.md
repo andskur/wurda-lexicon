@@ -5,21 +5,30 @@ All notable changes to `wurda-lexicon` and `wurda-lexicon-builder` are documente
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - Unreleased
 
 ### Added
 
-- Old Frisian (`ofs`): Wiktionary table reader `old-frisian` in `wurda-lexicon-builder`.
+- Old Frisian (`ofs`): Wiktionary table reader `old-frisian` in `wurda-lexicon-builder`. Inflected forms rank above meanings in a search.
 - `word_lists` in the language config: reviewed JSON Lines lists that join entries or add new ones.
 - `wiktionary_spellings` in the language config: the alternative forms of Wiktionary become search spellings.
-- Old English import: a table reader that works by cell position, `max_pack_bytes` per language and `default_rune_keys_only`.
-- Clark Hall's dictionary (1916) as a second source for Old English, with `--clark-hall <PATH>`. Its spellings are aligned with Wiktionary's (`ċ`, `ġ`, `sċ`, `þ`), and its cross references become search spellings.
 
 ### Changed
 
 - Search ranks meanings in another language than English below English ones and names the language in the preview.
 - Newly built packs rank a search spelling just below an exact headword.
 - `config.schema.json` covers all language settings that the builder reads.
+
+## [0.7.0] - Unreleased
+
+### Added
+
+- Old English import: a table reader that works by cell position, `max_pack_bytes` per language and `default_rune_keys_only`.
+- Clark Hall's dictionary (1916) as a second source for Old English, with `--clark-hall <PATH>`. Its spellings are aligned with Wiktionary's (`ċ`, `ġ`, `sċ`, `þ`), and its cross references become search spellings.
+
+### Changed
+
+- Inflected forms rank above meanings in a search for Old English (`ang`) too.
 - `Pack::resolve_compound_forms` leaves out the participle prefix `ġe-` of the simple verb when the compound has another prefix.
 
 ## [0.5.0] - 2026-12-26
@@ -41,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Breaking: `lemma_slug_for_lang` is removed. Use `lemma_slug_with_replacements` with the `slug_replacements` of the language.
 - Breaking: a build with this version needs the settings above in the language's file, so `wurda-lexicon-data` must be updated together with it. Version `0.4.0` can't read the new files.
-- The languages whose inflected forms rank above meanings in a search are a list in the reader (`non`, `got`, `ang` and `ofs`). Results for published packs stay the same.
+- The languages whose inflected forms rank above meanings in a search are a list in the reader (`non` and `got`). Results for published packs stay the same.
 
 - Updated `wurda-alphabet` dependency to `0.3.0` and `wurda-morphology` dependency to `0.4.0`.
 - The checks for Old Norse by language code are settings in `config/<lang>.toml`.
