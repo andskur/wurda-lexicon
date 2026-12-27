@@ -416,6 +416,7 @@ fail_on_unexplained_form_differences = false
         },
         MAX_PACK_BYTES,
         &BuildExtraOptions {
+            clark_hall: None,
             zoega: None,
             cross_pack: Some(&cross_pack),
             text: with_text.then_some(text.as_path()),

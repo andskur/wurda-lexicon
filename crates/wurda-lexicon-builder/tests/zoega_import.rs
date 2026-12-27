@@ -923,6 +923,7 @@ fn zoega_two_pass_preview_build_reconciles_ids_and_is_byte_identical() {
                 sha256: &zoega_sha,
             }),
             cross_pack: None,
+            clark_hall: None,
         },
     )
     .expect("pass 1 preview build");
@@ -956,6 +957,7 @@ fn zoega_two_pass_preview_build_reconciles_ids_and_is_byte_identical() {
                 path: &zoega_path,
                 sha256: &zoega_sha,
             }),
+            clark_hall: None,
             cross_pack: None,
         },
     )
