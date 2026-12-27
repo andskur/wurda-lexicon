@@ -113,6 +113,9 @@
           "etymon_templates": {
             "type": "boolean"
           },
+          "link_homographs": {
+            "type": "boolean"
+          },
           "default_rune_keys_only": {
             "type": "boolean"
           },
@@ -133,11 +136,12 @@
           "text": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "edition", "url", "attribution", "sha256", "books", "max_verses", "cleared_for_release"],
+            "required": ["name", "edition", "url", "licence", "attribution", "sha256", "books", "max_verses", "cleared_for_release"],
             "properties": {
               "name": { "type": "string", "minLength": 1 },
               "edition": { "type": "string", "minLength": 1 },
               "url": { "type": "string", "minLength": 1 },
+              "licence": { "type": "string", "minLength": 1 },
               "attribution": { "type": "string", "minLength": 1 },
               "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
               "books": {

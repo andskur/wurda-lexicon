@@ -107,7 +107,7 @@ impl<'a> SearchQuery<'a> {
 /// Classification of how a [`SearchHit`] matched the query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchKind {
-    /// Exact match against the folded headword lemma (`score = 1000`).
+    /// Exact match against the folded headword lemma (`score = 1000`, or `950` for a further spelling in Old Frisian).
     Headword,
     /// Match against a folded headword lemma through a language spelling variant.
     HeadwordVariant,
@@ -494,6 +494,7 @@ fn search_headwords(
         Vec::new()
     };
 
+    let demote_secondary = uses_further_spelling_and_ancestor_ranking(pack);
     let mut had_exact_headword = false;
     if let Some(offset) = pack.fst_lemma().get(&folded) {
         for p in pack.read_postings_result(offset)? {
@@ -502,8 +503,12 @@ fn search_headwords(
                 best_by_entry,
                 p.entry_idx,
                 CandidateMatch {
-                    // A further spelling of the headword ranks just below the headword.
-                    score: if p.secondary == 0 { 1000 } else { 950 },
+                    // A further spelling of the headword ranks just below the headword in Old Frisian.
+                    score: if demote_secondary && p.secondary != 0 {
+                        950
+                    } else {
+                        1000
+                    },
                     kind_rank: 0,
                     matched: MatchKind::Headword,
                     gloss_preview: None,
@@ -751,6 +756,17 @@ fn search_headwords(
     Ok(prefix_truncated || typo_truncated)
 }
 
+/// Languages whose further spellings rank below exact headwords (`950` vs `1000`) and whose
+/// quoted ancestor meanings get a small gloss boost (`620`/`610` vs `600`).
+const FURTHER_SPELLING_AND_ANCESTOR_LANGUAGES: &[&str] = &["ofs"];
+
+fn uses_further_spelling_and_ancestor_ranking(pack: &Pack) -> bool {
+    pack.meta()
+        .languages
+        .iter()
+        .any(|lang| FURTHER_SPELLING_AND_ANCESTOR_LANGUAGES.contains(&lang.as_str()))
+}
+
 /// Languages whose inflected forms rank above gloss matches. The list decides, not a property of the
 /// pack, so that published packs of other languages keep their order.
 const FORMS_RANK_FIRST: &[&str] = &["non", "got", "ang", "ofs"];
@@ -912,6 +928,7 @@ fn search_glosses(
         .map(|t| english_singular_candidates(t).into_iter().collect())
         .collect();
 
+    let rank_ancestor = uses_further_spelling_and_ancestor_ranking(pack);
     let mut gloss_truncated = false;
     let mut cached_entry: Option<(u32, crate::model::EntryRecord)> = None;
     for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
@@ -977,11 +994,15 @@ fn search_glosses(
                     && !zoega_english_part_matches(trimmed_gloss, &query_word_stem_sets)
                 {
                     (200, 9)
-                } else if let Some(at) = ancestor_meaning(trimmed_gloss).and_then(|meaning| {
-                    meaning
-                        .split([';', ','])
-                        .position(|part| is_stemmed_exact_gloss(part, &raw_query_stem_sets))
-                }) {
+                } else if let Some(at) = rank_ancestor
+                    .then(|| ancestor_meaning(trimmed_gloss))
+                    .flatten()
+                    .and_then(|meaning| {
+                        meaning
+                            .split([';', ','])
+                            .position(|part| is_stemmed_exact_gloss(part, &raw_query_stem_sets))
+                    })
+                {
                     if at == 0 { (620, 4) } else { (610, 4) }
                 } else {
                     (600, 4)

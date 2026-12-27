@@ -319,3 +319,106 @@ fn articles_are_read_for_old_frisian_only() {
     assert_eq!(imported("non", TableReader::OldNorse), 0);
     assert_eq!(imported("gem-pro", TableReader::ProtoGermanic), 0);
 }
+
+#[test]
+fn non_ofs_packs_keep_1000_for_further_spellings_and_600_for_ancestor_glosses() {
+    use std::collections::BTreeMap;
+    use wurda_lexicon::{EntryExtrasSection, EntrySpellings, Pos, ReviewStatus};
+    use wurda_lexicon_builder::{
+        EntryInput, EtymologyInput, GlossInput, OptionalSections, PackInput, PackMetaInput,
+        PackWriter, ReviewInput, SenseInput, SourceInput,
+    };
+
+    let review = ReviewInput {
+        status: ReviewStatus::Imported,
+        by: None,
+        date: None,
+    };
+    let source = SourceInput::Wiktionary {
+        page: "swerd".to_owned(),
+        url: "https://en.wiktionary.org/wiki/swerd".to_owned(),
+        dump_date: "2026-10-01".to_owned(),
+    };
+    let input = PackInput {
+        meta: PackMetaInput {
+            data_version: "2026.12.27-1".to_owned(),
+            languages: vec!["got".to_owned()],
+            sources: vec![],
+            licence: "CC BY-SA 4.0".to_owned(),
+            attribution: "test".to_owned(),
+            builder_version: "0.8.0".to_owned(),
+            alphabet_rule_pack: None,
+            morphology_table_pack: None,
+            orthography_majors: BTreeMap::new(),
+        },
+        entries: vec![EntryInput {
+            id: "got/swerd-1".to_owned(),
+            lang: "got".to_owned(),
+            lemma: "swerd".to_owned(),
+            pos: Pos::Noun,
+            affix: None,
+            gender: None,
+            class: None,
+            stems: None,
+            overrides: vec![],
+            senses: vec![SenseInput {
+                id: "s1".to_owned(),
+                glosses: vec![GlossInput {
+                    lang: "en".to_owned(),
+                    text: "Proto-West Germanic *swerd “sword”".to_owned(),
+                    source: source.clone(),
+                    review: review.clone(),
+                }],
+                tags: vec![],
+            }],
+            name: None,
+            wiktionary_forms: vec![],
+            rune_keys: vec![],
+            sources: vec![source],
+            review,
+            forms: vec![],
+            etymology: EtymologyInput::default(),
+        }],
+        redirects: vec![],
+    };
+    let extras = EntryExtrasSection {
+        spellings: vec![EntrySpellings {
+            entry_idx: 0,
+            spellings: vec!["swird".to_owned()],
+            forms: vec![],
+        }],
+        text: None,
+    };
+    let bytes = PackWriter::write_with_sections(
+        &input,
+        OptionalSections {
+            entry_extras: Some(&extras),
+            ..OptionalSections::default()
+        },
+    )
+    .expect("write got pack");
+    let pack = Pack::open(Arc::from(bytes)).expect("open got pack");
+
+    // Search keeps 1000 for further spellings and 600 for ancestor-style glosses on non-ofs packs.
+    let search_got = |text: &str| {
+        pack.search(&SearchQuery {
+            text,
+            language: Some("got"),
+            mode: SearchMode::Auto,
+            limit: 10,
+            typos: false,
+        })
+        .expect("search")
+        .hits
+    };
+    let swird_hit = &search_got("swird")[0];
+    assert_eq!(
+        (
+            swird_hit.entry.id.as_str(),
+            swird_hit.score,
+            &swird_hit.matched
+        ),
+        ("got/swerd-1", 1000, &MatchKind::Headword)
+    );
+    assert_eq!(search_got("sword")[0].score, 600);
+}
