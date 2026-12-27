@@ -870,14 +870,17 @@ impl PackWriter {
             etym_blobs.push(encode_etym_record(&etym)?);
         }
 
+        let spelling_secondary = u32::from(input.meta.languages.iter().any(|lang| lang == "ofs"));
         for rec in entry_extras.iter().flat_map(|x| &x.spellings) {
-            for spelling in rec.spellings.iter().chain(&rec.forms) {
+            // Search ranks a match with a non-zero `secondary` below the headword itself (Old Frisian only).
+            let spellings = rec.spellings.iter().map(|s| (s, spelling_secondary));
+            for (spelling, secondary) in spellings.chain(rec.forms.iter().map(|f| (f, 0))) {
                 let folded = fold_term(spelling);
                 let postings = lemma_postings.entry(folded).or_default();
                 if !postings.iter().any(|p| p.entry_idx == rec.entry_idx) {
                     postings.push(Posting {
                         entry_idx: rec.entry_idx,
-                        secondary: 0,
+                        secondary,
                         flags: 0,
                     });
                 }

@@ -190,6 +190,13 @@ pub struct LanguageConfig {
     /// (for example `{ "ā" = "á" }`). Stored text is never changed.
     #[serde(default)]
     pub spelling_replacements: BTreeMap<char, String>,
+    /// When `true`, the alternative forms that Wiktionary lists are stored as further spellings
+    /// of the headword and found by search.
+    #[serde(default)]
+    pub wiktionary_spellings: bool,
+    /// Word lists in this repository that add words and meanings to the Wiktionary extract.
+    #[serde(default)]
+    pub word_lists: Vec<ExtraWordList>,
     /// Where the headword of a record comes from.
     #[serde(default)]
     pub headword: HeadwordSource,
@@ -200,6 +207,20 @@ pub struct LanguageConfig {
     /// Optional repo-root-relative path to a source-cited resolutions TOML file.
     #[serde(default)]
     pub resolutions_file: Option<String>,
+}
+
+/// One word list from `[[language.<lang>.word_lists]]`, see [`crate::extra_words`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraWordList {
+    /// Path of the JSON Lines file, relative to the root of the data repository.
+    pub file: String,
+    /// Key of the work in `sources/works.yaml`, for lists transcribed from a book.
+    #[serde(default)]
+    pub work: Option<String>,
+    /// Licence of the work, shown in the pack's source list.
+    #[serde(default)]
+    pub licence: Option<String>,
 }
 
 /// Source of the headword selected by `headword` in `config/<lang>.toml`.
@@ -224,6 +245,8 @@ pub enum TableReader {
     ProtoGermanic,
     /// Reads Old Norse (`non-*`) templates and tables.
     OldNorse,
+    /// Reads Old Frisian (`ofs-*`) templates and tables, verb tables by cell position.
+    OldFrisian,
     /// Reads Gothic (`got-*`) templates and tables by their position.
     Gothic,
     /// Reads Old English (`ang-*`) templates and tables.

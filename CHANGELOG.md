@@ -5,6 +5,22 @@ All notable changes to `wurda-lexicon` and `wurda-lexicon-builder` are documente
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-27
+
+### Added
+
+- Old Frisian (`ofs`): Wiktionary table reader `old-frisian` in `wurda-lexicon-builder`. Inflected forms rank above meanings in a search.
+- `word_lists` in the language config: reviewed JSON Lines lists that join entries or add new ones.
+- `wiktionary_spellings` in the language config: the alternative forms of Wiktionary become search spellings.
+- `EntryView::gloss_preview` for formatting an entry's first gloss preview, naming non-English languages.
+
+### Changed
+
+- Search ranks meanings in another language than English below English ones and names the language in the preview.
+- In Old Frisian (`ofs`), newly built packs rank a further spelling just below an exact headword (`950` vs `1000`), and quoted ancestor meanings rank at `620` (first meaning) or `610` (later meaning). Other languages keep `1000` and `600`.
+- `config.schema.json` covers all language settings that the builder reads (including `link_homographs` and `text.licence`).
+- The conformance vector fixture SHA-256 and signatures updated only because the embedded `wurda-alphabet` rule-pack version moved from `2026.12.11` to `2026.12.12`.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

@@ -13,6 +13,7 @@ use crate::extract::{
 };
 use crate::gothic;
 use crate::old_english;
+use crate::old_frisian;
 use crate::pack_writer::{
     DescendantInput, EntryInput, EtymologyInput, EtymologyLinkInput, FactInput, FormOverrideInput,
     GlossInput, ReviewInput, SenseInput, SourceInput, WiktionaryFormInput,
@@ -232,6 +233,7 @@ pub(crate) struct RawSense {
 pub(crate) struct RawForm {
     pub(crate) form: String,
     pub(crate) roman: Option<String>,
+    pub(crate) source: Option<String>,
     #[serde(default)]
     pub(crate) tags: Vec<String>,
 }
@@ -883,7 +885,12 @@ fn map_record(
         return Err("empty lemma".to_owned());
     }
 
-    let (pos, affix) = map_pos(&rec.pos).ok_or_else(|| format!("unmapped pos: {}", rec.pos))?;
+    let pos_name = match (options.table_reader, rec.pos.as_str()) {
+        // Other languages keep articles out until their IDs are reserved.
+        (TableReader::OldFrisian, "article") => "det",
+        (_, name) => name,
+    };
+    let (pos, affix) = map_pos(pos_name).ok_or_else(|| format!("unmapped pos: {}", rec.pos))?;
 
     let url = format!(
         "https://en.wiktionary.org/wiki/{}",
@@ -900,15 +907,28 @@ fn map_record(
         date: None,
     };
 
-    let gender_val = extract_gender(rec, pos, options);
+    let mut gender_val = extract_gender(rec, pos, options);
+    if options.table_reader == TableReader::OldFrisian {
+        gender_val = old_frisian::table_gender(rec).or(gender_val);
+    }
     let gender = gender_val.map(|g| FactInput {
         value: g,
         source: source.clone(),
         review: review.clone(),
     });
 
+    let mut own_stems = None;
     let class_info = match options.table_reader {
         TableReader::OldEnglish => old_english::map_class(rec, &lemma, pos, gender_val),
+        TableReader::OldFrisian => {
+            let (class_id, stems) = old_frisian::class_and_stems(rec);
+            own_stems = stems;
+            ClassInfo {
+                class_id,
+                unmapped: None,
+                needs_override_review: false,
+            }
+        }
         TableReader::ProtoGermanic | TableReader::OldNorse | TableReader::Gothic => {
             map_class(rec, pos, gender_val, options)
         }
@@ -920,7 +940,10 @@ fn map_record(
     });
 
     let overrides = match options.table_reader {
-        TableReader::ProtoGermanic | TableReader::OldEnglish | TableReader::Gothic => Vec::new(),
+        TableReader::ProtoGermanic
+        | TableReader::OldEnglish
+        | TableReader::OldFrisian
+        | TableReader::Gothic => Vec::new(),
         TableReader::OldNorse => {
             extract_non_overrides(rec, pos, class_info.class_id.as_deref(), &source, &review)
         }
@@ -928,6 +951,10 @@ fn map_record(
 
     let (stem_vals, stem_warning) = match options.table_reader {
         TableReader::OldEnglish => (old_english::strong_stems(rec, &lemma), None),
+        TableReader::OldFrisian => {
+            let (stems, warning) = extract_stems(rec, options.table_reader);
+            (stems.or(own_stems), warning)
+        }
         TableReader::ProtoGermanic | TableReader::OldNorse | TableReader::Gothic => {
             extract_stems(rec, options.table_reader)
         }
@@ -976,6 +1003,7 @@ fn map_record(
         skipped_cells,
     } = match options.table_reader {
         TableReader::OldNorse => map_non_wiktionary_forms(rec, &lemma, pos),
+        TableReader::OldFrisian => old_frisian::table_forms(rec, pos),
         TableReader::OldEnglish => old_english::map_forms(rec, &lemma, pos),
         TableReader::Gothic => {
             let table = gothic::read_tables(rec, &lemma);
@@ -1059,7 +1087,7 @@ pub(crate) fn percent_encode_wiki_path(page: &str) -> String {
     out
 }
 
-fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
+pub(crate) fn map_pos(pos: &str) -> Option<(Pos, Option<AffixKind>)> {
     match pos {
         "noun" => Some((Pos::Noun, None)),
         "name" => Some((Pos::Propn, None)),

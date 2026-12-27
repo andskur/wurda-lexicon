@@ -107,7 +107,7 @@ impl<'a> SearchQuery<'a> {
 /// Classification of how a [`SearchHit`] matched the query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchKind {
-    /// Exact match against the folded headword lemma (`score = 1000`).
+    /// Exact match against the folded headword lemma (`score = 1000`, or `950` for a further spelling in Old Frisian).
     Headword,
     /// Match against a folded headword lemma through a language spelling variant.
     HeadwordVariant,
@@ -206,49 +206,38 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
         scan_truncated = true;
     }
 
-    let mut hits: Vec<(SearchHit, Option<crate::model::StringId>)> =
-        Vec::with_capacity(best_by_entry.len());
+    let mut hits: Vec<(SearchHit, Option<u32>)> = Vec::with_capacity(best_by_entry.len());
     for (entry_idx, cand) in best_by_entry {
-        let (entry_ref, default_gloss_id) =
-            if let (Some((id_sid, lang_sid, lemma_sid, pos)), Some(_)) =
-                (cand.entry_summary, cand.gloss_preview.as_ref())
+        let (entry_ref, preview_of) = if let (Some((id_sid, lang_sid, lemma_sid, pos)), Some(_)) =
+            (cand.entry_summary, cand.gloss_preview.as_ref())
+        {
+            let lang = pack.string_result(lang_sid)?;
+            if let Some(lang_filter) = q.language
+                && lang != lang_filter
             {
-                let lang = pack.string_result(lang_sid)?;
-                if let Some(lang_filter) = q.language
-                    && lang != lang_filter
-                {
-                    continue;
-                }
-                let id = pack.string_result(id_sid)?;
-                let lemma = pack.string_result(lemma_sid)?;
-                (
-                    EntryRef {
-                        id,
-                        lemma,
-                        lang,
-                        pos,
-                    },
-                    None,
-                )
-            } else {
-                let view = pack.entry_by_index_result(entry_idx)?;
-                let entry_ref = view.to_ref();
-                if let Some(lang_filter) = q.language
-                    && entry_ref.lang != lang_filter
-                {
-                    continue;
-                }
-                let default_gloss_id = if cand.gloss_preview.is_none() {
-                    view.record()
-                        .senses
-                        .first()
-                        .and_then(|s| s.glosses.first())
-                        .map(|g| g.text)
-                } else {
-                    None
-                };
-                (entry_ref, default_gloss_id)
-            };
+                continue;
+            }
+            let id = pack.string_result(id_sid)?;
+            let lemma = pack.string_result(lemma_sid)?;
+            (
+                EntryRef {
+                    id,
+                    lemma,
+                    lang,
+                    pos,
+                },
+                None,
+            )
+        } else {
+            let view = pack.entry_by_index_result(entry_idx)?;
+            let entry_ref = view.to_ref();
+            if let Some(lang_filter) = q.language
+                && entry_ref.lang != lang_filter
+            {
+                continue;
+            }
+            (entry_ref, cand.gloss_preview.is_none().then_some(entry_idx))
+        };
         hits.push((
             SearchHit {
                 entry: entry_ref,
@@ -256,7 +245,7 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
                 score: cand.score,
                 gloss_preview: cand.gloss_preview.unwrap_or_default(),
             },
-            default_gloss_id,
+            preview_of,
         ));
     }
 
@@ -276,9 +265,9 @@ pub(crate) fn execute_search(pack: &Pack, q: &SearchQuery<'_>) -> Result<SearchR
     let truncated = hits.len() > effective_limit || scan_truncated;
     hits.truncate(effective_limit);
     let mut final_hits = Vec::with_capacity(hits.len());
-    for (mut hit, default_gloss_id) in hits {
-        if let Some(gid) = default_gloss_id {
-            hit.gloss_preview = pack.string_result(gid)?;
+    for (mut hit, preview_of) in hits {
+        if let Some(entry_idx) = preview_of {
+            hit.gloss_preview = pack.entry_by_index_result(entry_idx)?.gloss_preview()?;
         }
         final_hits.push(hit);
     }
@@ -505,6 +494,7 @@ fn search_headwords(
         Vec::new()
     };
 
+    let demote_secondary = uses_further_spelling_and_ancestor_ranking(pack);
     let mut had_exact_headword = false;
     if let Some(offset) = pack.fst_lemma().get(&folded) {
         for p in pack.read_postings_result(offset)? {
@@ -513,7 +503,12 @@ fn search_headwords(
                 best_by_entry,
                 p.entry_idx,
                 CandidateMatch {
-                    score: 1000,
+                    // A further spelling of the headword ranks just below the headword in Old Frisian.
+                    score: if demote_secondary && p.secondary != 0 {
+                        950
+                    } else {
+                        1000
+                    },
                     kind_rank: 0,
                     matched: MatchKind::Headword,
                     gloss_preview: None,
@@ -761,9 +756,20 @@ fn search_headwords(
     Ok(prefix_truncated || typo_truncated)
 }
 
+/// Languages whose further spellings rank below exact headwords (`950` vs `1000`) and whose
+/// quoted ancestor meanings get a small gloss boost (`620`/`610` vs `600`).
+const FURTHER_SPELLING_AND_ANCESTOR_LANGUAGES: &[&str] = &["ofs"];
+
+fn uses_further_spelling_and_ancestor_ranking(pack: &Pack) -> bool {
+    pack.meta()
+        .languages
+        .iter()
+        .any(|lang| FURTHER_SPELLING_AND_ANCESTOR_LANGUAGES.contains(&lang.as_str()))
+}
+
 /// Languages whose inflected forms rank above gloss matches. The list decides, not a property of the
 /// pack, so that published packs of other languages keep their order.
-const FORMS_RANK_FIRST: &[&str] = &["non", "got", "ang"];
+const FORMS_RANK_FIRST: &[&str] = &["non", "got", "ang", "ofs"];
 
 fn forms_rank_first(pack: &Pack) -> bool {
     pack.meta()
@@ -922,6 +928,7 @@ fn search_glosses(
         .map(|t| english_singular_candidates(t).into_iter().collect())
         .collect();
 
+    let rank_ancestor = uses_further_spelling_and_ancestor_ranking(pack);
     let mut gloss_truncated = false;
     let mut cached_entry: Option<(u32, crate::model::EntryRecord)> = None;
     for (checked, (entry_idx, sense_idx)) in candidates.into_iter().enumerate() {
@@ -944,6 +951,23 @@ fn search_glosses(
         for gloss in &sense.glosses {
             let full_gloss = pack.string_result(gloss.text)?;
             let trimmed_gloss = full_gloss.trim();
+            if pack.string_result(gloss.lang)? != "en" {
+                // A German word can look like an English one ("gift"), so meanings in another
+                // language rank below every English one and say which language they are in.
+                let stems: BTreeSet<String> = tokenize_gloss_words(trimmed_gloss)
+                    .into_iter()
+                    .flat_map(|w| english_singular_candidates(&w))
+                    .collect();
+                if best_for_sense.is_none()
+                    && query_word_stem_sets
+                        .iter()
+                        .all(|req| !req.is_disjoint(&stems))
+                {
+                    let lang = pack.string_result(gloss.lang)?;
+                    best_for_sense = Some((190, 10, gloss_in_language(&lang, trimmed_gloss)));
+                }
+                continue;
+            }
             let is_zoega_gloss = pack.source(gloss.source).ok().is_some_and(|s| {
                 matches!(
                     s,
@@ -970,6 +994,16 @@ fn search_glosses(
                     && !zoega_english_part_matches(trimmed_gloss, &query_word_stem_sets)
                 {
                     (200, 9)
+                } else if let Some(at) = rank_ancestor
+                    .then(|| ancestor_meaning(trimmed_gloss))
+                    .flatten()
+                    .and_then(|meaning| {
+                        meaning
+                            .split([';', ','])
+                            .position(|part| is_stemmed_exact_gloss(part, &raw_query_stem_sets))
+                    })
+                {
+                    if at == 0 { (620, 4) } else { (610, 4) }
                 } else {
                     (600, 4)
                 };
@@ -999,6 +1033,23 @@ fn search_glosses(
     }
 
     Ok(gloss_truncated)
+}
+
+/// A meaning in another language than English, with the name of that language in front.
+pub(crate) fn gloss_in_language(lang: &str, text: &str) -> String {
+    let name = match lang {
+        "de" => "German",
+        other => other,
+    };
+    format!("{name}: {text}")
+}
+
+/// Meaning quoted from an ancestor, for a word whose own meaning no source gives:
+/// `sword` in `Proto-West Germanic *swerd “sword”`.
+fn ancestor_meaning(gloss: &str) -> Option<&str> {
+    let (ancestor, rest) = gloss.split_once('“')?;
+    let meaning = rest.strip_suffix('”')?;
+    ancestor.contains(" *").then_some(meaning)
 }
 
 #[derive(Debug, Clone)]

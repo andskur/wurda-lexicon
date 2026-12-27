@@ -388,3 +388,10 @@ Format 2.3 packs carrying `EntryMeta` (section 19) or `CrossLinks` (section 20) 
   - `max_pack_bytes` sets the limit per language: 7,000,000 for Old English, 5,000,000 without the setting.
 - **Reason:** The rule for last parts was tested on 4,229 compounds that have their own Wiktionary table: 4,056 have the class of their last part, and 74,271 of 75,256 cells in those tables are the same (98.7%).
 - **Spec section:** `docs/spec.md` (Pack format, Builder config)
+
+## Old Frisian: word lists and further spellings
+
+- **Decision:** Words from a printed dictionary and from the family trees of the ancestor languages come in as word lists: JSON Lines files in the data repository in which each row says which entry it joins. The builder does not guess which words belong together. Further spellings of a headword go in the optional section `23` (`ENTRY_EXTRAS`), like those of Gothic and Old English.
+- **Reason:** Matching words across sources needs judgement, so the choices are data that can be reviewed line by line. Old Frisian texts spell a word in many ways, and a reader who searches one of these spellings should find the word. Search ranks such a match just below the headword itself.
+- **Tables:** Wiktextract gives Old Frisian verb cells without a mood and drops a cell that repeats an earlier one, so the reader (`table_reader = "old-frisian"`) tells the mood by the position in the table. A table with a second stem or a missing part gets no class; its cells are stored as Wiktionary lists them.
+- **Spec section:** `docs/spec.md` (Word lists, Pack format, Folding and search)
