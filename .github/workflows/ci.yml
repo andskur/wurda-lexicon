@@ -12,9 +12,10 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   ci:
-    uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@97df496bdfb74bf51fddba7985879f854dae3af8
+    uses: andskur/wurda-ci/.github/workflows/rust-ci.yml@e30060b6e307291ce3aa10aa59a82c4230a8a917
     with:
       wasm-args: "-p wurda-lexicon"

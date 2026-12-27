@@ -33,8 +33,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
 unicode-normalization = "0.1"
-wurda-alphabet = { version = "0.5.0", git = "https://github.com/andskur/wurda-alphabet", rev = "4ebf11948cbd622af0c9529327083e3d561c2e26" } # OLD-FRISIAN-STAGE-DEP
-wurda-morphology = { version = "0.6.0", git = "https://github.com/andskur/wurda-morphology", rev = "3d721c41c996f86a8a4a38ea9c72e1e11595551a" } # OLD-FRISIAN-STAGE-DEP
+wurda-alphabet = { version = "0.5.0", git = "https://github.com/andskur/wurda-alphabet", rev = "c00b10a3609b06e22e1f55cb62c185d7babdd578" } # OLD-FRISIAN-STAGE-DEP
+wurda-morphology = { version = "0.6.0", git = "https://github.com/andskur/wurda-morphology", rev = "774310d0f820d5b2f5dde2526e0421fca55c74a9" } # OLD-FRISIAN-STAGE-DEP
 zstd = { version = "=0.13.6", default-features = false }
 
 [workspace.lints.rust]
