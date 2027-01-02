@@ -1,6 +1,6 @@
 # wurda-lexicon
 
-Lexicon binary pack format, pure-Rust reader (`wurda-lexicon`), and dataset builder (`wurda-lexicon-builder`) for the [Wurda](https://github.com/andskur/wurda) project. It stores dictionary entries, generated inflected forms, etymologies, and FST search indexes in signed `WURDAPK\0` (`.wpk`) packs so apps and the CLI can query them offline without filesystem I/O, network calls, clocks, randomness, or `unsafe` code.
+Lexicon binary pack format, pure-Rust reader (`wurda-lexicon`), and dataset builder (`wurda-lexicon-builder`) for the [Wurda](https://github.com/wurdanet/wurda) project. It stores dictionary entries, generated inflected forms, etymologies, and FST search indexes in signed `WURDAPK\0` (`.wpk`) packs so apps and the CLI can query them offline without filesystem I/O, network calls, clocks, randomness, or `unsafe` code.
 
 ## Example
 
@@ -42,4 +42,4 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 - Architecture and format specification: [docs/spec.md](docs/spec.md)
 - Decision log: [docs/decisions.md](docs/decisions.md)
 - Conformance and minisign test vectors: [tests/vectors/README.md](tests/vectors/README.md)
-- Umbrella CLI and workspace documentation: [github.com/andskur/wurda](https://github.com/andskur/wurda)
+- Umbrella CLI and workspace documentation: [github.com/wurdanet/wurda](https://github.com/wurdanet/wurda)

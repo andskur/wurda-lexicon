@@ -210,7 +210,7 @@ pub struct BuildRequest<'a> {
     pub output_dir: &'a Path,
     /// Optional previous release `.wpk` bytes for computing [`BuildReport`] diffs.
     pub previous_pack_bytes: Option<&'a [u8]>,
-    /// Optional release download URL prefix (defaults to `https://github.com/andskur/wurda-lexicon-data/releases/download/<data_version>`).
+    /// Optional release download URL prefix (defaults to `https://github.com/wurdanet/wurda-lexicon-data/releases/download/<data_version>`).
     pub download_base_url: Option<&'a str>,
     /// Optional custom Alphabet engine; defaults to [`Alphabet::builtin`].
     pub alphabet: Option<&'a Alphabet>,
@@ -1245,7 +1245,7 @@ pub fn run_build_with_options(
 
     let base_url = req.download_base_url.map(str::to_owned).unwrap_or_else(|| {
         format!(
-            "https://github.com/andskur/wurda-lexicon-data/releases/download/{}",
+            "https://github.com/wurdanet/wurda-lexicon-data/releases/download/{}",
             req.data_version
         )
     });

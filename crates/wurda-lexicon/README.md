@@ -1,6 +1,6 @@
 # wurda-lexicon
 
-Pure-Rust reader and binary pack format (`WURDAPK\0` format `2.0`) for [Wurda](https://github.com/andskur/wurda) lexicon packs.
+Pure-Rust reader and binary pack format (`WURDAPK\0` format `2.0`) for [Wurda](https://github.com/wurdanet/wurda) lexicon packs.
 
 It opens memory buffers with no filesystem I/O, network access, clocks, randomness, or `unsafe` code, and targets both native platforms and `wasm32-unknown-unknown`. Features include:
 
@@ -21,7 +21,7 @@ println!("{} -> {}", results.hits[0].entry.id, results.hits[0].entry.lemma);
 
 ## Documentation and Licence
 
-- Repository: https://github.com/andskur/wurda-lexicon
-- Format specification: https://github.com/andskur/wurda-lexicon/blob/main/docs/spec.md
-- Decision log: https://github.com/andskur/wurda-lexicon/blob/main/docs/decisions.md
+- Repository: https://github.com/wurdanet/wurda-lexicon
+- Format specification: https://github.com/wurdanet/wurda-lexicon/blob/main/docs/spec.md
+- Decision log: https://github.com/wurdanet/wurda-lexicon/blob/main/docs/decisions.md
 - Licence: Mozilla Public License, version 2.0 (`MPL-2.0`).

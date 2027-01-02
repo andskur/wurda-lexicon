@@ -485,7 +485,7 @@ pub fn build_word_list_pack(req: &WordListRequest<'_>) -> Result<WordListOutput,
     let base_url = req.download_base_url.map_or_else(
         || {
             format!(
-                "https://github.com/andskur/wurda-lexicon-data/releases/download/{}",
+                "https://github.com/wurdanet/wurda-lexicon-data/releases/download/{}",
                 req.data_version
             )
         },
