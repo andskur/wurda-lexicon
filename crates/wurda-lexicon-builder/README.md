@@ -1,6 +1,6 @@
 # wurda-lexicon-builder
 
-Native pack builder, importer, curated-layer applicator, diff reporter, and exporter for [Wurda](https://github.com/andskur/wurda) `WURDAPK\0` format `2.0` lexicon packs.
+Native pack builder, importer, curated-layer applicator, diff reporter, and exporter for [Wurda](https://github.com/wurdanet/wurda) `WURDAPK\0` format `2.0` lexicon packs.
 
 Provides both a library crate and the `wurda-lexicon-build` CLI binary for:
 
@@ -11,7 +11,7 @@ Provides both a library crate and the `wurda-lexicon-build` CLI binary for:
 
 ## Documentation and Licence
 
-- Repository: https://github.com/andskur/wurda-lexicon
-- Format specification: https://github.com/andskur/wurda-lexicon/blob/main/docs/spec.md
-- Decision log: https://github.com/andskur/wurda-lexicon/blob/main/docs/decisions.md
+- Repository: https://github.com/wurdanet/wurda-lexicon
+- Format specification: https://github.com/wurdanet/wurda-lexicon/blob/main/docs/spec.md
+- Decision log: https://github.com/wurdanet/wurda-lexicon/blob/main/docs/decisions.md
 - Licence: Mozilla Public License, version 2.0 (`MPL-2.0`).

@@ -5,7 +5,7 @@
 
 ---
 
-Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, 17 December 2026. Pack format 2.0 was agreed on 2026-12-18 and replaces draft format 1.0 (which was never published). Parent: [Wurda: high-level architecture](https://github.com/andskur/wurda/blob/main/docs/architecture.md).
+Wurda Lexicon: entry model, data, builder, pack format and reader. Specification, 17 December 2026. Pack format 2.0 was agreed on 2026-12-18 and replaces draft format 1.0 (which was never published). Parent: [Wurda: high-level architecture](https://github.com/wurdanet/wurda/blob/main/docs/architecture.md).
 
 # Summary
 
@@ -460,7 +460,7 @@ fail_on_unexplained_form_differences = true
       "kind": "lexicon",
       "language": "gem-pro",
       "format": "2.0",
-      "url": "https://github.com/andskur/wurda-lexicon-data/releases/download/2027.01.15-1/wurda-lexicon-gem-pro-2027.01.15-1.wpk",
+      "url": "https://github.com/wurdanet/wurda-lexicon-data/releases/download/2027.01.15-1/wurda-lexicon-gem-pro-2027.01.15-1.wpk",
       "size": 4718592,
       "sha256": "hex",
       "signature": "wurda-lexicon-gem-pro-2027.01.15-1.wpk.minisig"
